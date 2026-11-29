@@ -27,6 +27,21 @@ pub(crate) struct NewApiKey {
     pub(crate) expires_at: Option<OffsetDateTime>,
 }
 
+/// A control-plane audit event that must commit with the credential mutation.
+///
+/// The credential store owns the transaction, so it also owns the outbox write.
+/// A background writer turns these rows into chained `audit_events`; a crash
+/// between the two leaves the intent durable rather than silent.
+#[derive(Debug, Clone)]
+pub(crate) struct AuditIntent {
+    pub(crate) actor: String,
+    pub(crate) action: &'static str,
+    pub(crate) subject: String,
+    pub(crate) source_ip: Option<String>,
+    pub(crate) request_id: Option<String>,
+    pub(crate) detail: serde_json::Value,
+}
+
 /// Read model for the control plane: a key as listed, never with its verifier.
 ///
 /// This lives beside the store rather than in `admin` so the table has one
@@ -69,8 +84,10 @@ pub(crate) trait ApiKeyStore: Send + Sync {
         page: KeyPage,
     ) -> Result<Vec<KeySummary>, StoreError>;
 
+    #[cfg(test)]
     async fn revoke_by_key_id(&self, key_id: &ApiKeyId) -> Result<bool, StoreError>;
 
+    #[cfg(test)]
     async fn insert_key(&self, key: NewApiKey) -> Result<(), StoreError>;
 
     /// Issues `new` and revokes `old` in one transaction.
@@ -78,13 +95,56 @@ pub(crate) trait ApiKeyStore: Send + Sync {
     /// Returns `false` when `old` is missing or already revoked, and inserts
     /// nothing in that case: the caller never ends up with an active key whose
     /// token it cannot show.
+    #[cfg(test)]
     async fn rotate_key(&self, old: &ApiKeyId, new: NewApiKey) -> Result<bool, StoreError>;
 
     /// Replaces the row stored under `new.key_id`, if any (development seed).
     ///
     /// Destructive by design: the caller supplies a fixed id and expects a
     /// fresh verifier for it on every boot.
+    #[cfg(test)]
     async fn replace_key(&self, new: NewApiKey) -> Result<(), StoreError>;
+
+    /// Drops every cached credential. A tenant or client status change
+    /// invalidates the cached status embedded in each credential, so it must
+    /// not wait out the TTL. The default is a no-op for uncached stores.
+    fn invalidate_all(&self) {}
+
+    /// Drops cached credentials for one account. `tenant_id` and `client_id`
+    /// are mutually exclusive in practice; a store that cannot attribute cache
+    /// entries should fall back to `invalidate_all`.
+    fn invalidate_account(&self, _tenant_id: Option<&str>, _client_id: Option<&str>) {
+        self.invalidate_all();
+    }
+
+    /// The audited variants commit the intent in the same transaction as the
+    /// credential change. They are required, not defaulted: a store that
+    /// forgets to implement one must fail to compile rather than silently
+    /// drop the audit event.
+    async fn insert_key_with_audit(
+        &self,
+        key: NewApiKey,
+        audit: Option<AuditIntent>,
+    ) -> Result<(), StoreError>;
+
+    async fn rotate_key_with_audit(
+        &self,
+        old: &ApiKeyId,
+        new: NewApiKey,
+        audit: Vec<AuditIntent>,
+    ) -> Result<bool, StoreError>;
+
+    async fn revoke_by_key_id_with_audit(
+        &self,
+        key_id: &ApiKeyId,
+        audit: Option<AuditIntent>,
+    ) -> Result<bool, StoreError>;
+
+    async fn replace_key_with_audit(
+        &self,
+        new: NewApiKey,
+        audit: Option<AuditIntent>,
+    ) -> Result<(), StoreError>;
 }
 
 #[cfg(test)]
@@ -321,6 +381,41 @@ mod memory {
                 AccountStatus::Active,
                 AccountStatus::Active,
             )
+        }
+
+        // Test double: the audit intent is deliberately ignored because there
+        // is no outbox here. Production implementations must persist it.
+        async fn insert_key_with_audit(
+            &self,
+            key: NewApiKey,
+            _audit: Option<AuditIntent>,
+        ) -> Result<(), StoreError> {
+            self.insert_key(key).await
+        }
+
+        async fn rotate_key_with_audit(
+            &self,
+            old: &ApiKeyId,
+            new: NewApiKey,
+            _audit: Vec<AuditIntent>,
+        ) -> Result<bool, StoreError> {
+            self.rotate_key(old, new).await
+        }
+
+        async fn revoke_by_key_id_with_audit(
+            &self,
+            key_id: &ApiKeyId,
+            _audit: Option<AuditIntent>,
+        ) -> Result<bool, StoreError> {
+            self.revoke_by_key_id(key_id).await
+        }
+
+        async fn replace_key_with_audit(
+            &self,
+            new: NewApiKey,
+            _audit: Option<AuditIntent>,
+        ) -> Result<(), StoreError> {
+            self.replace_key(new).await
         }
     }
 }

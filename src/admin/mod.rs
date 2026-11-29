@@ -107,6 +107,19 @@ pub(crate) struct UpstreamSummary {
     pub(crate) exchange_scope: Option<String>,
 }
 
+#[derive(Debug)]
+pub(crate) struct TenantSummary {
+    pub(crate) id: String,
+    pub(crate) status: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct ClientSummary {
+    pub(crate) id: String,
+    pub(crate) tenant_id: String,
+    pub(crate) status: String,
+}
+
 /// Who performed a mutation, and what their credential allows.
 #[derive(Clone, Debug)]
 pub(crate) struct Actor {
@@ -258,6 +271,8 @@ const MAX_CURSOR_BYTES: usize = 16_384;
 /// type or a position.
 #[derive(Clone, Copy)]
 pub(crate) enum CursorKind {
+    Tenants,
+    Clients,
     Routes,
     Upstreams,
     Keys,
@@ -268,6 +283,8 @@ pub(crate) enum CursorKind {
 impl CursorKind {
     fn tag(self) -> &'static str {
         match self {
+            Self::Tenants => "tenants",
+            Self::Clients => "clients",
             Self::Routes => "routes",
             Self::Upstreams => "upstreams",
             Self::Keys => "keys",
@@ -392,13 +409,21 @@ pub(crate) struct AdminService {
 
 mod audit;
 
-pub(crate) use audit::ChainReport;
+pub(crate) use audit::{ChainReport, run_outbox};
 
 impl AdminService {
     /// Walks the control-plane audit chain. Paged, and pre-chain rows are
     /// counted rather than failed; see `audit::verify`.
     pub(crate) async fn verify_audit_chain(&self) -> Result<ChainReport, AdminError> {
         audit::verify(&self.pool).await
+    }
+
+    /// One-shot drain used by the CLI adapter, which does not run the serve
+    /// loop's outbox worker. A no-op when the outbox is empty.
+    pub(crate) async fn drain_audit_outbox(&self) -> Result<u64, AdminError> {
+        audit::drain_outbox(&self.pool)
+            .await
+            .map_err(AdminError::Store)
     }
 
     pub(crate) fn new(
@@ -469,9 +494,9 @@ impl AdminService {
             .map_err(AdminError::Store)
     }
 
-    /// Store-backed mutations commit inside the store, so their audit row is a
-    /// second write. A failure is logged rather than reported as a failed
-    /// mutation, because the mutation did happen.
+    /// Test-only: exercises the chain writer without a credential transaction.
+    /// Production key writes use `audit_outbox` instead.
+    #[cfg(test)]
     async fn audit_best_effort(
         &self,
         actor: &Actor,

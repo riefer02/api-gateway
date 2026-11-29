@@ -44,4 +44,5 @@ edge).
   forwarded, and credential headers are stripped in both directions.
 - Paths are rejected before matching when they could normalize differently in the URL
   parser than in the router.
-- SQL control-plane mutations are audited in the same transaction; key issuance/rotation use a best-effort audit write, and a failure is logged and counted. Audit rows are identifiers only, never tokens or verifier material.
+- SQL control-plane mutations are audited in the same transaction. Key issuance, rotation, revocation, and tenant/client status changes commit an `audit_outbox` row with the mutation; a background writer drains it into the hash chain, so a crash cannot leave an active credential or suspension without an event. Audit rows are identifiers only, never tokens or verifier material.
+- `/metrics` requires `METRICS_TOKEN` in production; the control plane refuses a wildcard/public bind unless `ADMIN_ALLOW_PUBLIC_BIND=true`, enforces a token-length floor, and is rate limited per source IP.

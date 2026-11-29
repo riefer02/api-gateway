@@ -8,7 +8,7 @@ use crate::auth::{
     TenantId,
 };
 
-use super::{ApiKeyStore, KeyPage, KeySummary, NewApiKey, StoreError};
+use super::{ApiKeyStore, AuditIntent, KeyPage, KeySummary, NewApiKey, StoreError};
 
 pub(crate) struct PostgresApiKeyStore {
     pool: PgPool,
@@ -115,6 +115,7 @@ impl ApiKeyStore for PostgresApiKeyStore {
         }))
     }
 
+    #[cfg(test)]
     async fn revoke_by_key_id(&self, key_id: &ApiKeyId) -> Result<bool, StoreError> {
         let mut transaction = self
             .pool
@@ -201,7 +202,17 @@ impl ApiKeyStore for PostgresApiKeyStore {
             .collect()
     }
 
+    #[cfg(test)]
     async fn insert_key(&self, key: NewApiKey) -> Result<(), StoreError> {
+        self.insert_key_with_audit(key, None)
+            .await
+    }
+
+    async fn insert_key_with_audit(
+        &self,
+        key: NewApiKey,
+        audit: Option<AuditIntent>,
+    ) -> Result<(), StoreError> {
         let mut transaction = self
             .pool
             .begin()
@@ -209,6 +220,7 @@ impl ApiKeyStore for PostgresApiKeyStore {
             .map_err(unavailable)?;
 
         insert_key_in(&mut transaction, &key).await?;
+        queue_audit(&mut transaction, audit.iter()).await?;
 
         transaction
             .commit()
@@ -216,7 +228,18 @@ impl ApiKeyStore for PostgresApiKeyStore {
             .map_err(unavailable)
     }
 
+    #[cfg(test)]
     async fn rotate_key(&self, old: &ApiKeyId, new: NewApiKey) -> Result<bool, StoreError> {
+        self.rotate_key_with_audit(old, new, Vec::new())
+            .await
+    }
+
+    async fn rotate_key_with_audit(
+        &self,
+        old: &ApiKeyId,
+        new: NewApiKey,
+        audit: Vec<AuditIntent>,
+    ) -> Result<bool, StoreError> {
         let mut transaction = self
             .pool
             .begin()
@@ -245,6 +268,7 @@ impl ApiKeyStore for PostgresApiKeyStore {
         insert_key_in(&mut transaction, &new).await?;
         notify_key_change(&mut transaction, old).await?;
         notify_key_change(&mut transaction, &new.key_id).await?;
+        queue_audit(&mut transaction, audit.iter()).await?;
 
         transaction
             .commit()
@@ -254,7 +278,17 @@ impl ApiKeyStore for PostgresApiKeyStore {
         Ok(true)
     }
 
+    #[cfg(test)]
     async fn replace_key(&self, new: NewApiKey) -> Result<(), StoreError> {
+        self.replace_key_with_audit(new, None)
+            .await
+    }
+
+    async fn replace_key_with_audit(
+        &self,
+        new: NewApiKey,
+        audit: Option<AuditIntent>,
+    ) -> Result<(), StoreError> {
         let mut transaction = self
             .pool
             .begin()
@@ -269,11 +303,45 @@ impl ApiKeyStore for PostgresApiKeyStore {
 
         insert_key_in(&mut transaction, &new).await?;
         notify_key_change(&mut transaction, &new.key_id).await?;
+        queue_audit(&mut transaction, audit.iter()).await?;
 
         transaction
             .commit()
             .await
             .map_err(unavailable)
+    }
+
+    async fn revoke_by_key_id_with_audit(
+        &self,
+        key_id: &ApiKeyId,
+        audit: Option<AuditIntent>,
+    ) -> Result<bool, StoreError> {
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(unavailable)?;
+
+        let result = sqlx::query(
+            "UPDATE api_keys SET revoked_at = now()
+             WHERE key_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(key_id.as_str())
+        .execute(&mut *transaction)
+        .await
+        .map_err(unavailable)?;
+
+        if result.rows_affected() > 0 {
+            notify_key_change(&mut transaction, key_id).await?;
+            queue_audit(&mut transaction, audit.iter()).await?;
+        }
+
+        transaction
+            .commit()
+            .await
+            .map_err(unavailable)?;
+
+        Ok(result.rows_affected() > 0)
     }
 }
 
@@ -309,6 +377,32 @@ async fn insert_key_in(
     .execute(&mut **transaction)
     .await
     .map_err(unavailable)?;
+
+    Ok(())
+}
+
+/// Queues one chained-audit intent in the credential transaction. The chain
+/// writer drains this table; a failure here rolls the credential change back.
+async fn queue_audit<'a>(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    intents: impl Iterator<Item = &'a AuditIntent>,
+) -> Result<(), StoreError> {
+    for intent in intents {
+        sqlx::query(
+            "INSERT INTO audit_outbox
+                (actor, action, subject, source_ip, request_id, detail)
+             VALUES ($1, $2, $3, $4, $5, $6::jsonb)",
+        )
+        .bind(&intent.actor)
+        .bind(intent.action)
+        .bind(&intent.subject)
+        .bind(&intent.source_ip)
+        .bind(&intent.request_id)
+        .bind(intent.detail.to_string())
+        .execute(&mut **transaction)
+        .await
+        .map_err(unavailable)?;
+    }
 
     Ok(())
 }

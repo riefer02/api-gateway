@@ -45,7 +45,10 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
     // Install the recorder before any component can set a gauge or counter.
     let metrics = metrics_exporter_prometheus::PrometheusBuilder::new().install_recorder()?;
 
-    let verifier = Arc::new(KeyVerifier::new(config.auth.pepper.clone()));
+    let verifier = Arc::new(KeyVerifier::with_previous(
+        config.auth.pepper.clone(),
+        config.auth.previous_peppers.clone(),
+    ));
     let oauth = config
         .oauth
         .as_ref()
@@ -54,12 +57,39 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
         .map_err(|problem| format!("OAUTH configuration: {problem}"))?
         .map(Arc::new);
 
-    if let Some(oauth) = &oauth
-        && let Err(error) = oauth.warm().await
-    {
-        // API-key traffic can still start; OAuth requests will fail closed
-        // until the key set is reachable.
-        tracing::warn!(?error, "could not warm the JWKS cache");
+    let mut jwks_retry_task = None;
+
+    if let Some(oauth) = &oauth {
+        match oauth.warm().await {
+            Ok(()) => {}
+            Err(error) => {
+                // API-key traffic can still start; OAuth requests fail closed.
+                tracing::warn!(
+                    ?error,
+                    "could not warm the JWKS cache; retrying in the background"
+                );
+
+                // Readiness holds this replica out of rotation while the cache
+                // is empty, so waiting for an inbound OAuth request would never
+                // recover. Retry without one.
+                let oauth = Arc::clone(oauth);
+                jwks_retry_task = Some(tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+
+                        match oauth.warm().await {
+                            Ok(()) => {
+                                tracing::info!("JWKS cache warmed after a retry");
+                                break;
+                            }
+                            Err(error) => {
+                                tracing::debug!(?error, "JWKS retry failed");
+                            }
+                        }
+                    }
+                }));
+            }
+        }
     }
 
     let exchange = config
@@ -123,6 +153,8 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
             .as_ref()
             .is_some_and(|oauth| oauth.token_exchange.is_some()),
     ));
+
+    let outbox_task = tokio::spawn(admin::run_outbox(pool.clone()));
 
     seed_development_key(config, &admin).await?;
 
@@ -201,6 +233,34 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
     )
     .await;
     refresh_task.abort();
+
+    // Stop accepting control-plane writes before stopping their audit writer.
+    stop_admin(admin_server).await;
+
+    let outbox_drain = config
+        .server
+        .shutdown_drain
+        .min(std::time::Duration::from_secs(10));
+
+    let audit_outbox = tokio::time::timeout(outbox_drain, async {
+        loop {
+            match admin.drain_audit_outbox().await {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "audit outbox did not fully drain before shutdown");
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+
+    if audit_outbox.is_err() {
+        tracing::warn!("audit outbox drain timed out; committed intents remain queued");
+    }
+
+    outbox_task.abort();
     audit_task.abort();
     if let Some(task) = data_retention_task {
         task.abort();
@@ -225,7 +285,9 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
     if let Some(task) = revocation_task {
         task.abort();
     }
-    stop_admin(admin_server).await;
+    if let Some(task) = jwks_retry_task {
+        task.abort();
+    }
 
     outcome
 }
@@ -288,6 +350,7 @@ async fn start_admin(
         Arc::new(config.admin.tokens.clone()),
         config.admin.timeout,
         trusted_proxies,
+        config.admin.rate_limit_per_minute,
     );
     let listener = tokio::net::TcpListener::bind(&config.admin.bind).await?;
 

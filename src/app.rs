@@ -73,7 +73,11 @@ pub fn build_app(config: &Config, state: state::AppState) -> Router {
             }))
             .layer(axum::middleware::from_fn(record_metrics))
             .layer(trace_layer)
-            .layer(CatchPanicLayer::new())
+            // The default layer returns a plain-text body, which would break
+            // the one-envelope promise and drop the request id from the body.
+            .layer(CatchPanicLayer::custom(|_| {
+                AppError::internal("service panicked").into_response()
+            }))
             .layer(axum::middleware::from_fn_with_state(
                 config.server.max_request_timeout,
                 request_deadline,
@@ -154,7 +158,15 @@ fn cors_layer(config: &Config) -> Option<CorsLayer> {
     Some(
         CorsLayer::new()
             .allow_origin(AllowOrigin::list(origins))
-            .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+            .allow_methods([
+                Method::GET,
+                Method::HEAD,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+                Method::OPTIONS,
+            ])
             .allow_headers(headers)
             .expose_headers(exposed)
             .max_age(std::time::Duration::from_secs(600)),

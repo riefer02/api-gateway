@@ -53,6 +53,102 @@ async fn deleting_a_referenced_tenant_is_a_conflict() {
         .expect("delete tenant");
 }
 
+#[tokio::test]
+async fn account_status_is_readable_audited_and_takes_effect_immediately() {
+    let Some(pool) = pg_pool().await else {
+        eprintln!("skipping: DATABASE_URL is not set");
+        return;
+    };
+
+    let verifier = Arc::new(KeyVerifier::new(crate::config::SecretString::new("pepper")));
+    let postgres: Arc<dyn ApiKeyStore> = Arc::new(auth::store::postgres::PostgresApiKeyStore::new(
+        pool.clone(),
+    ));
+    let cached = Arc::new(auth::cache::CachedApiKeyStore::new(
+        Arc::clone(&postgres),
+        std::time::Duration::from_secs(30),
+    ));
+    let store: Arc<dyn ApiKeyStore> = cached.clone();
+
+    let service = AdminService::new(
+        pool.clone(),
+        Arc::clone(&verifier),
+        crate::routing::test_routing(),
+        store,
+        std::time::Duration::from_secs(300),
+        false,
+    );
+
+    let actor = Actor::local("test");
+    let tenant = unique("status-tenant");
+    let client = unique("status-client");
+
+    service
+        .create_tenant(&actor, &tenant)
+        .await
+        .expect("tenant");
+    service
+        .create_client(&actor, &client, &tenant)
+        .await
+        .expect("client");
+
+    let listed = service
+        .get_tenant(&tenant)
+        .await
+        .expect("read tenant");
+    assert_eq!(listed.status, "active");
+
+    let issued = service
+        .issue_key(&actor, &client, &["read".to_owned()], None)
+        .await
+        .expect("key");
+
+    // Populate the credential cache, then prove suspension is not delayed by
+    // the cache TTL.
+    let key_id = auth::ApiKeyId(issued.key_id.clone());
+    let before = cached
+        .find_by_key_id(&key_id)
+        .await
+        .expect("cached lookup")
+        .expect("credential");
+    assert_eq!(before.client.status, auth::AccountStatus::Active);
+
+    service
+        .set_client_status(&actor, &client, auth::AccountStatus::Suspended)
+        .await
+        .expect("suspend client");
+
+    let after = cached
+        .find_by_key_id(&key_id)
+        .await
+        .expect("cached lookup after suspension")
+        .expect("credential");
+    assert_eq!(after.client.status, auth::AccountStatus::Suspended);
+
+    let client_view = service
+        .get_client(&client)
+        .await
+        .expect("client view");
+    assert_eq!(client_view.status, "suspended");
+
+    let audit = service
+        .list_audit(PageRequest::new(Some(1000), None).expect("page"))
+        .await
+        .expect("audit");
+    assert!(
+        audit
+            .items
+            .iter()
+            .any(|entry| { entry.action == "client.status" && entry.subject == client }),
+        "the suspension must be audited"
+    );
+
+    service
+        .drain_audit_outbox()
+        .await
+        .expect("drain the key-issue outbox");
+}
+
 #[test]
 fn scope_parsing_round_trips_the_vocabulary() {
     for scope in AdminScope::ALL {

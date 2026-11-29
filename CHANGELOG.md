@@ -7,6 +7,36 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- **Tenant and client lifecycle endpoints.** `GET /v1/tenants`, `GET /v1/tenants/{id}`,
+  `GET /v1/clients`, `GET /v1/clients/{id}`, and `PATCH` with
+  `{"status":"active"|"suspended"}`. The CLI gained `tenant list|suspend|activate` and
+  `client list|suspend|activate`. Account reads require the new `accounts:read` scope;
+  status changes require `tenants:write` and are audited.
+- **Durable control-plane audit for credential mutations.** Key issue, rotate, revoke,
+  and development seed write an `audit_outbox` row in the credential transaction. A
+  background writer drains it into the hash chain, and the CLI drains it before exit, so
+  a crash cannot leave an active credential with no audit event.
+- **Pepper rotation without a key reissue.** `AUTH_PREVIOUS_PEPPERS` keeps keys derived
+  with the previous pepper verifiable until those keys are reissued; new keys use the
+  current pepper.
+- **Explicit replica budget division.** `RATE_LIMIT_REPLICAS` divides the in-process rate
+  limits so a static single-org fleet can keep its cluster-wide promise approximately
+  true. It is documented as a bridge, not a shared limiter.
+- **Production logging and tracing controls.** `LOG_FORMAT=json`,
+  `OTEL_TRACES_SAMPLER`, and `OTEL_TRACES_SAMPLER_ARG`. The OTLP provider now applies the
+  configured sampler instead of always-on.
+- **Readiness covers the OAuth key set.** An OAuth-configured replica with no cached JWKS
+  is no longer ready, because every bearer JWT would fail closed. Set
+  `OAUTH_JWKS_REQUIRED_FOR_READINESS=false` when API-key traffic must survive an IdP
+  outage.
+- **Per-account cache invalidation.** A tenant/client status change names the affected
+  account on the revocation channel and drops only that account's cached credentials, not
+  every tenant's. The wildcard remains only as the oversized-id fallback.
+- **Audit outbox retry and dead-lettering.** A row that fails five times stops blocking
+  later rows, records `attempts` and `last_error`, and raises
+  `gateway_audit_outbox_dead_lettered_total`. `gateway_audit_outbox_pending` exposes the
+  backlog.
+
 - **Keyset pagination on every control-plane listing.** `GET /v1/keys`, `/v1/upstreams`,
   `/v1/routes`, `/v1/audit`, and `/v1/data-audit` take `limit` (default 100, max 1000) and
   an opaque `cursor`, and return `{"items": [...], "next_cursor": "..."}`. Cursors name
@@ -26,7 +56,41 @@ versions follow [Semantic Versioning](https://semver.org).
 - **`api-gateway prestop`.** A `preStop` hook for Kubernetes: the endpoint has to leave
   rotation before the drain starts, which the experiment showed is not optional.
 
+### Changed
+
+- **Production fails closed at more edges.** `METRICS_TOKEN` is required in production and
+  must be at least 32 characters, admin tokens must be at least 32 characters there, a
+  wildcard/public `ADMIN_BIND` is
+  refused unless `ADMIN_ALLOW_PUBLIC_BIND=true`, and `UPSTREAM_REQUIRE_HTTPS` defaults to
+  true in production. The control plane has a per-source-IP request ceiling. Breaking for
+  a production deployment that relied on an unauthenticated `/metrics`, a short admin
+  token, or a wildcard bind without the explicit opt-in. Also breaking for an existing
+  `http://` upstream row: re-register it as HTTPS, or set `UPSTREAM_REQUIRE_HTTPS=false`
+  before the upgrade, or the route table will fail to compile.
+
+- **Immediate account suspension requires a fully upgraded fleet.** Tenant/client status
+  changes publish a `tenant:`/`client:` cache invalidation that only this version
+  understands. During a rolling upgrade, older replicas treat it as an unknown key id and
+  keep their cached status until `AUTH_CACHE_TTL_SECS`; finish the rollout before relying
+  on immediate suspension across every replica.
+- **Panics and browser methods follow the same contract as other responses.** The panic
+  guard now returns the JSON error envelope with the request id, and CORS preflight
+  advertises `HEAD`, `PUT`, and `PATCH` in addition to the methods it already allowed.
+- **Route prefixes use the same unsafe-path rules as requests.** A prefix containing a
+  matrix parameter, backslash, or dot segment is rejected at write time instead of
+  becoming unreachable configuration.
+- **Rate-limit headers report the configured cluster budget.** With
+  `RATE_LIMIT_REPLICAS > 1`, `RateLimit-Limit` and the 429 body keep the configured value
+  while the local bucket is that replica's share.
+
 ### Fixed
+
+- **The data-audit batch ceiling respects PostgreSQL's bind limit.** The maximum is now
+  4,000 events (14 parameters each), below the 65,535-parameter ceiling; the previous
+  5,000 maximum would fail every batch above roughly 4,681.
+- **Data-audit retention is actually serialized and batched.** It now takes an advisory
+  lock and deletes in bounded batches, matching the comment that previously described a
+  lock the code did not take.
 
 - **A paginated listing no longer stops on an empty id, and a cursor names its listing.**
   An entity id may be empty, and the empty id sorts before every other id, so its cursor

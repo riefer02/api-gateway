@@ -75,10 +75,10 @@ and everyone may depend on it. That is what lets a new setting be added in one f
 
 | Aggregate | Module | Sole writer | Notes |
 |---|---|---|---|
-| Credentials | `src/auth/store/` | `ApiKeyStore` impls | Rotation is one transaction; see ADR 0006 |
+| Credentials | `src/auth/store/` | `ApiKeyStore` impls | Rotation is one transaction; audit intent commits through `audit_outbox`; see ADR 0006 |
 | Routes, upstreams | `src/admin/routes.rs` → `src/routing.rs` | admin (write), compiler (read) | The compiler re-validates every row at boot; the write path applies the same validators |
-| Tenants, clients | `src/admin/accounts.rs` | `AdminService` | Deletes are `RESTRICT`ed and reported as 409 |
-| Control-plane audit | `src/admin/audit.rs` | append-only hash chain | Never edited; verified by a command (ADR 0003) |
+| Tenants, clients | `src/admin/accounts.rs` | `AdminService` | Status changes are audited and clear every replica's credential cache; deletes are `RESTRICT`ed and reported as 409 |
+| Control-plane audit | `src/admin/audit.rs` | append-only hash chain | Drained from the durable outbox; never edited; verified by a command (ADR 0003) |
 | Data-plane audit | `src/audit.rs` | bounded queue, batch writer | Off the request path; may drop (ADR 0003) |
 | Configuration | `src/config.rs` | env at boot | Validated once; no module reads the environment |
 | Errors | `src/error.rs` | `AppError` | The only way to produce an HTTP failure |
@@ -104,7 +104,8 @@ state across a module boundary.
 | Exchange tokens | `auth::exchange::TokenExchange` | TTL + (tenant, user, audience) key |
 | MCP tool schemas | `mcp::schema::SchemaCache` | TTL + fields per tool |
 | Audit queue | `audit::ChannelAudit` | mpsc capacity; drops and counts |
-| Readiness | `state::Readiness` | TTL + grace |
+| Audit outbox | `audit_outbox` (Postgres) | drained in bounded batches; commits with the credential mutation |
+| Readiness | `state::Readiness` | TTL + grace; OAuth replicas also require a cached JWKS |
 
 Per-replica enforcement is deliberate and measured; see ADR 0005 before making a limit
 shared.
@@ -129,7 +130,9 @@ process does not emit.
 take `&Actor`, validate before the transaction, write the audit row in the same
 transaction (`admin/audit.rs`), expose it in `admin/http.rs` and `admin/cli.rs`, and
 document it in `docs/openapi.yaml`. The actor's scope check belongs in the HTTP adapter,
-where the credential is known.
+where the credential is known. If the mutation must commit inside the credential store,
+queue an `AuditIntent` in `audit_outbox` from that transaction instead; do not follow a
+committed mutation with a best-effort write.
 
 **A new module.** It must be reachable without a cycle and must not import `state` unless
 it is a composition root. If it owns mutable state, say what bounds it. Add it to this
@@ -145,8 +148,10 @@ here.
   opaque `cursor`, with the next cursor in the response body. Every sort key is
   immutable (`id`, `created_at`, `occurred_at`), so inserts, deletes, and even an edit to
   a route's path prefix cannot move a row across a page boundary.
-- **Rate limits and breakers are per replica** (ADR 0005). N replicas allow up to N × the
-  configured rate, and a breaker needs N × its threshold before every replica opens.
+- **Rate limits and breakers are per replica** (ADR 0005). `RATE_LIMIT_REPLICAS` divides
+  the local rate budgets for a static fleet, but uneven load still overshoots and an
+  autoscaler moves the divisor. A breaker needs N × its threshold before every replica
+  opens.
 - **Control-plane writes serialise** on one advisory lock so the audit chain has a single
   writer (ADR 0003). Fine at operator speed; it is not a bulk-import path.
 - **Audit verification is O(rows) and manual.** It pages, so memory is bounded, but a

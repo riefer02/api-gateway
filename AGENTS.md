@@ -39,14 +39,18 @@ Delete anything a linter, test, or type already enforces. No repo tours.
 - Postgres is the source of truth for credentials and routes, but never on the request
   path: compile to memory at boot, swap atomically on version bump.
 - Admin mutations go through `src/admin`; the CLI is one adapter over that service.
-  Every mutation records an audit row with the actor bound to the admin token, and the
-  `detail` payload holds identifiers only — never tokens or verifier material.
+  Every mutation records an audit event with the actor bound to the admin token. SQL-only
+  mutations write the chained row in the same transaction; credential-store mutations
+  write an `audit_outbox` row in the same transaction and a worker drains it into the
+  chain. The `detail` payload holds identifiers only — never tokens or verifier material.
 - Limits and breakers are in-process state (`src/limits.rs`). They are per replica and
   deliberately not shared; do not add cross-request locks outside those structures.
   The JWKS and token-exchange caches are the exception: their locks are short, and the
   JWKS refresh mutex is a single-flight fetch, never held across a proxied request.
 - Anything personal — local deploy config, credentials, scratch notes — lives in
   `.local/`, which is gitignored. Never reference a personal path from tracked files.
+- Tracked docs stay product-neutral: no customer, employer, prospect, or internal project
+  names, and no interview or deal context. Keep that material in `.local/`.
 
 ## Working style
 

@@ -33,6 +33,22 @@ paths:
           description: Listening
 
   /v1/tenants:
+    get:
+      tags: [tenants]
+      summary: List tenants
+      description: Requires `accounts:read`. Ordered by immutable id.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of tenants
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TenantList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
     post:
       tags: [tenants]
       summary: Create a tenant
@@ -58,6 +74,46 @@ paths:
           $ref: "#/components/responses/BadRequest"
 
   /v1/tenants/{id}:
+    get:
+      tags: [tenants]
+      summary: Read a tenant
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: The tenant
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Tenant"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      tags: [tenants]
+      summary: Suspend or reactivate a tenant
+      description: |
+        Requires `tenants:write`. The change is audited and invalidates every
+        cached credential on every replica immediately, so all of the tenant's
+        clients stop authenticating without waiting for `AUTH_CACHE_TTL_SECS`.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StatusPatch"
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Tenant"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
     delete:
       tags: [tenants]
       summary: Delete a tenant
@@ -73,6 +129,26 @@ paths:
           $ref: "#/components/responses/Conflict"
 
   /v1/clients:
+    get:
+      tags: [clients]
+      summary: List clients
+      description: Requires `accounts:read`. Optionally filtered by tenant.
+      parameters:
+        - name: tenant_id
+          in: query
+          schema:
+            type: string
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of clients
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
     post:
       tags: [clients]
       summary: Create a client inside a tenant
@@ -101,6 +177,45 @@ paths:
           $ref: "#/components/responses/Conflict"
 
   /v1/clients/{id}:
+    get:
+      tags: [clients]
+      summary: Read a client
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: The client
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Client"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      tags: [clients]
+      summary: Suspend or reactivate a client
+      description: |
+        Requires `tenants:write`. The change is audited and invalidates every
+        cached credential on every replica immediately.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StatusPatch"
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Client"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
     delete:
       tags: [clients]
       summary: Delete a client
@@ -490,6 +605,56 @@ components:
         type: string
 
   schemas:
+    StatusPatch:
+      type: object
+      required: [status]
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          enum: [active, suspended]
+    Tenant:
+      type: object
+      required: [id, status]
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+          enum: [active, suspended]
+    TenantList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Tenant"
+        next_cursor:
+          type: [string, "null"]
+          description: Pass as `cursor` for the next page; null when the listing ends.
+    Client:
+      type: object
+      required: [id, tenant_id, status]
+      properties:
+        id:
+          type: string
+        tenant_id:
+          type: string
+        status:
+          type: string
+          enum: [active, suspended]
+    ClientList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Client"
+        next_cursor:
+          type: [string, "null"]
+          description: Pass as `cursor` for the next page; null when the listing ends.
     IssuedKey:
       type: object
       required: [key_id, token, scopes]

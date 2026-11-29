@@ -15,8 +15,12 @@ impl AdminService {
     ) -> Result<(), AdminError> {
         validate_id("upstream", id)?;
 
-        let url = routing::validate_upstream_url(base_url, &self.routing.allow_hosts)
-            .map_err(AdminError::Invalid)?;
+        let url = routing::validate_upstream_url(
+            base_url,
+            &self.routing.allow_hosts,
+            self.routing.require_https,
+        )
+        .map_err(AdminError::Invalid)?;
         // The same verdict the compiler will reach, applied at write time so a
         // stored row cannot fail every subsequent reload.
         routing::reject_literal_egress(&url, self.routing.egress).map_err(AdminError::Invalid)?;

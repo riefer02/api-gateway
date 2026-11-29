@@ -26,8 +26,8 @@ themselves and the host OS.
 | Credential theft from a database dump | Verifiers only, HMAC-SHA256 with a server pepper; the secret is never stored | A leaked pepper plus a leaked dump is offline-crackable only if the secret is weak; secrets are 256-bit |
 | Key guessing | 256-bit secrets, constant-time comparison, rate limits on the auth path | None practical |
 | Key id enumeration | Lookup by id then constant-time verify; auth failures are indistinguishable | Timing on the id lookup remains theoretically observable |
-| Stolen admin token | Separate listener, named tokens with scopes, not exposed by default | No mTLS/OIDC yet; rotate the token |
-| SSRF through route config | Upstream allowlist enforced at write and compile; redirects disabled; credentials in URLs rejected; resolved addresses filtered by `UPSTREAM_EGRESS` at connect time, IP literals at compile time | The default policy blocks loopback, link-local and the two common metadata endpoints, not every provider's; `allow-all` removes the filter |
+| Stolen admin token | Separate listener, named tokens with scopes, per-source-IP request ceiling, production token length floor, wildcard binds refused unless explicitly allowed | No mTLS/OIDC yet; rotate the token; a network policy is still the boundary when the bind is public |
+| SSRF through route config | Upstream allowlist enforced at write and compile; redirects disabled; credentials in URLs rejected; production requires HTTPS by default; resolved addresses filtered by `UPSTREAM_EGRESS` at connect time, IP literals at compile time | The default policy blocks loopback, link-local and the two common metadata endpoints, not every provider's; `allow-all` and `UPSTREAM_REQUIRE_HTTPS=false` are explicit downgrades |
 | Path confusion (authorize one path, forward another) | Dot segments, backslashes, and matrix-parameter `;`/`%3b` rejected before matching | Upstreams that double-decode other encodings (e.g. `%252e`) remain out of our control |
 | Request smuggling | Hyper rejects ambiguous `Content-Length`/`Transfer-Encoding`; hop-by-hop and `Connection`-named headers stripped | Depends on hyper's parser |
 | Credential leakage to upstreams | `Authorization`, `Cookie`, `Host`, and forwarded headers stripped before forwarding | Upstreams that need caller identity get an exchanged token, never the inbound one |
@@ -37,14 +37,15 @@ themselves and the host OS.
 | Prompt injection through tool output | Tool allow-lists, write-tool approval (roadmap), response caps, and audit | The gateway cannot make an unsafe or over-broad tool safe; record-level authz belongs in the data layer |
 | Cross-tenant route access | Optional `routes.tenant_id`; a tenant route is invisible to other tenants and never falls through to a shorter prefix | A shared route with broad scopes is reachable by every tenant by design |
 | Browser origin abuse / DNS rebinding | `Origin` is validated against an exact allow-list when CORS is configured; preflight is answered before auth; upstream CORS headers are stripped | With CORS unset, browser clients are not origin-checked; an MCP deployment should configure the allow-list |
-| Audit tampering or gaps | Control-plane rows are hash-chained and `admin audit verify` walks the chain; clearing a row's chain marker, editing it, reordering it, or placing a row outside the chain after it started breaks verification. Per-call audit is route-gated with status-derived decisions, a bounded queue and explicit drop/write-failure metrics; identifiers only | The chain is unkeyed and starts at the oldest retained row, so a writer who can recompute the suffix, clear a marker *and* rewrite what follows, or remove the oldest rows is not detected; export to an append-only sink for that threat |
+| Audit tampering or gaps | Control-plane rows are hash-chained and `admin audit verify` walks the chain; clearing a row's chain marker, editing it, reordering it, or placing a row outside the chain after it started breaks verification. Credential mutations write their audit intent to `audit_outbox` in the same transaction, so a crash cannot leave an active key with no event. Per-call audit is route-gated with status-derived decisions, a bounded queue and explicit drop/write-failure metrics; identifiers only | The chain is unkeyed and starts at the oldest retained row, so a writer who can recompute the suffix, clear a marker *and* rewrite what follows, or remove the oldest rows is not detected; export to an append-only sink for that threat. Data-plane audit still drops under sustained overload by design. |
 | Secret leakage to logs | No secret is logged; upstream errors logged by kind, not `Display`; request ids sanitized; tool arguments are not audited | URL paths and tool arguments may still contain caller-chosen secrets if callers put them there |
 | Resource exhaustion | Body limits, whole-request deadline, header-read timeout, connection cap, per-IP and per-tenant rate limits, cached readiness probe | In-process limits are per replica |
 | Amplification via retries | Idempotent, body-less retries only, gated by a token-bucket retry budget | Retried requests still reach the upstream twice |
 | Spoofed client identity | Forwarding headers are believed only from `TRUSTED_PROXIES`; the chain is walked right to left, skipping trusted hops | A misconfigured trusted CIDR lets a caller spoof its address |
 | Tenant isolation failure | Tenant/client status checked per request; scopes per route | A single cache entry serves one key; no cross-tenant sharing |
-| Revocation lag | In-process revoke invalidates immediately; cross-process bounded by `AUTH_CACHE_TTL_SECS` | Set the TTL to your revocation SLA |
-| Metrics endpoint disclosure | `METRICS_TOKEN` gates `/metrics`; unset is documented and surfaced at boot | An unset token leaves it open to anyone who can reach the port |
+| Revocation lag | In-process revoke and account status changes invalidate immediately; cross-process via `pg_notify` names the affected tenant or client (a wildcard is the oversized-id fallback), with `AUTH_CACHE_TTL_SECS` only as the fallback for a disconnected listener | A replica whose listener is down still waits out the TTL |
+| Metrics endpoint disclosure | `METRICS_TOKEN` gates `/metrics` and is required in production | Development deployments may still run with it unset |
+| Credential rotation without an outage | New keys use `AUTH_PEPPER`; `AUTH_PREVIOUS_PEPPERS` keeps existing keys verifiable | Remove a previous pepper only after every key issued under it has been reissued or revoked; the cache lifetime is not the migration window |
 | Container breakout | Distroless, non-root, no shell, no package manager | Standard container hardening still applies |
 
 ## Assumptions
@@ -62,7 +63,11 @@ themselves and the host OS.
 ## Open work
 
 - mTLS or OIDC for the admin listener, replacing static tokens.
-- Distributed rate limiting so limits hold across replicas.
+- Distributed rate limiting so limits hold across replicas. `RATE_LIMIT_REPLICAS` only
+  divides a static budget.
+- A durable sink for data-plane audit; the in-process queue still drops under sustained
+  overload by design.
+- TLS verification for the Postgres connection, or a deployment check that requires it.
 - Tool-schema pinning and drift alerts; approval workflow for write tools.
 - Opaque-token introspection, with an explicit outage policy.
 - Static upstream credentials, if a customer cannot use token exchange: envelope

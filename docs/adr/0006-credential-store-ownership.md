@@ -36,6 +36,11 @@ plane alike.
 - **`replace_key` is the one destructive operation**, used only by the development seed,
   which needs a fixed id (`dev-local`) and a fresh verifier on every boot. It is named for
   what it does rather than hidden behind `insert`.
+- **The store also owns the audit intent.** Because the credential transaction is
+  internal, the audited variants take `AuditIntent` values and write `audit_outbox` rows in
+  that same transaction. A background writer turns them into chained `audit_events`. The
+  alternative—an audit write after the mutation commits—reopens the window this ADR
+  closed, just for the audit row instead of the credential.
 
 The control-plane admin module keeps the SQL for its own entities — tenants, clients,
 routes, upstreams — and the audit chain keeps its own. The rule is one owner per table,
@@ -46,6 +51,8 @@ not "no SQL outside a repository layer".
 - The trait grows by three methods (list, rotate, replace). That is the price of the
   boundary; every method is used by the control plane, and none is a pass-through.
 - Rotation is atomic, and a failed rotation leaves the old key exactly as it was.
+- A committed credential mutation always has a durable audit intent. The chained row may
+  lag the mutation by one outbox drain, but it cannot be silently absent.
 - The test double implements the same operations, so control-plane listing is testable
   without Postgres.
 - The development seed is no longer atomic with tenant/client creation. It is

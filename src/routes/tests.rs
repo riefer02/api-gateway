@@ -22,6 +22,30 @@ async fn health_is_public() {
 }
 
 #[tokio::test]
+async fn panics_use_the_json_envelope_and_carry_the_request_id() {
+    let response = crate::app::build_app(&testing::config(), testing::empty_state())
+        .oneshot(
+            Request::builder()
+                .uri("/__panic")
+                .header("x-request-id", "panic-test-id")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let body = to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON envelope");
+
+    assert_eq!(json["error"]["code"], "internal_error");
+    assert_eq!(json["error"]["request_id"], "panic-test-id");
+}
+
+#[tokio::test]
 async fn unknown_routes_use_the_json_envelope() {
     let (app, token) = testing::app("https://upstream.test", std::time::Duration::from_secs(1));
 
@@ -1363,6 +1387,20 @@ async fn cors_preflight_is_answered_before_auth_and_other_origins_are_refused() 
         allowed_headers.contains("x-run-id"),
         "a browser client must be allowed to send the correlation id"
     );
+
+    let allowed_methods = preflight
+        .headers()
+        .get("access-control-allow-methods")
+        .unwrap()
+        .to_str()
+        .unwrap();
+
+    for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+        assert!(
+            allowed_methods.contains(method),
+            "browser routes may use {method}; the preflight said {allowed_methods}"
+        );
+    }
     let probe = app
         .clone()
         .oneshot(

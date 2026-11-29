@@ -7,13 +7,24 @@ data:
   HOST: 0.0.0.0
   PORT: "8080"
   LOG_LEVEL: info
+  LOG_FORMAT: json
+  # The pod must bind the wildcard address; the NetworkPolicy is the boundary,
+  # so the production bind check is explicitly waived here.
   ADMIN_BIND: 0.0.0.0:9090
+  ADMIN_ALLOW_PUBLIC_BIND: "true"
+  ADMIN_RATE_LIMIT_PER_MINUTE: "120"
   ADMIN_TIMEOUT_SECS: "10"
   AUDIT_RETENTION_DAYS: "90"
   AUTH_CACHE_TTL_SECS: "30"
   UPSTREAM_ALLOW_HOSTS: billing.internal,swapi.dev
+  # Internal services may be HTTP; set this to false only when the network is
+  # the boundary. The default in production is true.
+  UPSTREAM_REQUIRE_HTTPS: "true"
   ROUTE_REFRESH_INTERVAL_MS: "2000"
   RATE_LIMIT_BACKEND: local
+  # Approximation for the two-replica baseline. HPA can scale above this, and
+  # a shared limiter is still the real fix.
+  RATE_LIMIT_REPLICAS: "2"
   RATE_LIMIT_IP_PER_MINUTE: "600"
   RATE_LIMIT_TENANT_PER_MINUTE: "6000"
   RATE_LIMIT_USER_PER_MINUTE: "600"
@@ -52,3 +63,5 @@ data:
   DB_ACQUIRE_TIMEOUT_SECS: "5"
   # Uncomment when an OTLP collector exists.
   # OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector.observability:4317
+  # OTEL_TRACES_SAMPLER: parent_based_traceidratio
+  # OTEL_TRACES_SAMPLER_ARG: "0.1"

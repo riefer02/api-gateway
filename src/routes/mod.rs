@@ -8,7 +8,7 @@ mod metrics;
 mod upstream;
 
 pub(crate) fn router(state: state::AppState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/", get(home::index))
         .route("/health", get(health::live))
         .route("/ready", get(health::ready))
@@ -21,11 +21,21 @@ pub(crate) fn router(state: state::AppState) -> Router {
         .route(
             "/.well-known/oauth-protected-resource/{*path}",
             get(metadata::protected_resource),
-        )
-        // Everything else is resolved against the route table, which also
-        // owns authentication and authorization for proxied traffic.
+        );
+
+    #[cfg(test)]
+    let router = router.route("/__panic", get(panic_for_test));
+
+    // Everything else is resolved against the route table, which also owns
+    // authentication and authorization for proxied traffic.
+    router
         .fallback(upstream::dispatch)
         .with_state(state)
+}
+
+#[cfg(test)]
+async fn panic_for_test() -> axum::http::StatusCode {
+    panic!("test panic");
 }
 
 #[cfg(test)]

@@ -18,8 +18,10 @@ curl -s -H "Authorization: Bearer $METRICS_TOKEN" localhost:8080/metrics \
 ```
 
 `/ready` fails when the route table has not refreshed within its staleness window, when the
-compiler rejected the current configuration, or when Postgres has been unreachable for
-longer than the credential cache can cover. A short database blip is tolerated on purpose:
+compiler rejected the current configuration, when OAuth is configured but no JWKS is
+cached, or when Postgres has been unreachable for longer than the credential cache can
+cover. Set `OAUTH_JWKS_REQUIRED_FOR_READINESS=false` only when API-key traffic must stay
+in rotation through an identity-provider outage. A short database blip is tolerated on purpose:
 the process can still serve from cache, and draining the fleet would turn the blip into an
 outage. It does **not** mean the process is unhealthy: keep it running so it can recover.
 
@@ -30,8 +32,18 @@ api-gateway admin key rotate <key-id>
 ```
 
 Issues a replacement with the same client, scopes, and remaining lifetime, then revokes the
-old key. An already-expired key is refused (`409`); issue a new key instead. The token is printed once. If the revoke fails, the replacement is revoked again
-automatically, so you never leave an unprinted active key behind.
+old key in one transaction. An already-expired key is refused (`409`); issue a new key
+instead. The token is printed once. If the old key is missing or already revoked, no
+replacement is inserted, so you never leave an unprinted active key behind.
+
+## Rotate the key pepper
+
+Set the new value in `AUTH_PEPPER`, move the old value into `AUTH_PREVIOUS_PEPPERS`, and
+roll the fleet. New keys use the new pepper; keys issued with the old one keep verifying.
+Keep the old pepper until every API key issued under it has been rotated or revoked.
+`AUTH_CACHE_TTL_SECS` is irrelevant here: the cached value is a verifier, and every cache
+miss or restart must still derive it with the pepper the key was issued under. Removing
+the entry earlier makes those keys fail immediately.
 
 ## Revoke access
 
@@ -42,12 +54,22 @@ api-gateway admin key revoke <key-id>
 Immediate in this process and broadcast to every replica over Postgres `LISTEN/NOTIFY`.
 The cache TTL (`AUTH_CACHE_TTL_SECS`) is only the fallback if a replica's listener drops.
 
-Suspending a whole client or tenant is a database operation today:
+Suspend a client or a whole tenant through the control plane. The change is audited and
+invalidates that account's cached credentials on every replica immediately, so it does
+not wait for `AUTH_CACHE_TTL_SECS`:
 
-```sql
-UPDATE clients SET status = 'suspended' WHERE id = 'acme-app';
-UPDATE tenants SET status = 'suspended' WHERE id = 'acme';
+```bash
+api-gateway admin client suspend acme-app
+api-gateway admin tenant suspend acme
 ```
+
+Reactivate with `client activate` / `tenant activate`. Both actions require the
+`tenants:write` admin scope, and `tenant list` / `client list` require `accounts:read`.
+
+During a rolling upgrade, replicas still running the previous build do not understand the
+`tenant:`/`client:` invalidation payloads; finish the rollout before relying on immediate
+suspension across the fleet. Until then, those replicas fall back to
+`AUTH_CACHE_TTL_SECS`.
 
 ## Revoke an OAuth user
 
@@ -126,6 +148,20 @@ upgraded) are counted as outside the chain, not trusted. A mixed-version rollout
 therefore look like a break until every replica runs the current version: verify after the
 upgrade, not during it. The chain is unkeyed and anchored at the oldest retained row, so it
 detects edits and reordering, not a writer who recomputes the suffix or prunes the head.
+
+Credential mutations queue their audit intent in `audit_outbox`. A row that fails five
+times is left in place with `attempts` and `last_error` set, stops blocking later rows, and
+raises `gateway_audit_outbox_dead_lettered_total`. Inspect it with:
+
+```sql
+SELECT id, actor, action, subject, attempts, last_error
+FROM audit_outbox
+WHERE attempts >= 5
+ORDER BY id;
+```
+
+A backlog is `gateway_audit_outbox_pending`; it should return to zero within a second on a
+healthy database.
 
 ## Decommission
 
@@ -232,23 +268,28 @@ timeout logs `drain timed out; exiting with connections still open` and exits 0.
 1. `just check` is green.
 2. Migrations run on `serve` boot, or explicitly with `api-gateway admin migrate`;
    a failed migration aborts startup. Other admin commands do not migrate.
-3. `AUTH_PEPPER` and `ADMIN_TOKENS` come from the secret store, never from the image.
-4. `UPSTREAM_ALLOW_HOSTS` is non-empty in production.
-5. `/ready` is in the load balancer; `/health` is the liveness probe.
-6. Scrape `/metrics` from the monitoring network only.
-7. `TRUSTED_PROXIES` names the edge proxy's actual address on the network the
+3. `AUTH_PEPPER`, `ADMIN_TOKENS`, and `METRICS_TOKEN` come from the secret store, never
+   from the image. Production rejects a short admin token and a missing metrics token.
+4. `UPSTREAM_ALLOW_HOSTS` is non-empty in production. `UPSTREAM_REQUIRE_HTTPS` stays true
+   unless the upstream is internal and the network is the boundary. `DATABASE_URL` uses
+   `sslmode=require` or `verify-full`, not `prefer` or `disable`.
+5. `ADMIN_BIND` is loopback or private. A wildcard/public bind requires
+   `ADMIN_ALLOW_PUBLIC_BIND=true` and a NetworkPolicy or mesh in front of it.
+6. `/ready` is in the load balancer; `/health` is the liveness probe.
+7. Scrape `/metrics` from the monitoring network only.
+8. `TRUSTED_PROXIES` names the edge proxy's actual address on the network the
    gateway sees. Verify it end to end: send a request through the edge and confirm
    the audit row (or the upstream's `X-Forwarded-For`) shows the caller, not the
    proxy. If it shows the proxy, every caller shares one per-IP bucket and the audit
    address is wrong.
-8. If OAuth is enabled, `OAUTH_AUDIENCE` is this endpoint's unique audience, the
+9. If OAuth is enabled, `OAUTH_AUDIENCE` is this endpoint's unique audience, the
    issuer metadata advertises PKCE `S256`, and `/.well-known/oauth-protected-resource`
    is reachable without a token.
-9. `CORS_ALLOWED_ORIGINS` lists exact browser origins (if any); server-to-server
-   connectors do not need it. A wildcard is rejected at boot. If OAuth is enabled,
-   allow egress from the gateway to the IdP's `OAUTH_JWKS_URI` and
-   `OAUTH_TOKEN_ENDPOINT` on 443; a default-deny NetworkPolicy will otherwise block
-   every OAuth request.
-10. `DATA_AUDIT_ENABLED` is true and the data-audit tables are in the backup set.
-11. Tool policies are `off` or an explicit allow-list; a route left in `off` mode
+10. `CORS_ALLOWED_ORIGINS` lists exact browser origins (if any); server-to-server
+    connectors do not need it. A wildcard is rejected at boot. If OAuth is enabled,
+    allow egress from the gateway to the IdP's `OAUTH_JWKS_URI` and
+    `OAUTH_TOKEN_ENDPOINT` on 443; a default-deny NetworkPolicy will otherwise block
+    every OAuth request.
+11. `DATA_AUDIT_ENABLED` is true and the data-audit tables are in the backup set.
+12. Tool policies are `off` or an explicit allow-list; a route left in `off` mode
     is a deliberate decision, not an oversight.

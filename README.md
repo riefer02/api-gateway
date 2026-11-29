@@ -8,7 +8,7 @@ A production-shaped HTTP API gateway in Rust: authenticates API keys, resolves r
 Postgres, enforces per-route scopes and per-tenant limits, and proxies to allowlisted
 upstreams with streaming bodies, strict header hygiene, tracing, and metrics.
 
-**At a glance:** ~17k lines of Rust, 284 tests, one binary, a distroless image with no
+**At a glance:** ~24k lines of Rust, 327 tests, one binary, a distroless image with no
 shell, and a measured +0.33 ms p50 over a direct call at 77k req/s.
 
 Built on axum 0.8, sqlx 0.9, reqwest 0.13, and OpenTelemetry 0.33. Designed to be cloned
@@ -27,7 +27,8 @@ control plane is both a CLI and an HTTP API.
 The guarantees are structural where they can be:
 
 - **Configuration fails closed.** A production deployment cannot start with a development
-  secret, an empty upstream allowlist, or a missing pepper.
+  secret, an empty upstream allowlist, a missing pepper, an unauthenticated metrics
+  endpoint, a public admin bind without an explicit opt-in, or a short admin token.
 - **Postgres is not on the steady-state request path.** Policy is compiled to memory and
   swapped atomically. A credential-cache miss is one bounded read, and readiness keeps the
   last good snapshot while that cache can still serve — the readiness window is never
@@ -53,8 +54,10 @@ The guarantees are structural where they can be:
 
 Known limits, stated rather than discovered:
 
-- Rate limits, retry budgets and circuit breakers are per replica: N replicas enforce
-  N × the configured rate.
+- Rate limits, retry budgets and circuit breakers are per replica. `RATE_LIMIT_REPLICAS`
+  divides the local rate budgets so a static fleet keeps its cluster-wide promise
+  approximately true; uneven load still overshoots, and a shared limiter is still the
+  real fix at scale.
 - Not independently audited. The threat model, the controls it claims, and the tests that
   enforce them live in [`docs/threat-model.md`](docs/threat-model.md) and
   [`SECURITY.md`](SECURITY.md).
@@ -92,7 +95,7 @@ The shell does not read `.env`; load it first (or copy the token printed by
 set -a; . ./.env; set +a
 
 curl -s localhost:8080/health          # liveness
-curl -s localhost:8080/ready           # readiness (checks Postgres)
+curl -s localhost:8080/ready           # readiness (Postgres and JWKS when OAuth is on)
 curl -s -H "Authorization: Bearer dev-local.$DEV_API_KEY_SECRET" \
      localhost:8080/swapi/people/1
 ```
@@ -160,7 +163,13 @@ Two adapters over one `AdminService`. The CLI is best for a shell or a deploy sc
 
 ```bash
 api-gateway admin tenant create acme
+api-gateway admin tenant list
+api-gateway admin tenant suspend acme
+api-gateway admin tenant activate acme
 api-gateway admin client create acme-app --tenant acme
+api-gateway admin client list --tenant acme
+api-gateway admin client suspend acme-app
+api-gateway admin client activate acme-app
 api-gateway admin key create --client acme-app --scope read --expires-in-days 90
 api-gateway admin key rotate <key-id>
 api-gateway admin key revoke <key-id>
@@ -178,9 +187,9 @@ api-gateway admin client rm acme-app
 api-gateway admin tenant rm acme
 ```
 
-Every listing — `key list`, `route list`, `upstream list`, `audit list`, `audit data` —
-returns one page: default 100 rows, maximum 1000 (`--limit`), and prints the `--cursor` for
-the next page when more exist. The HTTP listings page the same way, with `limit` and
+Every listing — `tenant list`, `client list`, `key list`, `route list`, `upstream list`,
+`audit list`, `audit data` — returns one page: default 100 rows, maximum 1000 (`--limit`),
+and prints the `--cursor` for the next page when more exist. The HTTP listings page the same way, with `limit` and
 `cursor`, and return `{"items": [...], "next_cursor": "..."}`. Cursors are keyset-based and
 sorted on immutable columns, so a key issued, a route added or re-prefixed, or an audit
 row written between pages cannot shift the boundary; see `docs/openapi.yaml`.
@@ -199,15 +208,18 @@ to enable it; each name becomes the audit identity for everything that token doe
 # no scope list = full admin
 ADMIN_TOKENS="alice:replace-with-a-long-random-token,bob:another-long-random-token"
 # scoped: readable config, but no writes and no key access
-ADMIN_TOKENS="auditor:replace-with-a-long-random-token:config:read+audit:read"
+ADMIN_TOKENS="auditor:replace-with-a-long-random-token:accounts:read+config:read+audit:read"
 ```
 
-Scopes: `tenants:write`, `keys:read`, `keys:write`, `config:read`, `config:write`,
-`audit:read`. A token with no scope list gets `*`. A request outside its scopes returns
-`403` before touching the database.
+Scopes: `accounts:read`, `tenants:write`, `keys:read`, `keys:write`, `config:read`,
+`config:write`, `audit:read`. A token with no scope list gets `*`. A request outside its
+scopes returns `403` before touching the database. Suspending a tenant or client is
+audited and invalidates that account's cached credentials on every replica immediately,
+so an emergency revocation does not wait for `AUTH_CACHE_TTL_SECS`.
 
 `ADMIN_TOKEN=...` still works for a single shared credential and maps to the actor
-`admin`. Tokens must be at least 16 characters; the listener stays off when neither is set.
+`admin`. Tokens must be at least 16 characters, and at least 32 in production; the
+listener stays off when neither is set.
 
 ```bash
 # Set these to the tokens you configured in ADMIN_TOKENS.
@@ -229,6 +241,12 @@ curl -s -X POST "$ADMIN/v1/keys" \
   -H "Authorization: Bearer $TOKEN" \
   -H "content-type: application/json" \
   -d '{"client_id":"acme-app","scopes":["read"],"expires_in_days":90}'
+
+# Suspend a client or tenant; that account's cache is invalidated on every replica.
+curl -s -X PATCH "$ADMIN/v1/tenants/acme" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" \
+  -d '{"status":"suspended"}'
 ```
 
 Full surface in [`docs/openapi.yaml`](docs/openapi.yaml). Tokens are shown exactly once and
@@ -250,14 +268,16 @@ api-gateway admin audit list --limit 20
 2026-11-12 18:31:09.04 +00:00  bob    route.put     billing-v1  127.0.0.1
 ```
 
-SQL-only mutations commit their audit row in the same transaction. Key issuance and
-rotation go through the credential store, so their audit write follows the mutation and a
-failure is logged rather than reported as a failed operation.
+SQL-only mutations commit their audit row in the same transaction. Key issuance,
+rotation, and revocation go through the credential store, which writes the audit intent
+to `audit_outbox` in the same transaction; a background writer drains it into the chained
+log. A crash between the credential write and the chain write leaves a durable outbox row,
+not an unaudited credential.
 
 Because the admin listener shares the process, a revoke invalidates the credential cache
-immediately. Revocations are also broadcast on a Postgres channel, so every replica drops
-the entry at the same moment; `AUTH_CACHE_TTL_SECS` is only the fallback for a replica
-whose listener is disconnected.
+immediately. Revocations and account status changes are also broadcast on a Postgres
+channel, so every replica drops the affected cached credentials at the same moment;
+`AUTH_CACHE_TTL_SECS` is only the fallback for a replica whose listener is disconnected.
 
 ### Per-call data audit
 
@@ -277,7 +297,8 @@ appear. Writes go through a bounded queue and a batched insert; a full queue inc
 
 - **Rate limits**: token buckets per client IP (before authentication), per tenant,
   per user, and per tool per tenant. `429` carries `Retry-After` and `RateLimit-*`.
-  In-process and per replica, so N replicas enforce N times the configured rate.
+  In-process and per replica; `RATE_LIMIT_REPLICAS` divides the local budget for a static
+  fleet, but the number is approximate when traffic is uneven or the replica count moves.
 - **MCP policy**: routes may enforce a role-based tool allow-list; denied calls are
   JSON-RPC errors, `tools/list` is filtered, and every authenticated call is audited
   with the user, assistant, tool, and decision. Tool arguments are checked against
@@ -349,7 +370,8 @@ This table is the specification.
 
 ## Observability
 
-`GET /metrics` renders Prometheus text. Set `METRICS_TOKEN` to require a bearer token.
+`GET /metrics` renders Prometheus text. `METRICS_TOKEN` requires a bearer token and is
+mandatory in production.
 
 | Metric | Labels |
 |---|---|
@@ -362,6 +384,9 @@ This table is the specification.
 | `gateway_retry_budget_exhausted_total` | `upstream` |
 | `gateway_auth_cache_total` | `result` |
 | `gateway_admin_auth_failures_total` | — |
+| `gateway_admin_rate_limited_total` | — |
+| `gateway_audit_outbox_pending` | — (0+; drains in the background) |
+| `gateway_audit_outbox_dead_lettered_total` | — |
 | `gateway_connections_rejected_total` | — |
 | `gateway_ready` | — (0/1, set by `/ready`) |
 | `gateway_oauth_jwks_ready` | — (0/1; key set loaded) |
@@ -410,16 +435,21 @@ defaults; `cargo run -- serve --check-config` prints resolved values with secret
 | `APP_ENV` | — (required) | `development` or `production` |
 | `HOST` / `PORT` | `127.0.0.1` / `8080` | Bind address |
 | `LOG_LEVEL` | `info` | `tracing` filter |
-| `DATABASE_URL` | — (required) | Postgres connection string |
-| `AUTH_PEPPER` | dev value | Required in production; rotating it invalidates keys |
+| `LOG_FORMAT` | `text` | `text` or `json`; `json` is recommended in production |
+| `DATABASE_URL` | — (required) | Postgres connection string; production should include `sslmode=require` or `verify-full` |
+| `AUTH_PEPPER` | dev value | Required in production; new keys are derived with it |
+| `AUTH_PREVIOUS_PEPPERS` | — | Old peppers that still verify existing keys; keep them until every key issued under them is reissued or revoked. At most 4 |
 | `AUTH_CACHE_TTL_SECS` | `30` | Credential cache lifetime (max 3600); `0` disables |
-| `METRICS_TOKEN` | unset | Requires a bearer token on `/metrics` when set |
+| `METRICS_TOKEN` | unset | Requires a bearer token on `/metrics`; required in production (at least 32 characters, no `CHANGE_ME`) |
 | `ADMIN_TOKEN` | unset | Single shared token, actor `admin` |
-| `ADMIN_TOKENS` | unset | `name:token[:scope+scope]`; enables the control plane and names the actor |
-| `ADMIN_BIND` | `127.0.0.1:9090` | Control-plane listener |
+| `ADMIN_TOKENS` | unset | `name:token[:scope+scope]`; enables the control plane and names the actor; production tokens are at least 32 characters |
+| `ADMIN_BIND` | `127.0.0.1:9090` | Control-plane listener; a wildcard/public bind is refused in production unless `ADMIN_ALLOW_PUBLIC_BIND=true` |
+| `ADMIN_ALLOW_PUBLIC_BIND` | `false` | Explicit opt-out for a control plane behind a network policy or service mesh |
+| `ADMIN_RATE_LIMIT_PER_MINUTE` | `120` | Per-source-IP control-plane ceiling; `0` disables |
 | `DEV_API_KEY_SECRET` | — | Seeded key; rejected in production |
 | `DEV_API_KEY_SCOPES` | `read` | Scopes for the seeded key |
 | `UPSTREAM_ALLOW_HOSTS` | — | Comma-separated allowlist; required in production |
+| `UPSTREAM_REQUIRE_HTTPS` | `true` in production, `false` in development | Refuse an `http://` upstream base URL; set `false` only for an internal service whose network is the boundary |
 | `UPSTREAM_EGRESS` | `deny-link-local` | What an allowed host may resolve to: `deny-link-local`, `deny-private`, `allow-all` |
 | `UPSTREAM_MAX_CONCURRENCY` | `0` | In-flight requests per upstream, per replica; `0` disables the bulkhead |
 | `UPSTREAM_QUEUE_TIMEOUT_MS` | `0` | How long to wait for a bulkhead permit; `0` sheds immediately |
@@ -428,6 +458,7 @@ defaults; `cargo run -- serve --check-config` prints resolved values with secret
 | `MCP_TOOL_SCHEMA_TTL_SECS` | `300` | How long a learned tool schema is trusted; `0` disables argument validation |
 | `MCP_FILTER_MAX_BYTES` | `1048576` | Largest `tools/list` body buffered for filtering; larger catalogues are refused |
 | `RATE_LIMIT_BACKEND` | `local` | `redis` is rejected until implemented |
+| `RATE_LIMIT_REPLICAS` | `1` | Divides the local budgets by the replica count; an approximation for a static fleet, not a shared limiter |
 | `RATE_LIMIT_IP_PER_MINUTE` | `600` | Pre-auth abuse control; `0` disables |
 | `RATE_LIMIT_TENANT_PER_MINUTE` | `6000` | Per-tenant fairness; `0` disables |
 | `RATE_LIMIT_USER_PER_MINUTE` | `600` | Per-user fairness for OAuth callers; `0` disables |
@@ -459,11 +490,13 @@ defaults; `cargo run -- serve --check-config` prints resolved values with secret
 | `OAUTH_ALGORITHMS` | `RS256` | RS256/384/512 or ES256/384 |
 | `OAUTH_TOKEN_FORMAT` | `jwt` | Only JWT is implemented; introspection is a deliberate seam |
 | `OAUTH_CLOCK_SKEW_SECS` / `OAUTH_JWKS_TTL_SECS` | `30` / `300` | Validation and cache windows |
+| `OAUTH_JWKS_REQUIRED_FOR_READINESS` | `true` | Fail `/ready` while OAuth is configured but no signing key is cached; set false only when API-key traffic must survive an IdP outage |
 | `OAUTH_DEFAULT_TENANT` | `oauth` | Tenant for tokens without a tenant claim |
 | `OAUTH_TOKEN_ENDPOINT` / `OAUTH_CLIENT_ID` / `OAUTH_CLIENT_SECRET` | unset | RFC 8693 exchange; required for an upstream audience |
 | `OAUTH_CLIENT_AUTH` | `basic` | `basic` or `post` for the token endpoint |
 | `DB_MAX_CONNECTIONS` / `DB_MIN_CONNECTIONS` / `DB_ACQUIRE_TIMEOUT_SECS` | `10` / `1` / `5` | Pool sizing |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC; logs only when unset |
+| `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG` | `parent_based_always_on` / — | `always_on`, `always_off`, `parent_based_always_on`, `traceidratio`, or `parent_based_traceidratio`; the ratio variants require an argument in `0..=1` |
 
 ## Deployment
 
@@ -494,7 +527,7 @@ as you like behind one load balancer, all pointing at the same Postgres.
 |---|---|---|
 | Route table | per replica | each replica polls `route_table_state.version` and swaps its snapshot |
 | Credential cache | per replica | revocations publish `pg_notify`; every replica invalidates on `LISTEN` |
-| Rate limits | **per replica** | deliberately not shared — N replicas allow N × the configured rate; measured at 15/24 round-robin against 5/24 sticky in `deploy/local` |
+| Rate limits | **per replica** | deliberately not shared; `RATE_LIMIT_REPLICAS` divides the local budget, measured at 15/24 round-robin against 5/24 sticky in `deploy/local` |
 | Retry budget | **per replica** | same arithmetic |
 | Circuit breakers | per replica | each replica learns an upstream's health independently |
 | JWKS cache | per replica | each replica fetches and refreshes the issuer's keys independently |
@@ -521,10 +554,11 @@ It asserts three things that only exist with more than one replica: a key issued
 on both, a revocation reaches both immediately, and a route added through one replica's
 control plane is served by the other within one refresh interval.
 
-For a real deployment, size the knobs against the replica count: if the product promise is
-600 requests/minute per IP, set `RATE_LIMIT_IP_PER_MINUTE=600 / replicas`, or accept that
-the cluster-wide limit is N × the configured value. That is the one number that silently
-changes when you scale.
+For a static deployment, set `RATE_LIMIT_REPLICAS` to the replica count and size the
+per-minute values as the cluster-wide promise. That is still an approximation: uneven load
+can overshoot, and an autoscaler changes the divisor without changing the config. A shared
+limiter is the only exact answer, and it is the main reason this is not yet a
+multi-replica product.
 
 Note that publishing a port rewrites the peer address, so `TRUSTED_PROXIES` must name the
 proxy's actual address on the network the gateway sees — the Docker bridge, an ingress pod
@@ -536,7 +570,9 @@ CIDR, or `127.0.0.1` when the proxy runs in the same network namespace.
    `ENTRYPOINT` path if you change the binary.
 2. **License**: MIT is set in `LICENSE` and `Cargo.toml`; change it if that is wrong for you.
 3. **Set the pepper story**: `AUTH_PEPPER` must come from your secret manager in production.
-   Rotating it invalidates every key, so plan the re-issue.
+   To rotate, move the old value to `AUTH_PREVIOUS_PEPPERS` and keep it until every key
+   issued under it has been reissued or revoked; removing it earlier makes those keys fail
+   verification immediately, regardless of the credential cache.
 4. **Replace the demo upstream**: `just demo-route` points at swapi.dev. Delete it and
    register your own through the admin API or CLI.
 5. **Tune the limits** against a load test; the defaults are guesses for a small deployment.
@@ -556,8 +592,11 @@ Deliberately generic: no cloud provider, no vendor SDK, no auth provider. The `A
 and rate-limiter seams are where those integrations belong.
 
 Known gaps, stated plainly: rate limits, retry budgets, and breakers are per replica;
-unknown-length request bodies are buffered up to the limit instead of streamed; TLS
-terminates at the edge rather than in the gateway.
+`RATE_LIMIT_REPLICAS` divides the local budget as an approximation for a static fleet, but
+a shared limiter is still required once traffic is uneven or the replica count moves.
+Unknown-length request bodies are buffered up to the limit instead of streamed; TLS
+terminates at the edge rather than in the gateway; data-plane audit drops under sustained
+overload by design.
 
 ## Enterprise AI connectors (MCP)
 

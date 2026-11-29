@@ -52,6 +52,7 @@ pub(crate) struct OAuth {
     metadata_path: String,
     metadata: serde_json::Value,
     jwks: JwksCache,
+    require_jwks_for_readiness: bool,
     /// Claims to copy into the audit log. Empty means none.
     audit_claims: Vec<String>,
 }
@@ -120,6 +121,7 @@ impl OAuth {
             metadata_path: metadata_url.path().to_owned(),
             metadata,
             jwks: JwksCache::new(&config.jwks_uri, config.jwks_ttl)?,
+            require_jwks_for_readiness: config.require_jwks_for_readiness,
             audit_claims: config.audit_claims.clone(),
         })
     }
@@ -131,6 +133,17 @@ impl OAuth {
             .refresh(true)
             .await
             .map(|_| ())
+    }
+
+    /// Whether a usable key set is cached. Readiness uses this so an
+    /// OAuth-configured replica does not advertise itself while every token
+    /// would fail with a key-set outage.
+    pub(crate) fn jwks_ready(&self) -> bool {
+        self.jwks.has_keys()
+    }
+
+    pub(crate) fn requires_jwks_for_readiness(&self) -> bool {
+        self.require_jwks_for_readiness
     }
 
     pub(crate) fn metadata(&self) -> &serde_json::Value {
@@ -530,6 +543,22 @@ impl JwksCache {
             .ok_or(OAuthError::Invalid)
     }
 
+    fn has_keys(&self) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys
+            .as_ref()
+            .is_some_and(|keys| {
+                keys.keys.iter().any(|jwk| {
+                    !matches!(
+                        jwk.common.public_key_use,
+                        Some(jsonwebtoken::jwk::PublicKeyUse::Encryption)
+                    )
+                })
+            })
+    }
+
     fn is_fresh(&self) -> bool {
         let state = self
             .state
@@ -783,6 +812,7 @@ IBtZQ7lereVwJCPn4Be5FQ==
             algorithms: vec!["rs256".to_owned()],
             clock_skew: Duration::from_secs(5),
             jwks_ttl: Duration::from_secs(300),
+            require_jwks_for_readiness: true,
             resource: AUDIENCE.to_owned(),
             authorization_servers: vec![ISSUER.to_owned()],
             scopes_supported: vec!["mcp:tools".to_owned()],
@@ -790,6 +820,17 @@ IBtZQ7lereVwJCPn4Be5FQ==
             audit_claims: vec!["project_id".to_owned()],
             token_exchange: None,
         }
+    }
+
+    #[test]
+    fn readiness_can_be_decoupled_from_the_key_set() {
+        let mut config = self::config("https://auth.example.com/jwks".to_owned());
+        config.require_jwks_for_readiness = false;
+
+        let oauth = OAuth::new(&config).expect("oauth");
+
+        assert!(!oauth.jwks_ready());
+        assert!(!oauth.requires_jwks_for_readiness());
     }
 
     fn token(claims: serde_json::Value) -> String {

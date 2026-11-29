@@ -14,37 +14,63 @@ pub(crate) const VERIFIER_VERSION: u8 = 2;
 #[derive(Clone)]
 pub(crate) struct KeyVerifier {
     pepper: SecretString,
+    previous_peppers: Vec<SecretString>,
 }
 
 impl KeyVerifier {
+    #[cfg(test)]
     pub(crate) fn new(pepper: SecretString) -> Self {
-        Self { pepper }
+        Self::with_previous(pepper, Vec::new())
+    }
+
+    /// New keys use `pepper`. Keys issued under `previous_peppers` keep
+    /// verifying until the operator removes them, which makes a pepper
+    /// rotation a gradual migration instead of a fleet-wide key reissue.
+    pub(crate) fn with_previous(pepper: SecretString, previous_peppers: Vec<SecretString>) -> Self {
+        Self {
+            pepper,
+            previous_peppers,
+        }
     }
 
     /// Derives the verifier stored for a newly issued key.
     pub(crate) fn verifier_for(&self, secret: &str) -> SecretVerifier {
         SecretVerifier(
-            self.derive(secret, VERIFIER_VERSION)
+            self.derive_with(self.pepper.expose(), secret, VERIFIER_VERSION)
                 .expect("current verifier version is supported"),
         )
     }
 
     /// Constant-time comparison against the stored verifier.
+    ///
+    /// Every candidate is compared, even after a match, so the number of
+    /// configured peppers is not observable in the comparison time.
     pub(crate) fn matches(&self, record: &ApiKeyRecord, secret: &str) -> bool {
-        let Some(candidate) = self.derive(secret, record.verifier_version) else {
-            return false;
-        };
+        let mut matched = false;
 
-        bool::from(candidate.ct_eq(&record.verifier.0))
+        if let Some(candidate) = self.derive(secret, record.verifier_version) {
+            matched |= bool::from(candidate.ct_eq(&record.verifier.0));
+        }
+
+        if record.verifier_version == 2 {
+            for previous in &self.previous_peppers {
+                if let Some(candidate) = self.derive_with(previous.expose(), secret, 2) {
+                    matched |= bool::from(candidate.ct_eq(&record.verifier.0));
+                }
+            }
+        }
+
+        matched
     }
 
     fn derive(&self, secret: &str, version: u8) -> Option<[u8; 32]> {
+        self.derive_with(self.pepper.expose(), secret, version)
+    }
+
+    fn derive_with(&self, pepper: &str, secret: &str, version: u8) -> Option<[u8; 32]> {
         match version {
             1 => Some(sha256(secret.as_bytes())),
-            2 => Some(hmac_sha256(
-                self.pepper.expose().as_bytes(),
-                secret.as_bytes(),
-            )),
+            2 => Some(hmac_sha256(pepper.as_bytes(), secret.as_bytes())),
             _ => None,
         }
     }
@@ -101,6 +127,27 @@ mod tests {
         let stored = verifier("pepper-a").verifier_for("same-secret");
 
         assert!(!verifier("pepper-b").matches(&record(stored, VERIFIER_VERSION), "same-secret"));
+    }
+
+    #[test]
+    fn a_previous_pepper_keeps_old_keys_alive_during_rotation() {
+        let old = verifier("old-pepper");
+        let stored = old.verifier_for("existing-secret");
+        let record = record(stored, VERIFIER_VERSION);
+
+        let rotating = KeyVerifier::with_previous(
+            SecretString::new("new-pepper"),
+            vec![SecretString::new("old-pepper")],
+        );
+
+        assert!(
+            rotating.matches(&record, "existing-secret"),
+            "a key issued under the previous pepper must still verify"
+        );
+        assert!(
+            !KeyVerifier::new(SecretString::new("new-pepper")).matches(&record, "existing-secret"),
+            "without the previous pepper the old key is invalid"
+        );
     }
 
     #[test]

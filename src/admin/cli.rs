@@ -5,7 +5,7 @@ use time::{Duration, OffsetDateTime};
 
 use crate::{
     admin::{Actor, AdminService, IssuedKey, KeySummary, PageRequest, RouteSpec},
-    auth::{KeyVerifier, store::ApiKeyStore},
+    auth::{AccountStatus, KeyVerifier, store::ApiKeyStore},
     config::Config,
     db, observability,
 };
@@ -117,8 +117,26 @@ pub(crate) enum AuditCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum TenantCommand {
-    Create { id: String },
-    Rm { id: String },
+    Create {
+        id: String,
+    },
+    Rm {
+        id: String,
+    },
+    List {
+        /// Maximum tenants to return (1-1000)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Continue from the previous page's next cursor
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    Suspend {
+        id: String,
+    },
+    Activate {
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -129,6 +147,23 @@ pub(crate) enum ClientCommand {
         tenant: String,
     },
     Rm {
+        id: String,
+    },
+    List {
+        /// Only clients owned by this tenant
+        #[arg(long)]
+        tenant: Option<String>,
+        /// Maximum clients to return (1-1000)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Continue from the previous page's next cursor
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    Suspend {
+        id: String,
+    },
+    Activate {
         id: String,
     },
 }
@@ -290,7 +325,10 @@ async fn dispatch(
         return Ok(());
     }
 
-    let verifier = Arc::new(KeyVerifier::new(config.auth.pepper.clone()));
+    let verifier = Arc::new(KeyVerifier::with_previous(
+        config.auth.pepper.clone(),
+        config.auth.previous_peppers.clone(),
+    ));
     let store: Arc<dyn ApiKeyStore> = Arc::new(
         crate::auth::store::postgres::PostgresApiKeyStore::new(pool.clone()),
     );
@@ -322,6 +360,34 @@ async fn dispatch(
                     .await?;
                 println!("tenant `{id}` deleted");
             }
+            TenantCommand::List { limit, cursor } => {
+                let page = PageRequest::new(limit, cursor)?;
+                let tenants = service.list_tenants(page).await?;
+
+                if tenants.items.is_empty() {
+                    println!("no tenants");
+                }
+
+                for tenant in &tenants.items {
+                    println!("{:<32} {}", tenant.id, tenant.status);
+                }
+
+                if let Some(cursor) = &tenants.next_cursor {
+                    println!("\nmore: --cursor {cursor}");
+                }
+            }
+            TenantCommand::Suspend { id } => {
+                service
+                    .set_tenant_status(&actor, &id, AccountStatus::Suspended)
+                    .await?;
+                println!("tenant `{id}` suspended");
+            }
+            TenantCommand::Activate { id } => {
+                service
+                    .set_tenant_status(&actor, &id, AccountStatus::Active)
+                    .await?;
+                println!("tenant `{id}` activated");
+            }
         },
         AdminCommand::Client { command } => match command {
             ClientCommand::Create { id, tenant } => {
@@ -336,6 +402,43 @@ async fn dispatch(
                     .await?;
                 println!("client `{id}` deleted");
             }
+            ClientCommand::List {
+                tenant,
+                limit,
+                cursor,
+            } => {
+                let page = PageRequest::new(limit, cursor)?;
+                let clients = service
+                    .list_clients(tenant.as_deref(), page)
+                    .await?;
+
+                if clients.items.is_empty() {
+                    println!("no clients");
+                }
+
+                for client in &clients.items {
+                    println!(
+                        "{:<32} {:<32} {}",
+                        client.id, client.tenant_id, client.status
+                    );
+                }
+
+                if let Some(cursor) = &clients.next_cursor {
+                    println!("\nmore: --cursor {cursor}");
+                }
+            }
+            ClientCommand::Suspend { id } => {
+                service
+                    .set_client_status(&actor, &id, AccountStatus::Suspended)
+                    .await?;
+                println!("client `{id}` suspended");
+            }
+            ClientCommand::Activate { id } => {
+                service
+                    .set_client_status(&actor, &id, AccountStatus::Active)
+                    .await?;
+                println!("client `{id}` activated");
+            }
         },
         AdminCommand::Key { command } => run_key_command(&service, &actor, command).await?,
         AdminCommand::Upstream { command } => {
@@ -344,6 +447,12 @@ async fn dispatch(
         AdminCommand::Route { command } => run_route_command(&service, &actor, command).await?,
         AdminCommand::Audit { command } => run_audit_command(&service, command).await?,
         AdminCommand::Migrate => {}
+    }
+
+    // The CLI adapter has no background worker. Drain whatever the command
+    // queued so the audit row is visible before the process exits.
+    if let Err(error) = service.drain_audit_outbox().await {
+        eprintln!("warning: audit outbox drain failed: {error}");
     }
 
     Ok(())

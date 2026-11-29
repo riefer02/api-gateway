@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::auth::store::{ApiKeyStore, KeyPage, KeySummary, NewApiKey, StoreError};
+use crate::auth::store::{ApiKeyStore, AuditIntent, KeyPage, KeySummary, NewApiKey, StoreError};
 use crate::auth::{ApiKeyId, ClientId, Credential};
 
 /// Postgres channel used to tell every replica that a key was revoked.
@@ -116,6 +116,29 @@ where
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entries
             .remove(key);
+    }
+
+    pub(crate) fn clear(&self) {
+        for shard in &self.shards {
+            shard
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entries
+                .clear();
+        }
+    }
+
+    pub(crate) fn retain<F>(&self, mut keep: F)
+    where
+        F: FnMut(&K, &V) -> bool,
+    {
+        for shard in &self.shards {
+            shard
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entries
+                .retain(|key, entry| keep(key, &entry.value));
+        }
     }
 
     fn shard(&self, key: &K) -> &Mutex<Shard<K, V>> {
@@ -226,6 +249,7 @@ impl ApiKeyStore for CachedApiKeyStore {
         Ok(credential)
     }
 
+    #[cfg(test)]
     async fn revoke_by_key_id(&self, key_id: &ApiKeyId) -> Result<bool, StoreError> {
         // Invalidate first: a failed revoke is retried by the caller, and a
         // stale hit would keep a revoked key alive for the TTL.
@@ -248,6 +272,7 @@ impl ApiKeyStore for CachedApiKeyStore {
             .await
     }
 
+    #[cfg(test)]
     async fn insert_key(&self, key: NewApiKey) -> Result<(), StoreError> {
         // A negative entry for this id would hide the new key, so publish the
         // invalidation before writing.
@@ -257,6 +282,7 @@ impl ApiKeyStore for CachedApiKeyStore {
         self.inner.insert_key(key).await
     }
 
+    #[cfg(test)]
     async fn rotate_key(&self, old: &ApiKeyId, new: NewApiKey) -> Result<bool, StoreError> {
         // The old id must not be served after this call, whether it succeeds or
         // not. The new id is a live credential: clear a negative entry, but do
@@ -268,6 +294,7 @@ impl ApiKeyStore for CachedApiKeyStore {
         self.inner.rotate_key(old, new).await
     }
 
+    #[cfg(test)]
     async fn replace_key(&self, new: NewApiKey) -> Result<(), StoreError> {
         // A positive entry for the old row would outlive the replacement.
         self.generation
@@ -277,6 +304,92 @@ impl ApiKeyStore for CachedApiKeyStore {
         self.tombstones.invalidate(&new.key_id);
 
         self.inner.replace_key(new).await
+    }
+
+    fn invalidate_all(&self) {
+        // Cached credentials embed the tenant and client status. A suspension
+        // is a security action, so it cannot wait for the TTL.
+        self.generation
+            .fetch_add(1, Ordering::AcqRel);
+        self.cache.clear();
+        self.negative.clear();
+    }
+
+    fn invalidate_account(&self, tenant_id: Option<&str>, client_id: Option<&str>) {
+        self.generation
+            .fetch_add(1, Ordering::AcqRel);
+
+        self.cache.retain(|_, credential| {
+            if tenant_id.is_some_and(|tenant| credential.tenant.id.as_str() == tenant) {
+                return false;
+            }
+
+            if client_id.is_some_and(|client| credential.client.id.as_str() == client) {
+                return false;
+            }
+
+            true
+        });
+
+        // Negative entries carry only a key id, so they cannot be attributed
+        // to an account. Clearing them costs a bounded re-read for scanners.
+        self.negative.clear();
+    }
+
+    async fn insert_key_with_audit(
+        &self,
+        key: NewApiKey,
+        audit: Option<AuditIntent>,
+    ) -> Result<(), StoreError> {
+        self.negative.invalidate(&key.key_id);
+        self.tombstones.invalidate(&key.key_id);
+
+        self.inner
+            .insert_key_with_audit(key, audit)
+            .await
+    }
+
+    async fn rotate_key_with_audit(
+        &self,
+        old: &ApiKeyId,
+        new: NewApiKey,
+        audit: Vec<AuditIntent>,
+    ) -> Result<bool, StoreError> {
+        self.invalidate_local(old);
+        self.negative.invalidate(&new.key_id);
+        self.tombstones.invalidate(&new.key_id);
+
+        self.inner
+            .rotate_key_with_audit(old, new, audit)
+            .await
+    }
+
+    async fn revoke_by_key_id_with_audit(
+        &self,
+        key_id: &ApiKeyId,
+        audit: Option<AuditIntent>,
+    ) -> Result<bool, StoreError> {
+        self.invalidate_local(key_id);
+
+        self.inner
+            .revoke_by_key_id_with_audit(key_id, audit)
+            .await
+    }
+
+    async fn replace_key_with_audit(
+        &self,
+        new: NewApiKey,
+        audit: Option<AuditIntent>,
+    ) -> Result<(), StoreError> {
+        self.generation
+            .fetch_add(1, Ordering::AcqRel);
+        self.cache.invalidate(&new.key_id);
+        self.negative.invalidate(&new.key_id);
+        self.tombstones.invalidate(&new.key_id);
+
+        self.inner
+            .replace_key_with_audit(new, audit)
+            .await
     }
 }
 
@@ -305,8 +418,22 @@ pub(crate) async fn listen_for_revocations(pool: sqlx::PgPool, store: Arc<Cached
         loop {
             match listener.recv().await {
                 Ok(notification) => {
-                    store.invalidate_remote(&ApiKeyId(notification.payload().to_owned()));
-                    tracing::debug!(key_id = notification.payload(), "cache invalidated");
+                    let payload = notification.payload();
+
+                    if payload == "*" {
+                        // Fallback for an id too long to name in a notification.
+                        store.invalidate_all();
+                        tracing::debug!("credential cache cleared after an account status change");
+                    } else if let Some(tenant) = payload.strip_prefix("tenant:") {
+                        store.invalidate_account(Some(tenant), None);
+                        tracing::debug!(tenant, "tenant credentials invalidated");
+                    } else if let Some(client) = payload.strip_prefix("client:") {
+                        store.invalidate_account(None, Some(client));
+                        tracing::debug!(client, "client credentials invalidated");
+                    } else {
+                        store.invalidate_remote(&ApiKeyId(payload.to_owned()));
+                        tracing::debug!(key_id = payload, "cache invalidated");
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(%error, "revocation listener disconnected; reconnecting");

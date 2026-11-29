@@ -22,7 +22,7 @@ groups:
           severity: critical
         annotations:
           summary: "Gateway readiness is failing"
-          description: "The gateway cannot authenticate anyone; check Postgres connectivity."
+          description: "The gateway cannot authenticate anyone; check Postgres connectivity and, when OAuth is on, the JWKS cache."
 
   - name: gateway-errors
     rules:
@@ -63,6 +63,15 @@ groups:
         annotations:
           summary: "Elevated authentication failures"
           description: "Possible credential stuffing or a broken client deployment."
+
+      - alert: AdminAuthThrottled
+        expr: increase(gateway_admin_rate_limited_total[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The control plane is throttling a source address"
+          description: "Either an operator is polling too hard or a token is being brute-forced. Check the admin source address and recent auth failures."
 
   - name: gateway-latency
     rules:
@@ -139,6 +148,24 @@ groups:
         annotations:
           summary: "Control-plane audit writes are failing"
           description: "A key or route mutation may be missing its audit row. Check Postgres and the audit_events table."
+
+      - alert: AdminAuditOutboxBacklog
+        expr: gateway_audit_outbox_pending > 100
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The control-plane audit outbox is backing up"
+          description: "Credential mutations are committed but their chained audit rows are lagging. Check Postgres and the outbox drain errors."
+
+      - alert: AdminAuditOutboxDeadLettered
+        expr: increase(gateway_audit_outbox_dead_lettered_total[10m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "An audit outbox row could not be chained"
+          description: "Inspect audit_outbox where attempts >= 5 and last_error is set. The credential mutation is committed; the event is not in the chain."
 
       - alert: DataAuditDropped
         expr: increase(gateway_data_audit_dropped_total[10m]) > 0

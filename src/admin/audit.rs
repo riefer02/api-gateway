@@ -72,6 +72,32 @@ pub(super) async fn insert(
     subject: &str,
     detail: &serde_json::Value,
 ) -> Result<(), sqlx::Error> {
+    insert_row(
+        connection,
+        time::OffsetDateTime::now_utc(),
+        &actor.name,
+        actor.source_ip.as_deref(),
+        action,
+        subject,
+        detail,
+        crate::request_context::current().as_deref(),
+    )
+    .await
+}
+
+/// The chain writer, independent of how the event was produced. The outbox
+/// path supplies the occurred-at and request id recorded with the intent.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn insert_row(
+    connection: &mut sqlx::PgConnection,
+    occurred_at: time::OffsetDateTime,
+    actor: &str,
+    source_ip: Option<&str>,
+    action: &str,
+    subject: &str,
+    detail: &serde_json::Value,
+    request_id: Option<&str>,
+) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(AUDIT_CHAIN_LOCK)
         .execute(&mut *connection)
@@ -93,19 +119,20 @@ pub(super) async fn insert(
     // Postgres stores timestamptz to microsecond precision, so truncate before
     // hashing: otherwise the recomputed hash after a round trip differs from
     // the stored one by the digits the database discarded.
-    let now = time::OffsetDateTime::now_utc();
-    let occurred_at =
-        time::OffsetDateTime::from_unix_timestamp_nanos(now.unix_timestamp_nanos() / 1_000 * 1_000)
-            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+    let occurred_at = time::OffsetDateTime::from_unix_timestamp_nanos(
+        occurred_at.unix_timestamp_nanos() / 1_000 * 1_000,
+    )
+    .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
 
     let row_hash = chain_hash(
         &prev_hash,
         occurred_at,
         actor,
+        source_ip,
         action,
         subject,
         detail,
-        crate::request_context::current().as_deref(),
+        request_id,
     );
 
     sqlx::query(
@@ -115,11 +142,11 @@ pub(super) async fn insert(
          VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, true)",
     )
     .bind(occurred_at)
-    .bind(&actor.name)
+    .bind(actor)
     .bind(action)
     .bind(subject)
-    .bind(&actor.source_ip)
-    .bind(crate::request_context::current())
+    .bind(source_ip)
+    .bind(request_id)
     .bind(detail.to_string())
     .bind(&prev_hash)
     .bind(&row_hash)
@@ -128,15 +155,151 @@ pub(super) async fn insert(
     .map(|_| ())
 }
 
+/// Rows a single intent may fail before the writer stops selecting it. The
+/// row stays in the table with `last_error` for inspection.
+const MAX_OUTBOX_ATTEMPTS: i32 = 5;
+
+/// Drains the durable outbox into the hash chain. Runs until the process
+/// exits; a failed row is retried with a bound, and a dead row no longer
+/// blocks the rows behind it.
+pub(crate) async fn run_outbox(pool: PgPool) {
+    loop {
+        match drain_outbox(&pool).await {
+            Ok(0) => {
+                update_pending_gauge(&pool).await;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            Ok(_) => update_pending_gauge(&pool).await,
+            Err(error) => {
+                metrics::counter!(crate::metric_names::ADMIN_AUDIT_WRITE_FAILURES_TOTAL)
+                    .increment(1);
+                tracing::warn!(%error, "audit outbox drain failed; retrying");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
+async fn update_pending_gauge(pool: &PgPool) {
+    match sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_outbox WHERE attempts < $1")
+        .bind(MAX_OUTBOX_ATTEMPTS)
+        .fetch_one(pool)
+        .await
+    {
+        Ok(pending) => {
+            metrics::gauge!(crate::metric_names::AUDIT_OUTBOX_PENDING).set(pending as f64)
+        }
+        Err(error) => tracing::debug!(%error, "could not read the audit outbox depth"),
+    }
+}
+
+pub(super) async fn drain_outbox(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let mut drained = 0_u64;
+
+    loop {
+        let mut transaction = pool.begin().await?;
+
+        // Serialize drainers before selecting. Without this, two replicas can
+        // take disjoint rows and chain a later one first — for example
+        // `key.rotate` before the `key.create` it refers to.
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(AUDIT_CHAIN_LOCK)
+            .execute(&mut *transaction)
+            .await?;
+
+        let row = sqlx::query(
+            "SELECT id, occurred_at, actor, action, subject, source_ip, request_id, detail
+             FROM audit_outbox
+             WHERE attempts < $1
+             ORDER BY id
+             LIMIT 1
+             FOR UPDATE SKIP LOCKED",
+        )
+        .bind(MAX_OUTBOX_ATTEMPTS)
+        .fetch_optional(&mut *transaction)
+        .await?;
+
+        let Some(row) = row else {
+            transaction.rollback().await?;
+            break;
+        };
+
+        let id: i64 = row.try_get("id")?;
+        let occurred_at = row.try_get("occurred_at")?;
+        let actor: String = row.try_get("actor")?;
+        let action: String = row.try_get("action")?;
+        let subject: String = row.try_get("subject")?;
+        let source_ip: Option<String> = row.try_get("source_ip")?;
+        let request_id: Option<String> = row.try_get("request_id")?;
+        let detail: serde_json::Value = row.try_get("detail")?;
+
+        if let Err(error) = insert_row(
+            &mut transaction,
+            occurred_at,
+            &actor,
+            source_ip.as_deref(),
+            &action,
+            &subject,
+            &detail,
+            request_id.as_deref(),
+        )
+        .await
+        {
+            transaction.rollback().await?;
+
+            // A connection/pool error is not the row's fault. Let the outer
+            // loop retry without consuming an attempt; only a database-level
+            // rejection (constraint, bad jsonb, etc.) can poison a row.
+            if error.as_database_error().is_none() {
+                return Err(error);
+            }
+
+            // Record the failure outside the rolled-back transaction. If the
+            // database itself is down this fails too and the row is retried
+            // without incrementing, which is the correct outcome.
+            let attempts: Option<i32> = sqlx::query_scalar(
+                "UPDATE audit_outbox
+                 SET attempts = attempts + 1, last_error = $2
+                 WHERE id = $1
+                 RETURNING attempts",
+            )
+            .bind(id)
+            .bind(error.to_string())
+            .fetch_optional(pool)
+            .await?;
+
+            if attempts.is_some_and(|attempts| attempts >= MAX_OUTBOX_ATTEMPTS) {
+                metrics::counter!(crate::metric_names::AUDIT_OUTBOX_DEAD_LETTERED_TOTAL)
+                    .increment(1);
+                tracing::error!(outbox_id = id, %error, "audit outbox row dead-lettered");
+            }
+
+            continue;
+        }
+
+        sqlx::query("DELETE FROM audit_outbox WHERE id = $1")
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+
+        transaction.commit().await?;
+        drained += 1;
+    }
+
+    Ok(drained)
+}
+
 /// Hash of one audit row, including its predecessor.
 ///
 /// The material is a JSON object so field boundaries cannot be forged by
 /// embedding separators in a field; `canonical_json` makes the encoding
 /// independent of map order and of how Postgres returns jsonb.
+#[allow(clippy::too_many_arguments)]
 fn chain_hash(
     prev_hash: &str,
     occurred_at: time::OffsetDateTime,
-    actor: &Actor,
+    actor: &str,
+    source_ip: Option<&str>,
     action: &str,
     subject: &str,
     detail: &serde_json::Value,
@@ -147,10 +310,10 @@ fn chain_hash(
     let material = serde_json::json!({
         "prev": prev_hash,
         "at": occurred_at.unix_timestamp_nanos().to_string(),
-        "actor": actor.name,
+        "actor": actor,
         "action": action,
         "subject": subject,
-        "source_ip": actor.source_ip,
+        "source_ip": source_ip,
         "request_id": request_id,
         "detail": detail,
     });
@@ -223,16 +386,11 @@ impl Walk {
             return false;
         }
 
-        let actor = Actor {
-            name: row.actor.clone(),
-            source_ip: row.source_ip.clone(),
-            scopes: std::collections::HashSet::new(),
-        };
-
         let recomputed = chain_hash(
             &row.prev_hash,
             row.occurred_at,
-            &actor,
+            &row.actor,
+            row.source_ip.as_deref(),
             &row.action,
             &row.subject,
             &row.detail,
@@ -397,6 +555,27 @@ mod tests {
     use crate::auth::store::ApiKeyStore;
     use crate::testing::{pg_pool, unique};
 
+    fn chain_hash_for(
+        prev: &str,
+        occurred_at: time::OffsetDateTime,
+        actor: &Actor,
+        action: &str,
+        subject: &str,
+        detail: &serde_json::Value,
+        request_id: Option<&str>,
+    ) -> String {
+        chain_hash(
+            prev,
+            occurred_at,
+            &actor.name,
+            actor.source_ip.as_deref(),
+            action,
+            subject,
+            detail,
+            request_id,
+        )
+    }
+
     fn row(id: i64, prev: &str, action: &str, detail: serde_json::Value) -> AuditRow {
         row_with(id, prev, action, detail, time::OffsetDateTime::UNIX_EPOCH)
     }
@@ -414,7 +593,7 @@ mod tests {
             scopes: std::collections::HashSet::new(),
         };
         let subject = format!("subject-{id}");
-        let hash = chain_hash(
+        let hash = chain_hash_for(
             prev,
             occurred_at,
             &actor,
@@ -586,7 +765,7 @@ mod tests {
         };
         let detail = serde_json::json!({"a": 1, "b": 2});
 
-        let base = chain_hash(
+        let base = chain_hash_for(
             AUDIT_GENESIS,
             time::OffsetDateTime::UNIX_EPOCH,
             &actor,
@@ -598,7 +777,7 @@ mod tests {
 
         assert_eq!(
             base,
-            chain_hash(
+            chain_hash_for(
                 AUDIT_GENESIS,
                 time::OffsetDateTime::UNIX_EPOCH,
                 &actor,
@@ -611,7 +790,7 @@ mod tests {
         );
 
         let variants = [
-            chain_hash(
+            chain_hash_for(
                 "other",
                 time::OffsetDateTime::UNIX_EPOCH,
                 &actor,
@@ -620,7 +799,7 @@ mod tests {
                 &detail,
                 Some("req"),
             ),
-            chain_hash(
+            chain_hash_for(
                 AUDIT_GENESIS,
                 time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
                 &actor,
@@ -629,7 +808,7 @@ mod tests {
                 &detail,
                 Some("req"),
             ),
-            chain_hash(
+            chain_hash_for(
                 AUDIT_GENESIS,
                 time::OffsetDateTime::UNIX_EPOCH,
                 &Actor {
@@ -642,7 +821,7 @@ mod tests {
                 &detail,
                 Some("req"),
             ),
-            chain_hash(
+            chain_hash_for(
                 AUDIT_GENESIS,
                 time::OffsetDateTime::UNIX_EPOCH,
                 &actor,
@@ -651,7 +830,7 @@ mod tests {
                 &detail,
                 Some("req"),
             ),
-            chain_hash(
+            chain_hash_for(
                 AUDIT_GENESIS,
                 time::OffsetDateTime::UNIX_EPOCH,
                 &actor,
@@ -660,7 +839,7 @@ mod tests {
                 &detail,
                 Some("req"),
             ),
-            chain_hash(
+            chain_hash_for(
                 AUDIT_GENESIS,
                 time::OffsetDateTime::UNIX_EPOCH,
                 &actor,
@@ -669,7 +848,7 @@ mod tests {
                 &serde_json::json!({"a": 1, "b": 3}),
                 Some("req"),
             ),
-            chain_hash(
+            chain_hash_for(
                 AUDIT_GENESIS,
                 time::OffsetDateTime::UNIX_EPOCH,
                 &actor,
@@ -727,5 +906,66 @@ mod tests {
             "the walk must find where the chain begins"
         );
         assert_eq!(report.broken, None, "the live chain must verify");
+    }
+
+    #[tokio::test]
+    async fn a_key_write_is_queued_and_then_chained() {
+        let Some(pool) = pg_pool().await else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+
+        let store: Arc<dyn ApiKeyStore> = Arc::new(
+            crate::auth::store::postgres::PostgresApiKeyStore::new(pool.clone()),
+        );
+        let service = AdminService::new(
+            pool.clone(),
+            Arc::new(KeyVerifier::new(crate::config::SecretString::new("pepper"))),
+            crate::routing::test_routing(),
+            store,
+            std::time::Duration::from_secs(300),
+            false,
+        );
+
+        let actor = Actor::local("outbox-test");
+        let tenant = unique("outbox-tenant");
+        let client = unique("outbox-client");
+
+        service
+            .create_tenant(&actor, &tenant)
+            .await
+            .expect("tenant");
+        service
+            .create_client(&actor, &client, &tenant)
+            .await
+            .expect("client");
+
+        let issued = service
+            .issue_key(&actor, &client, &["read".to_owned()], None)
+            .await
+            .expect("key");
+
+        // Another test may drain the shared outbox first; the durable
+        // assertion is that the event reaches the chain, not that this test
+        // observes the queue itself.
+        drain_outbox(&pool)
+            .await
+            .expect("drain");
+
+        let chained: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events
+             WHERE action = 'key.create' AND subject = $1 AND chained",
+        )
+        .bind(&issued.key_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count chained");
+        assert_eq!(chained, 1, "the outbox row becomes a chained event");
+
+        let report = service
+            .verify_audit_chain()
+            .await
+            .expect("verify");
+        assert_eq!(report.broken, None);
     }
 }

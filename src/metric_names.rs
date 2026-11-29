@@ -33,8 +33,12 @@ pub(crate) const DATA_AUDIT_SHUTDOWN_TIMEOUTS_TOTAL: &str =
     "gateway_data_audit_shutdown_timeouts_total";
 
 pub(crate) const ADMIN_AUTH_FAILURES_TOTAL: &str = "gateway_admin_auth_failures_total";
+pub(crate) const ADMIN_RATE_LIMITED_TOTAL: &str = "gateway_admin_rate_limited_total";
 pub(crate) const ADMIN_AUDIT_WRITE_FAILURES_TOTAL: &str =
     "gateway_admin_audit_write_failures_total";
+pub(crate) const AUDIT_OUTBOX_PENDING: &str = "gateway_audit_outbox_pending";
+pub(crate) const AUDIT_OUTBOX_DEAD_LETTERED_TOTAL: &str =
+    "gateway_audit_outbox_dead_lettered_total";
 
 /// Every name above. The alert-rule test walks this; it is not used at runtime.
 #[cfg(test)]
@@ -61,7 +65,10 @@ pub(crate) const ALL: &[&str] = &[
     DATA_AUDIT_WRITE_FAILURES_TOTAL,
     DATA_AUDIT_SHUTDOWN_TIMEOUTS_TOTAL,
     ADMIN_AUTH_FAILURES_TOTAL,
+    ADMIN_RATE_LIMITED_TOTAL,
     ADMIN_AUDIT_WRITE_FAILURES_TOTAL,
+    AUDIT_OUTBOX_PENDING,
+    AUDIT_OUTBOX_DEAD_LETTERED_TOTAL,
 ];
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::auth::store::AuditIntent;
 
 impl AdminService {
     pub(crate) async fn issue_key(
@@ -27,16 +28,19 @@ impl AdminService {
             let key_id = key.key_id.0.clone();
             let token = key::token(&key.key_id, &secret);
 
-            match self.store.insert_key(key).await {
-                Ok(()) => {
-                    self.audit_best_effort(
-                        actor,
-                        "key.create",
-                        &key_id,
-                        serde_json::json!({ "client_id": client_id, "scopes": scopes }),
-                    )
-                    .await;
+            let audit = audit_intent(
+                actor,
+                "key.create",
+                &key_id,
+                serde_json::json!({ "client_id": client_id, "scopes": scopes }),
+            );
 
+            match self
+                .store
+                .insert_key_with_audit(key, Some(audit))
+                .await
+            {
+                Ok(()) => {
                     return Ok(IssuedKey {
                         key_id,
                         token,
@@ -118,7 +122,27 @@ impl AdminService {
 
         if !self
             .store
-            .rotate_key(&old, key)
+            .rotate_key_with_audit(
+                &old,
+                key,
+                vec![
+                    audit_intent(
+                        actor,
+                        "key.create",
+                        &replacement,
+                        serde_json::json!({
+                            "client_id": credential.key.client_id.as_str(),
+                            "scopes": scopes,
+                        }),
+                    ),
+                    audit_intent(
+                        actor,
+                        "key.rotate",
+                        key_id,
+                        serde_json::json!({ "replacement": replacement }),
+                    ),
+                ],
+            )
             .await
             .map_err(store_error)?
         {
@@ -127,26 +151,6 @@ impl AdminService {
                 id: key_id.to_owned(),
             });
         }
-
-        // Same two events as before: the issued credential and the rotation.
-        self.audit_best_effort(
-            actor,
-            "key.create",
-            &replacement,
-            serde_json::json!({
-                "client_id": credential.key.client_id.as_str(),
-                "scopes": scopes,
-            }),
-        )
-        .await;
-
-        self.audit_best_effort(
-            actor,
-            "key.rotate",
-            key_id,
-            serde_json::json!({ "replacement": replacement }),
-        )
-        .await;
 
         Ok(IssuedKey {
             key_id: replacement,
@@ -159,7 +163,15 @@ impl AdminService {
     pub(crate) async fn revoke_key(&self, actor: &Actor, key_id: &str) -> Result<(), AdminError> {
         let revoked = self
             .store
-            .revoke_by_key_id(&auth::ApiKeyId(key_id.to_owned()))
+            .revoke_by_key_id_with_audit(
+                &auth::ApiKeyId(key_id.to_owned()),
+                Some(audit_intent(
+                    actor,
+                    "key.revoke",
+                    key_id,
+                    serde_json::json!({}),
+                )),
+            )
             .await
             .map_err(store_error)?;
 
@@ -169,9 +181,6 @@ impl AdminService {
                 id: key_id.to_owned(),
             });
         }
-
-        self.audit_best_effort(actor, "key.revoke", key_id, serde_json::json!({}))
-            .await;
 
         Ok(())
     }
@@ -242,24 +251,24 @@ impl AdminService {
         .map_err(AdminError::Store)?;
 
         self.store
-            .replace_key(NewApiKey {
-                key_id: auth::ApiKeyId("dev-local".to_owned()),
-                client_id: ClientId("client-local".to_owned()),
-                verifier: self.verifier.verifier_for(secret),
-                verifier_version: auth::verifier::VERIFIER_VERSION,
-                scopes: scopes.iter().cloned().collect(),
-                expires_at: None,
-            })
+            .replace_key_with_audit(
+                NewApiKey {
+                    key_id: auth::ApiKeyId("dev-local".to_owned()),
+                    client_id: ClientId("client-local".to_owned()),
+                    verifier: self.verifier.verifier_for(secret),
+                    verifier_version: auth::verifier::VERIFIER_VERSION,
+                    scopes: scopes.iter().cloned().collect(),
+                    expires_at: None,
+                },
+                Some(audit_intent(
+                    &Actor::local("system"),
+                    "key.seed",
+                    "dev-local",
+                    serde_json::json!({ "scopes": scopes }),
+                )),
+            )
             .await
             .map_err(store_error)?;
-
-        self.audit_best_effort(
-            &Actor::local("system"),
-            "key.seed",
-            "dev-local",
-            serde_json::json!({ "scopes": scopes }),
-        )
-        .await;
 
         Ok(())
     }
@@ -290,6 +299,22 @@ fn validate_expiry(expires_at: Option<OffsetDateTime>) -> Result<(), AdminError>
     }
 
     Ok(())
+}
+
+fn audit_intent(
+    actor: &Actor,
+    action: &'static str,
+    subject: &str,
+    detail: serde_json::Value,
+) -> AuditIntent {
+    AuditIntent {
+        actor: actor.name.clone(),
+        action,
+        subject: subject.to_owned(),
+        source_ip: actor.source_ip.clone(),
+        request_id: crate::request_context::current(),
+        detail,
+    }
 }
 
 fn store_error(error: StoreError) -> AdminError {

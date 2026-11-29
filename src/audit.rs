@@ -252,6 +252,15 @@ async fn insert(pool: &PgPool, events: &[DataAuditEvent]) -> Result<(), sqlx::Er
         .map(|_| ())
 }
 
+/// Serialises retention across replicas. The data audit is not hash-chained,
+/// so prefix ordering is not required; the lock only stops N replicas from
+/// issuing the same full-range delete at once.
+const DATA_AUDIT_PRUNE_LOCK: i64 = 0x6175_6469_745f_6474; // "audit_dt"
+
+/// Rows deleted per statement. Keeps one transaction from holding a long lock
+/// while still draining a large expired range in bounded steps.
+const DATA_AUDIT_PRUNE_BATCH: i64 = 10_000;
+
 async fn prune(pool: &PgPool, retention: Duration) -> Result<u64, sqlx::Error> {
     // One hundred years is longer than any deployment and keeps the duration
     // arithmetic away from overflow.
@@ -263,11 +272,43 @@ async fn prune(pool: &PgPool, retention: Duration) -> Result<u64, sqlx::Error> {
     .unwrap_or(100 * 365 * 86_400);
     let cutoff = time::OffsetDateTime::now_utc() - time::Duration::seconds(seconds);
 
-    sqlx::query("DELETE FROM data_audit_events WHERE occurred_at < $1")
+    let mut removed = 0_u64;
+
+    loop {
+        // One transaction per batch: the advisory lock is released between
+        // batches, so a large retention pass cannot hold it for its full run.
+        let mut transaction = pool.begin().await?;
+
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(DATA_AUDIT_PRUNE_LOCK)
+            .execute(&mut *transaction)
+            .await?;
+
+        let result = sqlx::query(
+            "DELETE FROM data_audit_events
+             WHERE id IN (
+                 SELECT id FROM data_audit_events
+                 WHERE occurred_at < $1
+                 ORDER BY id
+                 LIMIT $2
+             )",
+        )
         .bind(cutoff)
-        .execute(pool)
-        .await
-        .map(|result| result.rows_affected())
+        .bind(DATA_AUDIT_PRUNE_BATCH)
+        .execute(&mut *transaction)
+        .await?;
+
+        let deleted = result.rows_affected();
+        removed += deleted;
+
+        transaction.commit().await?;
+
+        if deleted < DATA_AUDIT_PRUNE_BATCH as u64 {
+            break;
+        }
+    }
+
+    Ok(removed)
 }
 
 #[cfg(test)]

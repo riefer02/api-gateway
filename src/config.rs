@@ -24,6 +24,46 @@ impl AppEnvironment {
     }
 }
 
+/// How the process writes its log stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+impl LogFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+        }
+    }
+}
+
+/// Trace sampling for the OTLP exporter. `ParentBased` keeps a caller's
+/// decision; the ratio variants sample root spans at `probability`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TraceSampler {
+    AlwaysOn,
+    AlwaysOff,
+    ParentBasedAlwaysOn,
+    TraceIdRatio(f64),
+    ParentBasedTraceIdRatio(f64),
+}
+
+impl TraceSampler {
+    /// The value the OpenTelemetry SDK expects.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AlwaysOn => "always_on",
+            Self::AlwaysOff => "always_off",
+            Self::ParentBasedAlwaysOn => "parent_based_always_on",
+            Self::TraceIdRatio(_) => "traceidratio",
+            Self::ParentBasedTraceIdRatio(_) => "parent_based_traceidratio",
+        }
+    }
+}
+
 impl Config {
     /// Settings that are valid but worth saying out loud at boot.
     pub fn advisories(&self) -> Vec<String> {
@@ -59,6 +99,49 @@ impl Config {
         }
         if self.admin.tokens.is_empty() {
             notes.push("ADMIN_TOKEN is unset: the HTTP control plane is disabled".to_owned());
+        }
+        if self.admin.allow_public_bind {
+            notes.push(
+                "ADMIN_ALLOW_PUBLIC_BIND=true: the control plane relies on the network \
+                 boundary, not on its bind address"
+                    .to_owned(),
+            );
+        }
+        if !self.auth.previous_peppers.is_empty() {
+            notes.push(format!(
+                "AUTH_PREVIOUS_PEPPERS has {} entr{}: keys issued with those peppers still \
+                 verify; remove them only after every key issued under them has been reissued \
+                 or revoked",
+                self.auth.previous_peppers.len(),
+                if self.auth.previous_peppers.len() == 1 {
+                    "y"
+                } else {
+                    "ies"
+                }
+            ));
+        }
+        if self.limits.replicas > 1 {
+            notes.push(format!(
+                "RATE_LIMIT_REPLICAS={}: in-process budgets are divided by that count; \
+                 this is an approximation, not a shared limiter",
+                self.limits.replicas
+            ));
+        }
+        if self.environment.is_production() && !self.routing.require_https {
+            notes.push(
+                "UPSTREAM_REQUIRE_HTTPS=false: an upstream may receive a bearer token over \
+                 cleartext HTTP"
+                    .to_owned(),
+            );
+        }
+        if self.environment.is_production()
+            && !database_url_requires_tls(self.database.url.expose())
+        {
+            notes.push(
+                "DATABASE_URL does not set sslmode=require or sslmode=verify-*: the credential \
+                 store, route table, and audit log may cross the network in cleartext"
+                    .to_owned(),
+            );
         }
         if self.telemetry.metrics_token.is_none() {
             notes.push(
@@ -207,16 +290,21 @@ pub struct DatabaseConfig {
 #[derive(Clone, Debug)]
 pub struct TelemetryConfig {
     pub log_level: String,
+    pub log_format: LogFormat,
     pub otlp_endpoint: Option<String>,
+    pub sampler: TraceSampler,
     /// When set, `/metrics` requires this bearer token.
     pub metrics_token: Option<SecretString>,
 }
 
 #[derive(Clone, Debug)]
 pub struct AuthConfig {
-    /// Server-side pepper mixed into every key verifier. Rotating it
-    /// invalidates all keys derived with the previous value.
+    /// Server-side pepper mixed into every key verifier. New keys use it.
     pub pepper: SecretString,
+    /// Peppers that still verify keys issued before a rotation. Keep an old
+    /// value here until every key issued under it has been reissued or
+    /// revoked; the credential cache does not make removal safe.
+    pub previous_peppers: Vec<SecretString>,
     pub dev_api_key_secret: Option<SecretString>,
     pub dev_api_key_scopes: Vec<String>,
     /// How long a credential may be served from cache. Zero disables caching.
@@ -231,6 +319,11 @@ pub struct AdminConfig {
     pub tokens: Vec<AdminToken>,
     /// Deadline for one control-plane request.
     pub timeout: Duration,
+    /// Per-IP request ceiling for the control plane. Zero disables it.
+    pub rate_limit_per_minute: u32,
+    /// A non-loopback/private bind is refused in production unless this is set.
+    /// Set it only when a network policy or service mesh is the real boundary.
+    pub allow_public_bind: bool,
     /// How long audit rows are kept. Zero keeps them forever.
     pub audit_retention: Duration,
 }
@@ -251,6 +344,7 @@ pub struct AdminToken {
 /// list of scope strings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AdminScope {
+    AccountsRead,
     TenantsWrite,
     KeysRead,
     KeysWrite,
@@ -260,7 +354,8 @@ pub(crate) enum AdminScope {
 }
 
 impl AdminScope {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
+        Self::AccountsRead,
         Self::TenantsWrite,
         Self::KeysRead,
         Self::KeysWrite,
@@ -271,6 +366,7 @@ impl AdminScope {
 
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
+            Self::AccountsRead => "accounts:read",
             Self::TenantsWrite => "tenants:write",
             Self::KeysRead => "keys:read",
             Self::KeysWrite => "keys:write",
@@ -324,6 +420,10 @@ pub struct McpConfig {
 pub struct RoutingConfig {
     /// Empty means "allow any host"; production requires a non-empty list.
     pub allow_hosts: Vec<String>,
+    /// Require `https://` for upstream base URLs. Defaults to on in
+    /// production; set `UPSTREAM_REQUIRE_HTTPS=false` for an internal HTTP
+    /// service, which is an explicit downgrade.
+    pub require_https: bool,
     pub refresh_interval: Duration,
     /// What an allowlisted upstream hostname is allowed to resolve to.
     pub egress: crate::net::Egress,
@@ -358,9 +458,18 @@ pub struct LimitsConfig {
     /// Consecutive upstream failures before the circuit opens.
     pub circuit_failure_threshold: u32,
     pub circuit_cooldown: Duration,
+    /// Replica count used to divide the in-process budgets so the cluster-wide
+    /// promise stays approximately true. This is not a distributed limiter:
+    /// uneven load still overshoots, and a replica restart resets its bucket.
+    pub replicas: u32,
     /// Only `local` is implemented; `redis` is rejected at startup.
     pub backend: RateLimitBackend,
 }
+
+/// The largest batch the data-audit insert accepts. Each event binds 14
+/// parameters and PostgreSQL's wire protocol caps a statement at 65,535, so
+/// keep the product comfortably below `65_535 / 14`.
+pub const MAX_DATA_AUDIT_BATCH_SIZE: usize = 4_000;
 
 /// OAuth 2.1 resource-server settings. The gateway validates tokens; it never
 /// issues them. All fields are required when `OAUTH_ISSUER` is set.
@@ -375,6 +484,10 @@ pub struct OAuthConfig {
     pub algorithms: Vec<String>,
     pub clock_skew: Duration,
     pub jwks_ttl: Duration,
+    /// Fail `/ready` when OAuth is configured but no signing key is cached.
+    /// Set false only when the deployment serves API-key traffic independently
+    /// of the IdP and accepts an OAuth outage without draining the fleet.
+    pub require_jwks_for_readiness: bool,
     /// The public URL clients connect to, used as RFC 9728 `resource`.
     pub resource: String,
     /// Authorization servers advertised in protected-resource metadata.
@@ -521,6 +634,8 @@ impl Config {
 
         let telemetry = TelemetryConfig {
             log_level: string_or(source, "LOG_LEVEL", "info"),
+            log_format: log_format(source, &mut problems),
+            sampler: trace_sampler(source, &mut problems),
             otlp_endpoint: non_empty(source.get("OTEL_EXPORTER_OTLP_ENDPOINT")),
             metrics_token: non_empty(source.get("METRICS_TOKEN")).map(SecretString::new),
         };
@@ -532,6 +647,10 @@ impl Config {
 
         let auth = AuthConfig {
             pepper: SecretString::new(auth_pepper.unwrap_or_else(|| DEVELOPMENT_PEPPER.to_owned())),
+            previous_peppers: csv_preserve(source.get("AUTH_PREVIOUS_PEPPERS"))
+                .into_iter()
+                .map(SecretString::new)
+                .collect(),
             dev_api_key_secret: non_empty(source.get("DEV_API_KEY_SECRET")).map(SecretString::new),
             dev_api_key_scopes: dev_scopes(source.get("DEV_API_KEY_SCOPES")),
             cache_ttl: seconds_or(source, "AUTH_CACHE_TTL_SECS", 30, &mut problems),
@@ -541,6 +660,13 @@ impl Config {
             bind: string_or(source, "ADMIN_BIND", "127.0.0.1:9090"),
             tokens: admin_tokens(source, &mut problems),
             timeout: seconds_or(source, "ADMIN_TIMEOUT_SECS", 10, &mut problems),
+            rate_limit_per_minute: number_or(
+                source,
+                "ADMIN_RATE_LIMIT_PER_MINUTE",
+                120_u32,
+                &mut problems,
+            ),
+            allow_public_bind: boolean_or(source, "ADMIN_ALLOW_PUBLIC_BIND", false, &mut problems),
             audit_retention: Duration::from_secs(86_400_u64.saturating_mul(number_or(
                 source,
                 "AUDIT_RETENTION_DAYS",
@@ -566,6 +692,12 @@ impl Config {
 
         let routing = RoutingConfig {
             allow_hosts: csv(source.get("UPSTREAM_ALLOW_HOSTS")),
+            require_https: boolean_or(
+                source,
+                "UPSTREAM_REQUIRE_HTTPS",
+                environment.is_production(),
+                &mut problems,
+            ),
             refresh_interval: Duration::from_millis(number_or(
                 source,
                 "ROUTE_REFRESH_INTERVAL_MS",
@@ -623,6 +755,7 @@ impl Config {
                 &mut problems,
             ),
             circuit_cooldown: seconds_or(source, "CIRCUIT_COOLDOWN_SECS", 30, &mut problems),
+            replicas: number_or(source, "RATE_LIMIT_REPLICAS", 1_u32, &mut problems),
             backend: rate_limit_backend,
         };
 
@@ -759,6 +892,25 @@ fn validate(config: &Config, problems: &mut Vec<String>) {
     if !has_postgres_scheme(database.url.expose()) {
         problems.push("DATABASE_URL must start with postgres:// or postgresql://".to_owned());
     }
+    if environment.is_production() && config.telemetry.metrics_token.is_none() {
+        problems.push(
+            "METRICS_TOKEN is required in production: /metrics shares the data-plane listener"
+                .to_owned(),
+        );
+    }
+
+    if environment.is_production()
+        && let Some(token) = &config.telemetry.metrics_token
+    {
+        if token.expose().contains("CHANGE_ME") {
+            problems
+                .push("METRICS_TOKEN still contains the example placeholder CHANGE_ME".to_owned());
+        }
+
+        if token.expose().len() < 32 {
+            problems.push("METRICS_TOKEN must be at least 32 characters in production".to_owned());
+        }
+    }
 
     if routing.refresh_interval.is_zero() {
         problems.push("ROUTE_REFRESH_INTERVAL_MS must be greater than zero".to_owned());
@@ -784,6 +936,9 @@ fn validate(config: &Config, problems: &mut Vec<String>) {
     if limits.circuit_cooldown.is_zero() {
         problems.push("CIRCUIT_COOLDOWN_SECS must be greater than zero".to_owned());
     }
+    if !(1..=64).contains(&limits.replicas) {
+        problems.push("RATE_LIMIT_REPLICAS must be between 1 and 64".to_owned());
+    }
     if config.mcp.tool_schema_ttl > Duration::from_secs(3_600) {
         problems.push("MCP_TOOL_SCHEMA_TTL_SECS must not exceed 3600 (0 disables)".to_owned());
     }
@@ -803,13 +958,28 @@ fn validate(config: &Config, problems: &mut Vec<String>) {
     if !(0.0..=10.0).contains(&config.retry.budget_ratio) {
         problems.push("RETRY_BUDGET_RATIO must be between 0 and 10".to_owned());
     }
-    if !admin.tokens.is_empty()
-        && admin
+    if !admin.tokens.is_empty() {
+        match admin
             .bind
             .parse::<std::net::SocketAddr>()
-            .is_err()
-    {
-        problems.push("ADMIN_BIND must be a socket address like 127.0.0.1:9090".to_owned());
+        {
+            Ok(address) => {
+                if environment.is_production()
+                    && !admin.allow_public_bind
+                    && bind_is_public(address.ip())
+                {
+                    problems.push(
+                        "ADMIN_BIND is not loopback or private in production; set \
+                         ADMIN_ALLOW_PUBLIC_BIND=true only when a network policy or \
+                         service mesh is the actual boundary"
+                            .to_owned(),
+                    );
+                }
+            }
+            Err(_) => {
+                problems.push("ADMIN_BIND must be a socket address like 127.0.0.1:9090".to_owned());
+            }
+        }
     }
     if admin.timeout.is_zero() {
         problems.push("ADMIN_TIMEOUT_SECS must be greater than zero".to_owned());
@@ -894,16 +1064,43 @@ fn validate(config: &Config, problems: &mut Vec<String>) {
             problems
                 .push("DATA_AUDIT_BATCH_SIZE must not exceed DATA_AUDIT_QUEUE_CAPACITY".to_owned());
         }
-        if config.data_audit.batch_size > 5_000 {
-            problems.push(
-                "DATA_AUDIT_BATCH_SIZE must not exceed 5000 (Postgres parameter limit)".to_owned(),
-            );
+        if config.data_audit.batch_size > MAX_DATA_AUDIT_BATCH_SIZE {
+            problems.push(format!(
+                "DATA_AUDIT_BATCH_SIZE must not exceed {MAX_DATA_AUDIT_BATCH_SIZE} \
+                 (Postgres bind-parameter limit)"
+            ));
         }
+    }
+
+    // Each previous pepper is one extra HMAC on the authentication path.
+    if auth.previous_peppers.len() > 4 {
+        problems.push("AUTH_PREVIOUS_PEPPERS may hold at most 4 entries".to_owned());
     }
 
     if environment.is_production() {
         if auth.dev_api_key_secret.is_some() {
             problems.push("DEV_API_KEY_SECRET must not be set in production".to_owned());
+        }
+
+        if database
+            .url
+            .expose()
+            .contains("CHANGE_ME")
+        {
+            problems
+                .push("DATABASE_URL still contains the example placeholder CHANGE_ME".to_owned());
+        }
+
+        if let Some(oauth) = &config.oauth
+            && let Some(exchange) = &oauth.token_exchange
+            && exchange
+                .client_secret
+                .expose()
+                .contains("CHANGE_ME")
+        {
+            problems.push(
+                "OAUTH_CLIENT_SECRET still contains the example placeholder CHANGE_ME".to_owned(),
+            );
         }
 
         let pepper = auth.pepper.expose();
@@ -920,6 +1117,24 @@ fn validate(config: &Config, problems: &mut Vec<String>) {
                 .push("AUTH_PEPPER still contains the example placeholder CHANGE_ME".to_owned());
         }
 
+        for (index, previous) in auth.previous_peppers.iter().enumerate() {
+            let previous = previous.expose();
+
+            if previous == pepper {
+                problems.push(format!(
+                    "AUTH_PREVIOUS_PEPPERS entry {index} is the current AUTH_PEPPER"
+                ));
+            } else if previous.len() < 32 {
+                problems.push(format!(
+                    "AUTH_PREVIOUS_PEPPERS entry {index} must be at least 32 characters in production"
+                ));
+            } else if previous.contains("CHANGE_ME") {
+                problems.push(format!(
+                    "AUTH_PREVIOUS_PEPPERS entry {index} still contains CHANGE_ME"
+                ));
+            }
+        }
+
         for token in &admin.tokens {
             if token
                 .token
@@ -928,6 +1143,13 @@ fn validate(config: &Config, problems: &mut Vec<String>) {
             {
                 problems.push(format!(
                     "ADMIN_TOKENS entry for `{}` still contains CHANGE_ME",
+                    token.name
+                ));
+            }
+
+            if token.token.expose().len() < 32 {
+                problems.push(format!(
+                    "ADMIN_TOKENS token for `{}` must be at least 32 characters in production",
                     token.name
                 ));
             }
@@ -949,6 +1171,106 @@ fn validate(config: &Config, problems: &mut Vec<String>) {
 
 fn has_postgres_scheme(url: &str) -> bool {
     url.starts_with("postgres://") || url.starts_with("postgresql://")
+}
+
+/// A crude but honest check: libpq accepts `sslmode=require`, `verify-ca`, and
+/// `verify-full`. `prefer` may silently fall back to cleartext, so it does not
+/// count.
+fn database_url_requires_tls(url: &str) -> bool {
+    url.split(['?', '&']).any(|part| {
+        matches!(
+            part,
+            "sslmode=require" | "sslmode=verify-ca" | "sslmode=verify-full"
+        )
+    })
+}
+
+fn log_format(source: &dyn EnvSource, problems: &mut Vec<String>) -> LogFormat {
+    match source
+        .get("LOG_FORMAT")
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("") | Some("text") => LogFormat::Text,
+        Some("json") => LogFormat::Json,
+        Some(other) => {
+            problems.push(format!(
+                "LOG_FORMAT must be `text` or `json` (got `{other}`)"
+            ));
+            LogFormat::Text
+        }
+    }
+}
+
+/// `OTEL_TRACES_SAMPLER` follows the OpenTelemetry environment names. A ratio
+/// sampler reads its probability from `OTEL_TRACES_SAMPLER_ARG`.
+fn trace_sampler(source: &dyn EnvSource, problems: &mut Vec<String>) -> TraceSampler {
+    let raw = source
+        .get("OTEL_TRACES_SAMPLER")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+
+    let mut ratio = || {
+        let raw = source
+            .get("OTEL_TRACES_SAMPLER_ARG")
+            .map(|value| value.trim().to_owned());
+
+        match raw {
+            Some(raw) => match raw.parse::<f64>() {
+                Ok(value) if (0.0..=1.0).contains(&value) => Some(value),
+                _ => {
+                    problems.push(
+                        "OTEL_TRACES_SAMPLER_ARG must be a number between 0 and 1".to_owned(),
+                    );
+                    None
+                }
+            },
+            None => {
+                problems.push(
+                    "OTEL_TRACES_SAMPLER_ARG is required for a traceidratio sampler".to_owned(),
+                );
+                None
+            }
+        }
+    };
+
+    match raw.as_deref() {
+        None | Some("parent_based_always_on") => TraceSampler::ParentBasedAlwaysOn,
+        Some("always_on") => TraceSampler::AlwaysOn,
+        Some("always_off") => TraceSampler::AlwaysOff,
+        Some("traceidratio") => TraceSampler::TraceIdRatio(ratio().unwrap_or(1.0)),
+        Some("parent_based_traceidratio") => {
+            TraceSampler::ParentBasedTraceIdRatio(ratio().unwrap_or(1.0))
+        }
+        Some(other) => {
+            problems.push(format!(
+                "OTEL_TRACES_SAMPLER must be `always_on`, `always_off`, \
+                 `parent_based_always_on`, `traceidratio`, or \
+                 `parent_based_traceidratio` (got `{other}`)"
+            ));
+            TraceSampler::ParentBasedAlwaysOn
+        }
+    }
+}
+
+/// An admin listener is private unless it binds to a wildcard or a globally
+/// routable address. IPv4 private, IPv6 unique-local and link-local all count
+/// as private, because a pod or VPC address is still the operator's network.
+fn bind_is_public(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(address) => {
+            address.is_unspecified()
+                || !(address.is_loopback() || address.is_private() || address.is_link_local())
+        }
+        std::net::IpAddr::V6(address) => {
+            address.is_unspecified()
+                || !(address.is_loopback()
+                    || address.is_unique_local()
+                    || address.is_unicast_link_local())
+        }
+    }
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -1102,6 +1424,12 @@ fn oauth_config(
         algorithms,
         clock_skew: seconds_or(source, "OAUTH_CLOCK_SKEW_SECS", 30, problems),
         jwks_ttl: seconds_or(source, "OAUTH_JWKS_TTL_SECS", 300, problems),
+        require_jwks_for_readiness: boolean_or(
+            source,
+            "OAUTH_JWKS_REQUIRED_FOR_READINESS",
+            true,
+            problems,
+        ),
         resource,
         authorization_servers,
         scopes_supported: csv_preserve(source.get("OAUTH_SCOPES_SUPPORTED")),
@@ -1411,6 +1739,20 @@ mod tests {
         ])
     }
 
+    fn valid_production() -> HashMap<String, String> {
+        source(&[
+            ("APP_ENV", "production"),
+            (
+                "DATABASE_URL",
+                "postgres://gateway:secret@127.0.0.1:5432/gateway?sslmode=require",
+            ),
+            ("AUTH_PEPPER", "a-long-production-pepper-with-32-chars"),
+            ("UPSTREAM_ALLOW_HOSTS", "example.com"),
+            ("METRICS_TOKEN", "metrics-token-0123456789-abcdefghijkl"),
+            ("ADMIN_TOKEN", "admin-token-0123456789-abcdefghijkl"),
+        ])
+    }
+
     #[test]
     fn parses_minimal_development_config() {
         let config = Config::from_source(&valid_development()).expect("valid config");
@@ -1565,6 +1907,145 @@ mod tests {
     }
 
     #[test]
+    fn production_requires_a_metrics_token() {
+        let mut values = valid_production();
+        values.remove("METRICS_TOKEN");
+
+        let error = Config::from_source(&values).expect_err("invalid config");
+
+        assert!(
+            error
+                .to_string()
+                .contains("METRICS_TOKEN")
+        );
+    }
+
+    #[test]
+    fn production_requires_https_for_upstreams_by_default() {
+        let config = Config::from_source(&valid_production()).expect("valid config");
+        assert!(config.routing.require_https);
+
+        let development = Config::from_source(&valid_development()).expect("valid config");
+        assert!(!development.routing.require_https);
+    }
+
+    #[test]
+    fn production_rejects_a_short_metrics_token() {
+        let mut values = valid_production();
+        values.insert("METRICS_TOKEN".to_owned(), "short-metrics".to_owned());
+
+        let error = Config::from_source(&values).expect_err("invalid token");
+
+        assert!(
+            error
+                .to_string()
+                .contains("METRICS_TOKEN must be at least 32")
+        );
+    }
+
+    #[test]
+    fn production_rejects_a_public_admin_bind_without_an_explicit_opt_in() {
+        let mut values = valid_production();
+        values.insert("ADMIN_BIND".to_owned(), "0.0.0.0:9090".to_owned());
+
+        let error = Config::from_source(&values).expect_err("invalid config");
+
+        assert!(
+            error
+                .to_string()
+                .contains("ADMIN_ALLOW_PUBLIC_BIND")
+        );
+
+        values.insert("ADMIN_ALLOW_PUBLIC_BIND".to_owned(), "true".to_owned());
+        let config = Config::from_source(&values).expect("explicit opt-in");
+        assert!(config.admin.allow_public_bind);
+    }
+
+    #[test]
+    fn production_accepts_previous_peppers_but_not_the_current_one() {
+        let mut values = valid_production();
+        values.insert(
+            "AUTH_PREVIOUS_PEPPERS".to_owned(),
+            "an-old-production-pepper-with-32-chars".to_owned(),
+        );
+
+        let config = Config::from_source(&values).expect("rotating config");
+        assert_eq!(config.auth.previous_peppers.len(), 1);
+
+        values.insert(
+            "AUTH_PREVIOUS_PEPPERS".to_owned(),
+            "a-long-production-pepper-with-32-chars".to_owned(),
+        );
+        let error = Config::from_source(&values).expect_err("current pepper repeated");
+
+        assert!(
+            error
+                .to_string()
+                .contains("AUTH_PREVIOUS_PEPPERS")
+        );
+    }
+
+    #[test]
+    fn replica_count_divides_but_cannot_be_zero() {
+        let mut values = valid_development();
+        values.insert("RATE_LIMIT_REPLICAS".to_owned(), "2".to_owned());
+        let config = Config::from_source(&values).expect("valid config");
+        assert_eq!(config.limits.replicas, 2);
+
+        values.insert("RATE_LIMIT_REPLICAS".to_owned(), "0".to_owned());
+        let error = Config::from_source(&values).expect_err("invalid replicas");
+        assert!(
+            error
+                .to_string()
+                .contains("RATE_LIMIT_REPLICAS")
+        );
+    }
+
+    #[test]
+    fn data_audit_batch_respects_the_bind_parameter_ceiling() {
+        let mut values = valid_development();
+        values.insert("DATA_AUDIT_QUEUE_CAPACITY".to_owned(), "100000".to_owned());
+        values.insert(
+            "DATA_AUDIT_BATCH_SIZE".to_owned(),
+            (MAX_DATA_AUDIT_BATCH_SIZE + 1).to_string(),
+        );
+
+        let error = Config::from_source(&values).expect_err("invalid batch");
+
+        assert!(
+            error
+                .to_string()
+                .contains("DATA_AUDIT_BATCH_SIZE")
+        );
+    }
+
+    #[test]
+    fn log_format_and_trace_sampler_are_typed() {
+        let mut values = valid_development();
+        values.insert("LOG_FORMAT".to_owned(), "json".to_owned());
+        values.insert(
+            "OTEL_TRACES_SAMPLER".to_owned(),
+            "parent_based_traceidratio".to_owned(),
+        );
+        values.insert("OTEL_TRACES_SAMPLER_ARG".to_owned(), "0.25".to_owned());
+
+        let config = Config::from_source(&values).expect("valid config");
+        assert_eq!(config.telemetry.log_format, LogFormat::Json);
+        assert_eq!(
+            config.telemetry.sampler,
+            TraceSampler::ParentBasedTraceIdRatio(0.25)
+        );
+
+        values.insert("OTEL_TRACES_SAMPLER_ARG".to_owned(), "1.5".to_owned());
+        let error = Config::from_source(&values).expect_err("invalid ratio");
+        assert!(
+            error
+                .to_string()
+                .contains("OTEL_TRACES_SAMPLER_ARG")
+        );
+    }
+
+    #[test]
     fn production_requires_a_pepper() {
         let config = source(&[
             ("APP_ENV", "production"),
@@ -1643,12 +2124,12 @@ mod tests {
             ("APP_ENV", "production"),
             (
                 "DATABASE_URL",
-                "postgres://gateway:secret@127.0.0.1:5432/gateway",
+                "postgres://gateway:secret@127.0.0.1:5432/gateway?sslmode=require",
             ),
             ("AUTH_PEPPER", "a-long-production-pepper-with-32-chars"),
             ("UPSTREAM_ALLOW_HOSTS", "swapi.dev"),
-            ("ADMIN_TOKEN", "admin-token-0123456789"),
-            ("METRICS_TOKEN", "metrics-token-0123456789"),
+            ("ADMIN_TOKEN", "admin-token-0123456789-abcdefghijkl"),
+            ("METRICS_TOKEN", "metrics-token-0123456789-abcdefghijkl"),
             ("OAUTH_ISSUER", "https://auth.example.com"),
             ("OAUTH_AUDIENCE", "https://gateway.example.com/mcp"),
             ("OAUTH_JWKS_URI", "https://auth.example.com/jwks"),

@@ -12,8 +12,10 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
 use super::{Actor, AdminError, AdminScope, AdminService, PageRequest, RouteSpec};
+use crate::auth::AccountStatus;
 use crate::config::AdminToken;
 use crate::error::AppError;
+use crate::limits::{Decision, RateLimiter};
 use crate::net::TrustedProxies;
 
 #[derive(Clone)]
@@ -22,6 +24,7 @@ struct AdminState {
     accounts: Arc<Vec<AdminToken>>,
     timeout: std::time::Duration,
     trusted_proxies: Arc<TrustedProxies>,
+    rate_limit: Option<Arc<RateLimiter>>,
 }
 
 /// HTTP adapter over [`AdminService`]. Separate listener, bearer token, and
@@ -31,20 +34,33 @@ pub(crate) fn router(
     accounts: Arc<Vec<AdminToken>>,
     timeout: std::time::Duration,
     trusted_proxies: Arc<TrustedProxies>,
+    rate_limit_per_minute: u32,
 ) -> Router {
     let state = AdminState {
         service,
         accounts,
         timeout,
         trusted_proxies,
+        rate_limit: (rate_limit_per_minute > 0)
+            .then(|| Arc::new(RateLimiter::new(rate_limit_per_minute))),
     };
 
     Router::new()
         .route("/healthz", get(healthz))
-        .route("/v1/tenants", post(create_tenant))
-        .route("/v1/tenants/{id}", delete(delete_tenant))
-        .route("/v1/clients", post(create_client))
-        .route("/v1/clients/{id}", delete(delete_client))
+        .route("/v1/tenants", post(create_tenant).get(list_tenants))
+        .route(
+            "/v1/tenants/{id}",
+            get(get_tenant)
+                .patch(patch_tenant)
+                .delete(delete_tenant),
+        )
+        .route("/v1/clients", post(create_client).get(list_clients))
+        .route(
+            "/v1/clients/{id}",
+            get(get_client)
+                .patch(patch_client)
+                .delete(delete_client),
+        )
         .route("/v1/keys", post(create_key).get(list_keys))
         .route("/v1/keys/{key_id}", delete(revoke_key))
         .route("/v1/keys/{key_id}/rotate", post(rotate_key))
@@ -74,6 +90,7 @@ pub(crate) fn router(
                     crate::request_context::scope_request_id,
                 ))
                 .layer(tower_http::request_id::PropagateRequestIdLayer::x_request_id())
+                .layer(tower_http::trace::TraceLayer::new_for_http())
                 // Control-plane payloads are tiny; this keeps a mistaken or
                 // compromised operator from turning a JSON body into memory.
                 .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
@@ -95,6 +112,24 @@ async fn require_admin(
                 .client_ip(connect.0.ip(), request.headers())
                 .to_string()
         });
+
+    // A control-plane credential is long-lived; throttle the listener before
+    // comparing tokens so a brute-force attempt is both slow and visible.
+    if let Some(limiter) = &state.rate_limit
+        && let Decision::Denied { retry_after } = limiter.check(
+            source_ip
+                .as_deref()
+                .unwrap_or("unknown"),
+        )
+    {
+        metrics::counter!(crate::metric_names::ADMIN_RATE_LIMITED_TOTAL).increment(1);
+        return AppError::RateLimited {
+            retry_after_secs: retry_after.as_secs().max(1),
+            limit: limiter.limit(),
+            reset_after_secs: retry_after.as_secs().max(1),
+        }
+        .into_response();
+    }
 
     // Compare against every account so the number of configured tokens is not
     // observable through response timing.
@@ -226,6 +261,160 @@ async fn create_client(
         .await?;
 
     Ok(StatusCode::CREATED)
+}
+
+#[derive(Serialize)]
+struct TenantView {
+    id: String,
+    status: String,
+}
+
+#[derive(Serialize)]
+struct ClientView {
+    id: String,
+    tenant_id: String,
+    status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListClientsQuery {
+    tenant_id: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchStatus {
+    status: String,
+}
+
+fn parse_status(raw: &str) -> Result<AccountStatus, AppError> {
+    AccountStatus::parse(&raw.trim().to_ascii_lowercase())
+        .ok_or_else(|| AppError::bad_request("status must be `active` or `suspended`"))
+}
+
+async fn list_tenants(
+    State(state): State<AdminState>,
+    Extension(actor): Extension<Actor>,
+    ApiQuery(query): ApiQuery<PageQuery>,
+) -> Result<Json<ListResponse<TenantView>>, AppError> {
+    actor.require(AdminScope::AccountsRead)?;
+
+    let page = PageRequest::new(query.limit, query.cursor)?;
+    let tenants = state.service.list_tenants(page).await?;
+
+    Ok(Json(ListResponse {
+        items: tenants
+            .items
+            .into_iter()
+            .map(|tenant| TenantView {
+                id: tenant.id,
+                status: tenant.status,
+            })
+            .collect(),
+        next_cursor: tenants.next_cursor,
+    }))
+}
+
+async fn get_tenant(
+    State(state): State<AdminState>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+) -> Result<Json<TenantView>, AppError> {
+    actor.require(AdminScope::AccountsRead)?;
+
+    let tenant = state.service.get_tenant(&id).await?;
+
+    Ok(Json(TenantView {
+        id: tenant.id,
+        status: tenant.status,
+    }))
+}
+
+async fn patch_tenant(
+    State(state): State<AdminState>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<PatchStatus>,
+) -> Result<Json<TenantView>, AppError> {
+    actor.require(AdminScope::TenantsWrite)?;
+
+    let status = parse_status(&body.status)?;
+    let tenant = state
+        .service
+        .set_tenant_status(&actor, &id, status)
+        .await?;
+
+    Ok(Json(TenantView {
+        id: tenant.id,
+        status: tenant.status,
+    }))
+}
+
+async fn list_clients(
+    State(state): State<AdminState>,
+    Extension(actor): Extension<Actor>,
+    ApiQuery(query): ApiQuery<ListClientsQuery>,
+) -> Result<Json<ListResponse<ClientView>>, AppError> {
+    actor.require(AdminScope::AccountsRead)?;
+
+    let page = PageRequest::new(query.limit, query.cursor)?;
+    let clients = state
+        .service
+        .list_clients(query.tenant_id.as_deref(), page)
+        .await?;
+
+    Ok(Json(ListResponse {
+        items: clients
+            .items
+            .into_iter()
+            .map(|client| ClientView {
+                id: client.id,
+                tenant_id: client.tenant_id,
+                status: client.status,
+            })
+            .collect(),
+        next_cursor: clients.next_cursor,
+    }))
+}
+
+async fn get_client(
+    State(state): State<AdminState>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+) -> Result<Json<ClientView>, AppError> {
+    actor.require(AdminScope::AccountsRead)?;
+
+    let client = state.service.get_client(&id).await?;
+
+    Ok(Json(ClientView {
+        id: client.id,
+        tenant_id: client.tenant_id,
+        status: client.status,
+    }))
+}
+
+async fn patch_client(
+    State(state): State<AdminState>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<PatchStatus>,
+) -> Result<Json<ClientView>, AppError> {
+    actor.require(AdminScope::TenantsWrite)?;
+
+    let status = parse_status(&body.status)?;
+    let client = state
+        .service
+        .set_client_status(&actor, &id, status)
+        .await?;
+
+    Ok(Json(ClientView {
+        id: client.id,
+        tenant_id: client.tenant_id,
+        status: client.status,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -630,6 +819,10 @@ mod tests {
     use crate::config::SecretString;
 
     fn router_with_accounts(accounts: Vec<AdminToken>) -> Router {
+        router_with_rate_limit(accounts, 0)
+    }
+
+    fn router_with_rate_limit(accounts: Vec<AdminToken>, rate_limit: u32) -> Router {
         router(
             Arc::new(AdminService::new(
                 sqlx::postgres::PgPoolOptions::new()
@@ -644,6 +837,7 @@ mod tests {
             Arc::new(accounts),
             std::time::Duration::from_secs(5),
             Arc::new(TrustedProxies::default()),
+            rate_limit,
         )
     }
 
@@ -672,6 +866,43 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn throttles_repeated_admin_requests_from_one_source() {
+        let app = router_with_rate_limit(vec![account("tester", "secret")], 1);
+
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/routes")
+                    .header("authorization", "Bearer wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::UNAUTHORIZED);
+
+        let second = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/routes")
+                    .header("authorization", "Bearer wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            second
+                .headers()
+                .get("retry-after")
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -962,6 +1193,7 @@ mod scope_tests {
             Arc::new(accounts),
             std::time::Duration::from_secs(5),
             Arc::new(TrustedProxies::default()),
+            0,
         )
     }
 
@@ -1020,6 +1252,25 @@ mod scope_tests {
             .await
             .unwrap();
 
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn accounts_read_reaches_the_account_listing() {
+        let app = scoped_router(&[("auditor", "auditor-token-0123", &["accounts:read"])]);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/tenants")
+                    .header("authorization", "Bearer auditor-token-0123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // The scope check passed; the lazy test pool is the only failure.
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

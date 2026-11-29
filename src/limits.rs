@@ -45,6 +45,10 @@ pub(crate) struct RateLimiter {
     shards: Vec<Mutex<Shard>>,
     capacity: f64,
     refill_per_second: f64,
+    /// The value exposed in `RateLimit-Limit` and in the 429 body. With
+    /// `RATE_LIMIT_REPLICAS > 1` this is the cluster-wide promise, while the
+    /// bucket above is this replica's share.
+    reported_limit: u32,
     max_buckets_per_shard: usize,
 }
 
@@ -62,12 +66,22 @@ impl RateLimiter {
     pub(crate) fn new(per_minute: u32) -> Self {
         let capacity = f64::from(per_minute);
 
-        Self::with_rates(capacity, capacity / 60.0)
+        Self::with_reported(capacity, capacity / 60.0, per_minute)
     }
 
     /// Explicit capacity and refill rate. `new` derives the rate from the
     /// per-minute allowance; tests use this to observe a refill quickly.
+    #[cfg(test)]
     pub(crate) fn with_rates(capacity: f64, refill_per_second: f64) -> Self {
+        Self::with_reported(capacity, refill_per_second, capacity as u32)
+    }
+
+    /// A per-replica bucket that reports the cluster-wide configured limit.
+    pub(crate) fn with_reported(
+        capacity: f64,
+        refill_per_second: f64,
+        reported_limit: u32,
+    ) -> Self {
         const SHARDS: usize = 16;
 
         Self {
@@ -81,6 +95,7 @@ impl RateLimiter {
                 .collect(),
             capacity,
             refill_per_second,
+            reported_limit,
             max_buckets_per_shard: 4_096,
         }
     }
@@ -145,6 +160,11 @@ impl RateLimiter {
     }
 
     pub(crate) fn limit(&self) -> u32 {
+        self.reported_limit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> u32 {
         self.capacity as u32
     }
 
@@ -186,9 +206,30 @@ impl RateLimits {
     pub(crate) fn new(config: &LimitsConfig) -> Self {
         // One place to add a distributed backend later: the config already
         // rejects anything but `local`, so this match stays exhaustive.
-        let limiter = |per_minute: u32| -> Option<RateLimiter> {
+        //
+        // `RATE_LIMIT_REPLICAS` divides the local budget. It keeps the
+        // cluster-wide promise approximately true for evenly spread traffic,
+        // which is the honest single-org bridge until a shared limiter exists.
+        let per_replica = |per_minute: u32| -> u32 {
+            if per_minute == 0 {
+                return 0;
+            }
+
+            per_minute
+                .div_ceil(config.replicas.max(1))
+                .max(1)
+        };
+        let limiter = |configured_per_minute: u32| -> Option<RateLimiter> {
+            let per_replica = per_replica(configured_per_minute);
+
             match config.backend {
-                RateLimitBackend::Local => (per_minute > 0).then(|| RateLimiter::new(per_minute)),
+                RateLimitBackend::Local => (per_replica > 0).then(|| {
+                    RateLimiter::with_reported(
+                        f64::from(per_replica),
+                        f64::from(per_replica) / 60.0,
+                        configured_per_minute,
+                    )
+                }),
             }
         };
 
@@ -396,6 +437,7 @@ mod tests {
             tool_per_minute: 0,
             circuit_failure_threshold: 2,
             circuit_cooldown: Duration::from_millis(50),
+            replicas: 1,
             backend: crate::config::RateLimitBackend::Local,
         }
     }
@@ -403,12 +445,33 @@ mod tests {
     fn routing(max_concurrency: usize, queue_timeout: Duration) -> crate::config::RoutingConfig {
         crate::config::RoutingConfig {
             allow_hosts: Vec::new(),
+            require_https: false,
             refresh_interval: Duration::from_secs(2),
             egress: crate::net::Egress::AllowAll,
             pool_max_idle_per_host: 64,
             max_concurrency,
             queue_timeout,
         }
+    }
+
+    #[test]
+    fn replica_count_divides_the_local_budget() {
+        let mut config = limits();
+        config.replicas = 2;
+
+        let rates = RateLimits::new(&config);
+
+        let ip = rates.ip.expect("ip limiter");
+        assert_eq!(ip.capacity(), 30, "the bucket is this replica's share");
+        assert_eq!(ip.limit(), 60, "the header keeps the cluster-wide promise");
+
+        let tenant = rates.tenant.expect("tenant limiter");
+        assert_eq!(tenant.capacity(), 300);
+        assert_eq!(tenant.limit(), 600);
+
+        let user = rates.user.expect("user limiter");
+        assert_eq!(user.capacity(), 30);
+        assert_eq!(user.limit(), 60);
     }
 
     #[tokio::test]

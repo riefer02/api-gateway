@@ -99,7 +99,7 @@ impl RouteTable {
             .routes
             .iter()
             .find(|route| path_is_within(path, &route.path_prefix))
-            .map(|route| route.path_prefix.clone())
+            .map(|route| route.path_prefix.as_str())
         else {
             return RouteMatch::NotFound;
         };
@@ -477,12 +477,15 @@ pub(crate) fn validate_path_prefix(prefix: &str) -> Result<(), String> {
         return Err("path prefix must not end with `/`".to_owned());
     }
 
-    if has_dot_segments(prefix) {
-        return Err("path prefix must not contain `.` or `..` segments".to_owned());
-    }
-
-    if prefix.contains('\\') {
-        return Err("path prefix must not contain a backslash".to_owned());
+    // The request path rejects these shapes before matching. A prefix that
+    // contains one is unreachable configuration, so reject it at the write
+    // boundary and keep the two validators aligned.
+    if is_unsafe_path(prefix) {
+        return Err(
+            "path prefix must not contain a backslash, a matrix parameter (`;`), \
+             or a `.`/`..` segment"
+                .to_owned(),
+        );
     }
 
     Ok(())
@@ -515,11 +518,23 @@ pub(crate) fn reject_literal_egress(url: &Url, egress: crate::net::Egress) -> Re
     }
 }
 
-pub(crate) fn validate_upstream_url(raw: &str, allow_hosts: &[String]) -> Result<Url, String> {
+pub(crate) fn validate_upstream_url(
+    raw: &str,
+    allow_hosts: &[String],
+    require_https: bool,
+) -> Result<Url, String> {
     let url = Url::parse(raw).map_err(|error| format!("invalid upstream URL: {error}"))?;
 
     if !matches!(url.scheme(), "http" | "https") {
         return Err("upstream URL must use http or https".to_owned());
+    }
+
+    if require_https && url.scheme() != "https" {
+        return Err(
+            "upstream URL must use https (set UPSTREAM_REQUIRE_HTTPS=false only for an \
+             internal service whose network is the boundary)"
+                .to_owned(),
+        );
     }
 
     if !url.username().is_empty() || url.password().is_some() {
@@ -582,13 +597,14 @@ fn compile_upstream(
         problems.push(format!("route `{}`: {message}", row.id));
     };
 
-    let base_url = match validate_upstream_url(&row.base_url, &routing.allow_hosts) {
-        Ok(url) => url,
-        Err(message) => {
-            problem(problems, message);
-            return None;
-        }
-    };
+    let base_url =
+        match validate_upstream_url(&row.base_url, &routing.allow_hosts, routing.require_https) {
+            Ok(url) => url,
+            Err(message) => {
+                problem(problems, message);
+                return None;
+            }
+        };
 
     // A literal address never reaches the resolver, so the egress policy has
     // to be applied here as well. Without this, the only protection is the
@@ -744,12 +760,12 @@ pub(crate) fn validate_rewrite(prefix: &str) -> Result<(), String> {
         return Err("rewrite prefix must start with `/`".to_owned());
     }
 
-    if has_dot_segments(prefix) {
-        return Err("rewrite prefix must not contain `.` or `..` segments".to_owned());
-    }
-
-    if prefix.contains('\\') {
-        return Err("rewrite prefix must not contain a backslash".to_owned());
+    if is_unsafe_path(prefix) {
+        return Err(
+            "rewrite prefix must not contain a backslash, a matrix parameter (`;`), \
+             or a `.`/`..` segment"
+                .to_owned(),
+        );
     }
 
     Ok(())
@@ -1047,6 +1063,7 @@ impl RouteRefresh {
 pub(crate) fn test_routing() -> crate::config::RoutingConfig {
     crate::config::RoutingConfig {
         allow_hosts: Vec::new(),
+        require_https: false,
         refresh_interval: std::time::Duration::from_secs(2),
         egress: crate::net::Egress::AllowAll,
         max_concurrency: 0,
@@ -1576,7 +1593,16 @@ mod behaviour_tests {
 
     #[test]
     fn prefix_validation_rejects_bad_shapes() {
-        for bad in ["api", "/api/", "/a/../b", "/a\\b", "/./x", "/.."] {
+        for bad in [
+            "api",
+            "/api/",
+            "/a/../b",
+            "/a\\b",
+            "/./x",
+            "/..",
+            "/api;v1",
+            "/api/%2e%2e/x",
+        ] {
             assert!(validate_path_prefix(bad).is_err(), "accepted prefix {bad}");
         }
 
@@ -1587,7 +1613,7 @@ mod behaviour_tests {
 
     #[test]
     fn rewrite_validation_rejects_bad_shapes() {
-        for bad in ["api", "/a/../b", "/a\\b"] {
+        for bad in ["api", "/a/../b", "/a\\b", "/api;v1"] {
             assert!(validate_rewrite(bad).is_err(), "accepted rewrite {bad}");
         }
 
@@ -1598,12 +1624,19 @@ mod behaviour_tests {
 
     #[test]
     fn upstream_validation_rejects_unsafe_urls() {
-        assert!(validate_upstream_url("ftp://x.test", &[]).is_err());
-        assert!(validate_upstream_url("https://user@x.test", &[]).is_err());
-        assert!(validate_upstream_url("https://user:pw@x.test", &[]).is_err());
-        assert!(validate_upstream_url("https://x.test", &["other.test".to_owned()]).is_err());
-        assert!(validate_upstream_url("https://x.test", &["x.test".to_owned()]).is_ok());
-        assert!(validate_upstream_url("https://x.test", &[]).is_ok());
+        assert!(validate_upstream_url("ftp://x.test", &[], false).is_err());
+        assert!(validate_upstream_url("https://user@x.test", &[], false).is_err());
+        assert!(validate_upstream_url("https://user:pw@x.test", &[], false).is_err());
+        assert!(
+            validate_upstream_url("https://x.test", &["other.test".to_owned()], false).is_err()
+        );
+        assert!(validate_upstream_url("https://x.test", &["x.test".to_owned()], false).is_ok());
+        assert!(validate_upstream_url("https://x.test", &[], false).is_ok());
+        assert!(
+            validate_upstream_url("http://x.test", &[], true).is_err(),
+            "https is required when the policy says so"
+        );
+        assert!(validate_upstream_url("https://x.test", &[], true).is_ok());
     }
 
     #[test]
