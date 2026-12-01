@@ -317,28 +317,32 @@ impl AdminService {
             }
         })?;
 
-        audit::insert(
-            &mut transaction,
-            actor,
-            "route.put",
-            &spec.id,
-            &serde_json::json!({
-                "path_prefix": spec.path_prefix,
-                "methods": methods,
-                "upstream_id": spec.upstream_id,
-                "tenant_id": tenant_value,
-                "scopes": scopes,
-                "request_timeout_ms": timeout,
-                "max_response_bytes": cap,
-                "tool_policy_mode": spec.tool_policy.as_ref().map(|policy| policy.mode),
-                "partial": !(tenant_provided
-                    && scopes_provided
-                    && spec.tool_policy.is_some()
-                    && rewrite_provided),
-            }),
-        )
-        .await
-        .map_err(AdminError::Store)?;
+        let sequence = spec
+            .tool_policy
+            .as_ref()
+            .and_then(|policy| policy.sequence.as_ref());
+        let mut detail = serde_json::json!({
+            "path_prefix": spec.path_prefix,
+            "methods": methods,
+            "upstream_id": spec.upstream_id,
+            "tenant_id": tenant_value,
+            "scopes": scopes,
+            "request_timeout_ms": timeout,
+            "max_response_bytes": cap,
+            "tool_policy_mode": spec.tool_policy.as_ref().map(|policy| policy.mode),
+            "partial": !(tenant_provided
+                && scopes_provided
+                && spec.tool_policy.is_some()
+                && rewrite_provided),
+        });
+
+        if let Some(sequence) = sequence {
+            detail["sequence"] = serde_json::to_value(sequence).unwrap_or_default();
+        }
+
+        audit::insert(&mut transaction, actor, "route.put", &spec.id, &detail)
+            .await
+            .map_err(AdminError::Store)?;
 
         transaction
             .commit()

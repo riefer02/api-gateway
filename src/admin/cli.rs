@@ -652,8 +652,8 @@ async fn run_ledger_command(
                     println!("no runs for tenant `{tenant}`");
                 } else {
                     println!(
-                        "chain intact: {} runs, {} rows",
-                        report.runs, report.verified
+                        "chain intact: {} runs ({} skipped by retention), {} rows",
+                        report.runs, report.skipped, report.verified
                     );
                 }
             }
@@ -896,9 +896,15 @@ async fn run_route_command(
                     .max_response_bytes
                     .map(|bytes| format!(" cap={bytes}B"))
                     .unwrap_or_default();
+                let sequence = route
+                    .tool_policy
+                    .sequence
+                    .as_ref()
+                    .map(|_| " sequence=on")
+                    .unwrap_or_default();
 
                 println!(
-                    "{:<20} {:<24} {:<10} -> {}  {}{}{}{}  {}{}{}",
+                    "{:<20} {:<24} {:<10} -> {}  {}{}{}{}  {}{}{}{}",
                     route.id,
                     route.path_prefix,
                     route.methods.join(","),
@@ -919,7 +925,8 @@ async fn run_route_command(
                     },
                     tools,
                     timeout,
-                    cap
+                    cap,
+                    sequence
                 );
             }
 
