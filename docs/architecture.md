@@ -175,6 +175,8 @@ here.
   when its configuration is unchanged, so a route edit does not drain every pool.
 - **Data-plane audit is recorded when the response body completes.** A stream that fails
   after its headers is a `deny` with `stream_error` in the detail, not an allowed success.
+  A long-lived SSE row is emitted at disconnect. A panic unwound by the outer guard is
+  served as a 500 after the draft is dropped, so a panicking request has no audit row.
 - **The call ledger is synchronous and opt-in.** An opted-in route pays one Postgres
   transaction per request (or per call in a batch) before dispatch. That is the price of
   evidence; routes without a `sequence` block do not pay it. See the measured p50/p99 in
