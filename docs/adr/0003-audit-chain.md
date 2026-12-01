@@ -1,6 +1,6 @@
 # ADR 0003 — Control-plane audit is an unkeyed, prefix-anchored hash chain
 
-Status: accepted · 2026-11-19
+Status: accepted · 2026-11-19 · data-plane paragraph superseded by [ADR 0007](0007-call-ledger.md)
 
 ## Context
 
@@ -35,6 +35,10 @@ Three details make verification meaningful rather than decorative:
 The per-call data-plane audit is **not** chained. It is high volume, batched, and not the
 log an auditor reads; chaining it would put a serialised write on the request path to prove
 something nobody asks it to prove.
+
+> Superseded in part by [ADR 0007](0007-call-ledger.md). A route that opts into a
+> sequence policy now writes a separate synchronous `call_ledger`; `data_audit_events`
+> keeps the queue, batching, and drop behaviour described here.
 
 ## Consequences
 
