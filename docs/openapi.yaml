@@ -833,13 +833,10 @@ components:
           description: |
             Optional per-run sequence policy. Honoured only when `mode` is
             `allow_list`, and only for requests that carry a valid `X-Run-Id`.
-            Absent means the route behaves exactly as before.
+            Absent means the route behaves exactly as before. The run is the
+            only scope; there is no window field and no separate unit limit.
           additionalProperties: false
           properties:
-            window:
-              type: string
-              enum: [run]
-              default: run
             max_calls:
               type: integer
               minimum: 0
@@ -847,10 +844,6 @@ components:
               type: integer
               minimum: 0
               maximum: 4096
-            max_units:
-              type: integer
-              minimum: 0
-              description: v1 units are calls; one allowed call consumes one.
             deny_after:
               type: array
               maxItems: 64
@@ -877,10 +870,8 @@ components:
                 type: integer
                 minimum: 0
           example:
-            window: run
             max_calls: 40
             max_distinct_tools: 8
-            max_units: 50000
             deny_after:
               - tool: "export_*"
                 then: ["outbound_*"]
@@ -955,14 +946,14 @@ components:
         rule:
           type: [string, "null"]
           description: |
-            The fixed sequence rule for a denial. `sequence_approval_required` is
-            reserved for the deferred approval workflow and is not emitted in v1.
+            The fixed sequence rule for a denial. `max_units` is a legacy value
+            written by releases that accepted it as an alias for `max_calls`;
+            new policies use `max_calls`.
           enum:
             - max_calls
             - max_distinct_tools
             - max_units
             - deny_after
-            - sequence_approval_required
             - null
         units:
           type: integer

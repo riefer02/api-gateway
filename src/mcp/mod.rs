@@ -44,19 +44,15 @@ pub(crate) struct ToolPolicy {
     pub(crate) sequence: Option<SequencePolicy>,
 }
 
-/// A run-level policy evaluated before dispatch. `window` is deliberately a
-/// one-variant enum: the run is the only scope with a defined sequence.
+/// A run-level policy evaluated before dispatch. The run is the only scope;
+/// there is no window field to choose another one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SequencePolicy {
     #[serde(default)]
-    pub(crate) window: SequenceWindow,
-    #[serde(default)]
     pub(crate) max_calls: Option<u64>,
     #[serde(default)]
     pub(crate) max_distinct_tools: Option<u64>,
-    #[serde(default)]
-    pub(crate) max_units: Option<u64>,
     /// Ordered rules: once a tool matching `tool` has been called in the run,
     /// later tools matching one of `then` are denied.
     #[serde(default)]
@@ -67,13 +63,6 @@ pub(crate) struct SequencePolicy {
     pub(crate) unit_cost_micros: HashMap<String, u64>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum SequenceWindow {
-    #[default]
-    Run,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DenyAfter {
@@ -82,17 +71,14 @@ pub(crate) struct DenyAfter {
 }
 
 /// The fixed vocabulary a sequence denial may use. The names are wire and
-/// database values; do not rename one without a migration.
+/// database values; do not rename one without a migration. Rows written by an
+/// earlier release may still carry the legacy `max_units` value; it is read as
+/// a string and is no longer emitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SequenceRule {
     MaxCalls,
     MaxDistinctTools,
-    MaxUnits,
     DenyAfter,
-    /// Reserved for the deferred approval workflow. No v1 code emits it; the
-    /// name is fixed here so it cannot drift when the workflow is added.
-    #[allow(dead_code)]
-    ApprovalRequired,
 }
 
 impl SequenceRule {
@@ -100,9 +86,7 @@ impl SequenceRule {
         match self {
             Self::MaxCalls => "max_calls",
             Self::MaxDistinctTools => "max_distinct_tools",
-            Self::MaxUnits => "max_units",
             Self::DenyAfter => "deny_after",
-            Self::ApprovalRequired => "sequence_approval_required",
         }
     }
 }
@@ -112,7 +96,6 @@ impl SequencePolicy {
         for (name, value) in [
             ("max_calls", self.max_calls),
             ("max_distinct_tools", self.max_distinct_tools),
-            ("max_units", self.max_units),
         ] {
             if value.is_some_and(|value| value > i64::MAX as u64) {
                 return Err(format!("{name} must fit in a signed 64-bit integer"));
@@ -1243,10 +1226,25 @@ mod tests {
     }
 
     #[test]
-    fn the_reserved_approval_rule_name_is_stable() {
-        assert_eq!(
-            SequenceRule::ApprovalRequired.as_str(),
-            "sequence_approval_required"
+    fn the_removed_sequence_fields_are_rejected() {
+        let valid: SequencePolicy = serde_json::from_value(json!({
+            "max_calls": 10,
+            "max_distinct_tools": 2,
+            "deny_after": [{"tool": "export_*", "then": ["outbound_*"]}],
+            "unit_cost_micros": {"search": 1}
+        }))
+        .expect("the reduced policy shape");
+
+        assert_eq!(valid.max_calls, Some(10));
+        assert_eq!(valid.max_distinct_tools, Some(2));
+
+        assert!(
+            serde_json::from_value::<SequencePolicy>(json!({"window": "run"})).is_err(),
+            "the run is the only scope; a redundant window field must not parse"
+        );
+        assert!(
+            serde_json::from_value::<SequencePolicy>(json!({"max_units": 10})).is_err(),
+            "units are calls, so max_units must not be a second spelling of max_calls"
         );
     }
 }

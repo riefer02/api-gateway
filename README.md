@@ -305,7 +305,7 @@ request (a batch names its first tool); the opt-in call ledger below is per `too
 
 A route can opt into a sequence policy by adding a `sequence` object to its tool policy.
 With a caller-supplied `X-Run-Id`, the gateway evaluates `max_calls`,
-`max_distinct_tools`, `max_units`, and `deny_after`, then writes a synchronous
+`max_distinct_tools`, and `deny_after`, then writes a synchronous
 `call_ledger` row before dispatch. Each row carries a gap-free `seq`, a per-run SHA-256
 `chain_hash`, the decision and rule, and integer units/cost. A ledger write failure denies
 the call rather than leaving no evidence.

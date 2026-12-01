@@ -179,7 +179,7 @@ pub(crate) struct TenantLedgerReport {
 
 /// Evaluates one call against the run counters and the tools already used.
 ///
-/// Order is fixed: call count, distinct tools, units, `deny_after`. The first
+/// Order is fixed: call count, distinct tools, `deny_after`. The first
 /// matching rule is the one recorded, so an operator sees a stable reason.
 fn decide(
     policy: &SequencePolicy,
@@ -210,13 +210,6 @@ fn decide(
         && counts.distinct_tools >= crate::mcp::MAX_DISTINCT_TOOLS
     {
         return LedgerDecision::Deny(SequenceRule::MaxDistinctTools);
-    }
-
-    if policy
-        .max_units
-        .is_some_and(|max| counts.units >= max)
-    {
-        return LedgerDecision::Deny(SequenceRule::MaxUnits);
     }
 
     for rule in &policy.deny_after {
@@ -1238,22 +1231,6 @@ mod tests {
     }
 
     #[test]
-    fn max_units_denies_at_the_limit() {
-        let mut policy = policy();
-        policy.max_units = Some(3);
-
-        let counts = RunCounts {
-            calls: 3,
-            units: 3,
-            distinct_tools: 1,
-        };
-        assert_eq!(
-            decide(&policy, &counts, &tools(&["search"]), "search"),
-            LedgerDecision::Deny(SequenceRule::MaxUnits)
-        );
-    }
-
-    #[test]
     fn deny_after_triggers_only_after_the_first_tool() {
         let mut policy = policy();
         policy.deny_after = vec![crate::mcp::DenyAfter {
@@ -2047,6 +2024,209 @@ mod tests {
         .await
         .expect("count tables");
         assert_eq!(tables, 3);
+
+        transaction
+            .rollback()
+            .await
+            .expect("rollback");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA \"{schema}\" CASCADE"
+        )))
+        .execute(&pool)
+        .await
+        .expect("drop schema");
+    }
+
+    #[tokio::test]
+    async fn the_sequence_cleanup_migration_rewrites_policies_and_preserves_evidence() {
+        let Some(pool) = crate::testing::pg_pool().await else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+
+        let schema = crate::testing::unique("sequence_cleanup").replace('-', "_");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+            .execute(&pool)
+            .await
+            .expect("create schema");
+
+        let mut transaction = pool.begin().await.expect("transaction");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL search_path TO \"{schema}\""
+        )))
+        .execute(&mut *transaction)
+        .await
+        .expect("search path");
+
+        // Only the columns the migration touches. The test is about the data
+        // rewrite and the constraint, not about replaying the full schema.
+        sqlx::raw_sql(
+            "CREATE TABLE routes (id TEXT PRIMARY KEY, tool_policy JSONB NOT NULL);
+             CREATE TABLE run_state (
+                 tenant_id TEXT NOT NULL,
+                 run_id TEXT NOT NULL,
+                 created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                 PRIMARY KEY (tenant_id, run_id)
+             );
+             CREATE TABLE call_ledger (
+                 id BIGSERIAL PRIMARY KEY,
+                 rule TEXT,
+                 CONSTRAINT call_ledger_rule_check CHECK (
+                     rule IS NULL
+                     OR rule IN (
+                         'max_calls',
+                         'max_distinct_tools',
+                         'max_units',
+                         'deny_after',
+                         'sequence_approval_required'
+                     )
+                 )
+             );
+             INSERT INTO routes (id, tool_policy) VALUES
+                 ('both', '{\"mode\":\"allow_list\",\"roles\":{},\"sequence\":{\"window\":\"run\",\"max_calls\":10,\"max_units\":99}}'::jsonb),
+                 ('units-only', '{\"mode\":\"allow_list\",\"roles\":{},\"sequence\":{\"window\":\"run\",\"max_units\":7}}'::jsonb),
+                 ('clean', '{\"mode\":\"off\",\"roles\":{}}'::jsonb);
+             INSERT INTO call_ledger (rule) VALUES
+                 ('max_units'),
+                 ('sequence_approval_required'),
+                 ('max_calls');",
+        )
+        .execute(&mut *transaction)
+        .await
+        .expect("fixtures");
+
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261130130000_simplify_sequence_policy.up.sql"
+        ))
+        .execute(&mut *transaction)
+        .await
+        .expect("cleanup up");
+
+        async fn read_policy(
+            transaction: &mut sqlx::Transaction<'_, Postgres>,
+            id: &str,
+        ) -> serde_json::Value {
+            sqlx::query_scalar("SELECT tool_policy FROM routes WHERE id = $1")
+                .bind(id)
+                .fetch_one(&mut **transaction)
+                .await
+                .expect("policy")
+        }
+
+        let both = read_policy(&mut transaction, "both").await;
+        assert_eq!(both["sequence"]["max_calls"], 10);
+        assert!(
+            both["sequence"]
+                .get("max_units")
+                .is_none(),
+            "the alias is removed once max_calls owns the limit"
+        );
+        assert!(
+            both["sequence"].get("window").is_none(),
+            "run is the only scope, so the field is removed"
+        );
+
+        let units_only = read_policy(&mut transaction, "units-only").await;
+        assert_eq!(
+            units_only["sequence"]["max_calls"], 7,
+            "a route that only used the alias keeps its effective limit"
+        );
+        assert!(
+            units_only["sequence"]
+                .get("max_units")
+                .is_none()
+        );
+
+        let clean = read_policy(&mut transaction, "clean").await;
+        assert_eq!(clean, serde_json::json!({"mode": "off", "roles": {}}));
+
+        let has_created_at: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = $1
+                   AND table_name = 'run_state'
+                   AND column_name = 'created_at'
+             )",
+        )
+        .bind(&schema)
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("column lookup");
+        assert!(!has_created_at, "the unused column is dropped");
+
+        let legacy: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM call_ledger
+             WHERE rule IN ('max_units', 'sequence_approval_required')",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("legacy rows");
+        assert_eq!(legacy, 2, "historical rule values remain readable");
+
+        for (index, rule) in ["max_units", "sequence_approval_required"]
+            .into_iter()
+            .enumerate()
+        {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SAVEPOINT removed_rule_{index}"
+            )))
+            .execute(&mut *transaction)
+            .await
+            .expect("savepoint");
+
+            let rejected = sqlx::query("INSERT INTO call_ledger (rule) VALUES ($1)")
+                .bind(rule)
+                .execute(&mut *transaction)
+                .await;
+            assert!(
+                rejected.is_err(),
+                "a new row must not use the removed rule `{rule}`"
+            );
+
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ROLLBACK TO SAVEPOINT removed_rule_{index}"
+            )))
+            .execute(&mut *transaction)
+            .await
+            .expect("rollback to savepoint");
+        }
+
+        sqlx::query("INSERT INTO call_ledger (rule) VALUES ('max_calls')")
+            .execute(&mut *transaction)
+            .await
+            .expect("a current rule is still accepted");
+
+        // The down migration restores the field names so an older binary can
+        // read the policy. It cannot recover the dropped timestamps; they were
+        // never read.
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261130130000_simplify_sequence_policy.down.sql"
+        ))
+        .execute(&mut *transaction)
+        .await
+        .expect("cleanup down");
+
+        let has_created_at: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = $1
+                   AND table_name = 'run_state'
+                   AND column_name = 'created_at'
+             )",
+        )
+        .bind(&schema)
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("column lookup");
+        assert!(has_created_at, "the down migration restores the shape");
+
+        let both = read_policy(&mut transaction, "both").await;
+        assert_eq!(both["sequence"]["window"], "run");
+        assert_eq!(
+            both["sequence"]["max_units"], 10,
+            "down reconstructs the alias from the equivalent max_calls"
+        );
 
         transaction
             .rollback()

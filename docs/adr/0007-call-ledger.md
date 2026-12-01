@@ -44,11 +44,16 @@ Add a separate `call_ledger` table. Do not chain `data_audit_events`.
   internally complete. There are no anchors in v1; whole-run retention makes
   them unnecessary until cross-run evidence has to be preserved.
 - **`units` is `1` and `unit_kind` is `call` in v1.** The gateway does not
-  interpret payloads, so it does not pretend to measure model tokens. An
-  optional per-tool `unit_cost_micros` records an integer cost the operator
-  chooses; `cost_micros` and `cumulative_cost_micros` carry it. `request_bytes`
-  is the MCP request body size; `response_bytes` is null in v1 because the
-  ledger row is written before the response exists. Neither is a policy input.
+  interpret payloads, so it does not pretend to measure model tokens. There is no
+  `max_units` policy field: units are calls, and `max_calls` is the only count limit.
+  The unit columns remain evidence, and a row written by a release that accepted
+  the alias may still carry `rule=max_units`. An optional per-tool
+  `unit_cost_micros` records an integer cost the operator chooses; `cost_micros`
+  and `cumulative_cost_micros` carry it. `request_bytes` is the MCP request body
+  size; `response_bytes` is null in v1 because the ledger row is written before
+  the response exists. `response_bytes` stays in the schema and the hash material:
+  removing it would change the material of chains already written. Neither byte
+  field is a policy input.
 
 ## Measured cost
 
@@ -175,9 +180,9 @@ as units, not as rows.
 - Verification reads the head and the rows from one repeatable-read snapshot, so a
   concurrent writer cannot look like a missing tail. A very large run holds a read
   transaction for the walk; verification is a scheduled or manual task, not hot-path.
-- Approval is deferred. There is no `approval` decision and no
-  `approval_after_calls` field in v1; the rule name `sequence_approval_required` is
-  reserved for the future workflow.
+- Approval is deferred. There is no `approval` decision, no approval policy
+  field, and no approval rule value in v1. Adding one is a migration, not a
+  reserved string that no code can emit.
 - Anchors are deferred. With whole-run retention there is no pruned prefix to
   anchor.
 

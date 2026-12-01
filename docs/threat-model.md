@@ -82,6 +82,5 @@ themselves and the host OS.
   deliberate way to remove a run, so it detects quiet edits and missing rows but not a
   database writer who recomputes the chain. Ship the audit and the ledger to an
   append-only sink if the threat includes database write access.
-- Approval for high-risk tools is deferred. A policy that needs it returns a denial with
-  the reserved rule `sequence_approval_required` only after the workflow and wire contract
-  exist; v1 has no approval decision.
+- Approval for high-risk tools is deferred. v1 has no approval decision, policy field, or
+  rule value; the workflow and its wire contract have to be designed together.

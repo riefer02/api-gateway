@@ -246,19 +246,20 @@ api-gateway admin route put mcp \
     "mode":"allow_list",
     "roles":{"support":["search","read"]},
     "sequence":{
-      "window":"run",
       "max_calls":40,
       "max_distinct_tools":8,
-      "max_units":50000,
       "deny_after":[{"tool":"export_*","then":["outbound_*"]}],
       "unit_cost_micros":{"search":100,"*":1}
     }
   }'
 ```
 
-`max_calls` and `max_units` count allowed calls; v1 units are calls. `max_distinct_tools`
-and `deny_after` use the run's actual tool membership. A denial writes a ledger row with
-its rule and never reaches the upstream. A partially denied JSON-RPC batch forwards only
+The run is the only scope, so there is no `window` field. `max_calls` counts allowed
+calls; v1 units are calls, so there is no separate unit limit. Rows written before this
+release may carry `rule=max_units`; it is equivalent to `max_calls`.
+`max_distinct_tools` and `deny_after` use the run's actual tool membership. A denial
+writes a ledger row with its rule and never reaches the upstream. A partially denied
+JSON-RPC batch forwards only
 the allowed calls and returns per-item errors for the rest. A ledger write failure denies
 the call: evidence is not optional on an opted-in route.
 
@@ -336,6 +337,10 @@ If it is non-zero, drain the old version, remove or re-scope those routes delibe
 and only then roll back. The schema down migration drops `data_audit_events`; export it
 first. Rolling back below this release also drops `call_ledger`, `run_state`, and
 `run_tools`; export the ledger first if it is evidence.
+
+The sequence policy shape is forward-only too. An older admin binary writes `window` with
+every sequence policy, and this release rejects that field. Finish the rollout before
+changing a sequence policy; a policy written by the old binary would fail route compile.
 
 ## Database outage
 

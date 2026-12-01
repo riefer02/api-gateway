@@ -224,10 +224,8 @@ A sequence policy is optional and independent of the tool allow-list:
   "mode": "allow_list",
   "roles": {"support": ["search", "read", "export_data"]},
   "sequence": {
-    "window": "run",
     "max_calls": 40,
     "max_distinct_tools": 8,
-    "max_units": 50000,
     "deny_after": [{"tool": "export_*", "then": ["outbound_*"]}],
     "unit_cost_micros": {"search": 100, "*": 1}
   }
@@ -306,9 +304,8 @@ Deliberately out of scope for a single-organization pilot, in rough priority:
 6. **Virtual MCP aggregation.** One endpoint fronting many MCP servers with a
    namespaced tool catalog. Only if aggregation is the value.
 7. **Human approval for high-risk tools.** Deferred: v1 has no `approval` decision,
-   wire contract, or workflow. The reserved rule name is
-   `sequence_approval_required`; until the workflow exists, an approval-shaped policy
-   is not configurable.
+   policy field, rule value, or workflow. Adding one also needs a migration for the
+   rule vocabulary.
 8. **Shared multi-tenant deployment.** Requires tenant-scoped admin roles,
    per-tenant upstream allowlists, and partitioned audit access.
 9. **Distributed limits and quotas.** Not worth Redis until a second replica is

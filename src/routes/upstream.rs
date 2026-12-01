@@ -908,12 +908,8 @@ fn count_sequence_denial(identity: &auth::Principal, rule: &str) {
 fn count_run_call(identity: &auth::Principal, tool: &str, bounded: bool) {
     let tool = tool_metric_label(tool, "allow", bounded);
 
-    metrics::counter!(
-        crate::metric_names::RUN_CALLS_TOTAL,
-        "tenant" => identity.tenant_id.as_str().to_owned(),
-    )
-    .increment(1);
-
+    // Units are calls in v1; a separate run-call counter would be the same
+    // series with fewer labels.
     metrics::counter!(
         crate::metric_names::RUN_UNITS_TOTAL,
         "tenant" => identity.tenant_id.as_str().to_owned(),
