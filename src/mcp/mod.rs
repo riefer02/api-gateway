@@ -435,10 +435,7 @@ pub(crate) fn evaluate(
     let messages = parse(body)?;
     // A one-element array is still a batch. The response shape and the header
     // rules depend on the envelope, not on how many messages it carries.
-    let batch = body
-        .iter()
-        .find(|byte| !byte.is_ascii_whitespace())
-        .is_some_and(|byte| *byte == b'[');
+    let batch = is_json_array(body);
     let mut audit_method: Option<String> = None;
     let mut audit_tool: Option<String> = None;
     let mut wants_tools_list = false;
@@ -541,7 +538,7 @@ fn parse(body: &[u8]) -> Result<Vec<RpcMessage>, McpError> {
         return Err(McpError::Malformed("duplicate object key or invalid JSON"));
     }
 
-    if body.first() == Some(&b'[') {
+    if is_json_array(body) {
         let messages: Vec<RpcMessage> =
             serde_json::from_slice(body).map_err(|_| McpError::Malformed("invalid JSON batch"))?;
 
@@ -555,6 +552,14 @@ fn parse(body: &[u8]) -> Result<Vec<RpcMessage>, McpError> {
             serde_json::from_slice(body).map_err(|_| McpError::Malformed("invalid JSON"))?;
         Ok(vec![message])
     }
+}
+
+/// JSON permits whitespace before the value; the envelope decision must not
+/// depend on whether the batch's `[` is the first byte.
+fn is_json_array(body: &[u8]) -> bool {
+    body.iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| *byte == b'[')
 }
 
 /// Every request id in a message or batch, in order. A batch-wide rejection
@@ -979,6 +984,16 @@ mod tests {
         let evaluated = evaluate(body, &AllowedTools::All, None).expect("evaluate");
 
         assert!(evaluated.batch, "the envelope decides, not the item count");
+        assert_eq!(request_ids(body), Some(vec![json!(1)]));
+    }
+
+    #[test]
+    fn a_batch_may_have_leading_whitespace() {
+        let body = b"  [{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}]";
+
+        let evaluated = evaluate(body, &AllowedTools::All, None).expect("evaluate");
+
+        assert!(evaluated.batch);
         assert_eq!(request_ids(body), Some(vec![json!(1)]));
     }
 

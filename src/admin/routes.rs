@@ -13,21 +13,44 @@ impl AdminService {
         audience: Option<&str>,
         exchange_scope: Option<&str>,
     ) -> Result<(), AdminError> {
-        self.write_upstream(
+        validate_id("upstream", id)?;
+
+        let audience = normalize_optional(audience.map(str::to_owned));
+        let exchange_scope = normalize_optional(exchange_scope.map(str::to_owned));
+        self.validate_upstream(
+            base_url,
+            timeout_ms,
+            audience.as_deref(),
+            exchange_scope.as_deref(),
+        )?;
+
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(AdminError::Store)?;
+
+        self.upsert_upstream(
+            &mut transaction,
             actor,
             id,
             base_url,
             timeout_ms,
-            audience.map(str::to_owned),
-            exchange_scope.map(str::to_owned),
+            audience.as_deref(),
+            exchange_scope.as_deref(),
         )
-        .await
+        .await?;
+
+        transaction
+            .commit()
+            .await
+            .map_err(AdminError::Store)
     }
 
     /// A control-plane update where an omitted field means "keep the stored
-    /// value". `Some(None)` clears an optional field. This is the HTTP shape:
-    /// editing a base URL must not silently remove the audience that makes the
-    /// upstream authenticated, or reset a five-minute timeout to ten seconds.
+    /// value". `Some(None)` clears an optional field. The read and the write
+    /// share one transaction and a row lock, so two concurrent partial updates
+    /// cannot resurrect each other's old value.
     pub(crate) async fn update_upstream(
         &self,
         actor: &Actor,
@@ -37,23 +60,35 @@ impl AdminService {
         audience: Option<Option<String>>,
         exchange_scope: Option<Option<String>>,
     ) -> Result<(), AdminError> {
-        let existing =
-            sqlx::query("SELECT timeout_ms, audience, exchange_scope FROM upstreams WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(AdminError::Store)?;
+        validate_id("upstream", id)?;
+
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(AdminError::Store)?;
+
+        let existing = sqlx::query(
+            "SELECT timeout_ms, audience, exchange_scope FROM upstreams
+             WHERE id = $1
+             FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(AdminError::Store)?;
 
         let (stored_timeout, stored_audience, stored_scope) = match existing {
             Some(row) => (
-                u32::try_from(
-                    row.try_get::<i32, _>("timeout_ms")
-                        .map_err(AdminError::Store)?,
-                )
-                .map(Some)
-                .map_err(|_| {
-                    AdminError::Invalid("stored upstream timeout is out of range".to_owned())
-                })?,
+                Some(
+                    u32::try_from(
+                        row.try_get::<i32, _>("timeout_ms")
+                            .map_err(AdminError::Store)?,
+                    )
+                    .map_err(|_| {
+                        AdminError::Invalid("stored upstream timeout is out of range".to_owned())
+                    })?,
+                ),
                 row.try_get::<Option<String>, _>("audience")
                     .map_err(AdminError::Store)?,
                 row.try_get::<Option<String>, _>("exchange_scope")
@@ -62,30 +97,43 @@ impl AdminService {
             None => (None, None, None),
         };
 
-        self.write_upstream(
+        let timeout_ms = timeout_ms
+            .or(stored_timeout)
+            .unwrap_or(10_000);
+        let audience = normalize_optional(audience.unwrap_or(stored_audience));
+        let exchange_scope = normalize_optional(exchange_scope.unwrap_or(stored_scope));
+
+        self.validate_upstream(
+            base_url,
+            timeout_ms,
+            audience.as_deref(),
+            exchange_scope.as_deref(),
+        )?;
+
+        self.upsert_upstream(
+            &mut transaction,
             actor,
             id,
             base_url,
-            timeout_ms
-                .or(stored_timeout)
-                .unwrap_or(10_000),
-            audience.unwrap_or(stored_audience),
-            exchange_scope.unwrap_or(stored_scope),
+            timeout_ms,
+            audience.as_deref(),
+            exchange_scope.as_deref(),
         )
-        .await
+        .await?;
+
+        transaction
+            .commit()
+            .await
+            .map_err(AdminError::Store)
     }
 
-    async fn write_upstream(
+    fn validate_upstream(
         &self,
-        actor: &Actor,
-        id: &str,
         base_url: &str,
         timeout_ms: u32,
-        audience: Option<String>,
-        exchange_scope: Option<String>,
+        audience: Option<&str>,
+        exchange_scope: Option<&str>,
     ) -> Result<(), AdminError> {
-        validate_id("upstream", id)?;
-
         let url = routing::validate_upstream_url(
             base_url,
             &self.routing.allow_hosts,
@@ -102,13 +150,7 @@ impl AdminService {
             ));
         }
 
-        let audience = audience
-            .as_deref()
-            .map(str::trim)
-            .filter(|audience| !audience.is_empty())
-            .map(str::to_owned);
-
-        if let Some(audience) = &audience {
+        if let Some(audience) = audience {
             if audience.len() > 512 {
                 return Err(AdminError::Invalid(
                     "audience must be at most 512 characters".to_owned(),
@@ -122,12 +164,6 @@ impl AdminService {
                 ));
             }
         }
-
-        let exchange_scope = exchange_scope
-            .as_deref()
-            .map(str::trim)
-            .filter(|scope| !scope.is_empty())
-            .map(str::to_owned);
 
         if audience.is_none() && exchange_scope.is_some() {
             return Err(AdminError::Invalid(
@@ -144,12 +180,20 @@ impl AdminService {
             )));
         }
 
-        let mut transaction = self
-            .pool
-            .begin()
-            .await
-            .map_err(AdminError::Store)?;
+        Ok(())
+    }
 
+    #[allow(clippy::too_many_arguments)] // One write shape, kept explicit.
+    async fn upsert_upstream(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        actor: &Actor,
+        id: &str,
+        base_url: &str,
+        timeout_ms: u32,
+        audience: Option<&str>,
+        exchange_scope: Option<&str>,
+    ) -> Result<(), AdminError> {
         sqlx::query(
             r#"
             INSERT INTO upstreams (id, base_url, timeout_ms, audience, exchange_scope)
@@ -167,14 +211,14 @@ impl AdminService {
         .bind(i32::try_from(timeout_ms).map_err(|_| {
             AdminError::Invalid(format!("timeout {timeout_ms}ms does not fit in an i32"))
         })?)
-        .bind(audience.as_deref())
-        .bind(exchange_scope.as_deref())
-        .execute(&mut *transaction)
+        .bind(audience)
+        .bind(exchange_scope)
+        .execute(&mut **transaction)
         .await
         .map_err(AdminError::Store)?;
 
         audit::insert(
-            &mut transaction,
+            transaction,
             actor,
             "upstream.put",
             id,
@@ -186,12 +230,7 @@ impl AdminService {
             }),
         )
         .await
-        .map_err(AdminError::Store)?;
-
-        transaction
-            .commit()
-            .await
-            .map_err(AdminError::Store)
+        .map_err(AdminError::Store)
     }
 
     pub(crate) async fn put_route(&self, actor: &Actor, spec: RouteSpec) -> Result<(), AdminError> {
@@ -626,6 +665,14 @@ impl AdminService {
 
         Ok(())
     }
+}
+
+/// A trimmed, non-empty optional string. An explicit empty value clears the
+/// field, matching the route PUT convention.
+fn normalize_optional(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn normalize_methods(methods: &[String]) -> Vec<String> {

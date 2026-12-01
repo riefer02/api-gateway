@@ -26,6 +26,7 @@ use crate::{
 
 pub(crate) async fn dispatch(State(state): State<AppState>, request: Request) -> Response {
     let started = Instant::now();
+    let method = request.method().clone();
     let mut rate_headers = HeaderMap::new();
     let mut audit = AuditDraft::default();
 
@@ -35,6 +36,17 @@ pub(crate) async fn dispatch(State(state): State<AppState>, request: Request) ->
     };
 
     let status = response.status().as_u16();
+    let expected_bytes = if method == axum::http::Method::HEAD {
+        // A HEAD response advertises the GET length but carries no body; a
+        // body that is never polled must not look incomplete.
+        None
+    } else {
+        response
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+    };
 
     if response
         .body()
@@ -55,6 +67,7 @@ pub(crate) async fn dispatch(State(state): State<AppState>, request: Request) ->
             event,
             Arc::clone(&state.audit),
             started,
+            expected_bytes,
         );
         response = Response::from_parts(parts, Body::from_stream(stream));
     }

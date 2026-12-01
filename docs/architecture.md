@@ -82,7 +82,7 @@ and everyone may depend on it. That is what lets a new setting be added in one f
 |---|---|---|---|
 | Credentials | `src/auth/store/` | `ApiKeyStore` impls | Rotation is one transaction; audit intent commits through `audit_outbox`; see ADR 0006 |
 | Routes, upstreams | `src/admin/routes.rs` → `src/routing.rs` | admin (write), compiler (read) | The compiler re-validates every row at boot; the write path applies the same validators |
-| Tenants, clients | `src/admin/accounts.rs` | `AdminService` | Status changes are audited, clear every replica's credential cache, and apply to OAuth as well as API keys; deletes are `RESTRICT`ed and reported as 409 |
+| Tenants, clients | `src/admin/accounts.rs` | `AdminService` | Status changes are audited, clear every replica's credential cache, and apply to OAuth as well as API keys; the auth store reads only the status columns for OAuth. Deletes are `RESTRICT`ed and reported as 409 |
 | Control-plane audit | `src/admin/audit.rs` | append-only hash chain | Drained from the durable outbox; never edited; verified by a command (ADR 0003) |
 | Data-plane audit | `src/audit.rs` | bounded queue, batch writer | Off the request path; may drop (ADR 0003) |
 | Call ledger | `src/ledger.rs` | synchronous writer on opted-in routes | Per-run chain; `call_ledger`, `run_state`, `run_tools`; fail closed; see ADR 0007 |

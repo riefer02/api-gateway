@@ -633,8 +633,21 @@ struct PutUpstream {
     /// Omitted keeps the stored value; `null` clears it. Clearing this stops
     /// the gateway from exchanging a token, so omit it when editing other
     /// fields rather than sending a partial object without it.
+    #[serde(default, deserialize_with = "double_option")]
     audience: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
     exchange_scope: Option<Option<String>>,
+}
+
+/// `Option<Option<T>>` alone cannot tell an absent field from `null`: serde
+/// maps both to `None`. The wrapper makes "absent" `None` (preserve) and
+/// "present, null" `Some(None)` (clear).
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 async fn put_upstream(
@@ -837,6 +850,31 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::config::SecretString;
+
+    #[test]
+    fn an_upstream_body_distinguishes_omitted_from_null() {
+        let omitted: PutUpstream =
+            serde_json::from_value(serde_json::json!({"base_url": "https://mcp.internal"}))
+                .expect("omitted optionals");
+        assert!(omitted.audience.is_none(), "absent means preserve");
+        assert!(omitted.exchange_scope.is_none());
+
+        let cleared: PutUpstream = serde_json::from_value(serde_json::json!({
+            "base_url": "https://mcp.internal",
+            "audience": null,
+            "exchange_scope": null,
+        }))
+        .expect("explicit null");
+        assert_eq!(cleared.audience, Some(None), "null means clear");
+        assert_eq!(cleared.exchange_scope, Some(None));
+
+        let set: PutUpstream = serde_json::from_value(serde_json::json!({
+            "base_url": "https://mcp.internal",
+            "audience": "https://mcp.internal",
+        }))
+        .expect("explicit value");
+        assert_eq!(set.audience, Some(Some("https://mcp.internal".to_owned())));
+    }
 
     fn router_with_accounts(accounts: Vec<AdminToken>) -> Router {
         router_with_rate_limit(accounts, 0)

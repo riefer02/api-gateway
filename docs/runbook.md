@@ -71,6 +71,7 @@ Suspension applies to **every** auth method. API keys carry the account status i
 the credential row; OAuth has no such row, so the gateway checks the account
 status through the same cache and revokes it over the same channel. A tenant
 that is suspended therefore stops OAuth traffic too, not only API-key traffic.
+If a replica's listener is down, both fall back to `AUTH_CACHE_TTL_SECS`.
 
 During a rolling upgrade, replicas still running the previous build do not understand the
 `tenant:`/`client:` invalidation payloads; finish the rollout before relying on immediate

@@ -201,6 +201,11 @@ pub(crate) struct CompletionAudit {
     event: Option<DataAuditEvent>,
     sink: Arc<dyn AuditSink>,
     started: std::time::Instant,
+    /// The upstream's promised length, when it declared one. Hyper can stop
+    /// polling a body once that many bytes have been read, so a drop after the
+    /// last byte is a completion, not a disconnect.
+    expected: Option<u64>,
+    sent: u64,
 }
 
 impl CompletionAudit {
@@ -209,12 +214,15 @@ impl CompletionAudit {
         event: DataAuditEvent,
         sink: Arc<dyn AuditSink>,
         started: std::time::Instant,
+        expected: Option<u64>,
     ) -> Self {
         Self {
             inner: Box::pin(inner),
             event: Some(event),
             sink,
             started,
+            expected,
+            sent: 0,
         }
     }
 
@@ -252,7 +260,12 @@ impl Stream for CompletionAudit {
         let this = self.get_mut();
 
         match this.inner.as_mut().poll_next(context) {
-            Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(chunk))),
+            Poll::Ready(Some(Ok(chunk))) => {
+                this.sent = this
+                    .sent
+                    .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+                Poll::Ready(Some(Ok(chunk)))
+            }
             Poll::Ready(Some(Err(error))) => {
                 this.finish(true, false);
                 Poll::Ready(Some(Err(error)))
@@ -269,9 +282,18 @@ impl Stream for CompletionAudit {
 impl Drop for CompletionAudit {
     fn drop(&mut self) {
         // The client went away, or the connection was cancelled, before the
-        // body finished. Record the incomplete body; a plain disconnect is not
-        // an upstream failure.
-        self.finish(false, true);
+        // body finished. A body that delivered everything its Content-Length
+        // promised is complete even if hyper stopped polling after the last
+        // byte; anything else is incomplete.
+        let delivered_everything = self
+            .expected
+            .is_some_and(|expected| self.sent >= expected);
+
+        if delivered_everything {
+            self.finish(false, false);
+        } else {
+            self.finish(false, true);
+        }
     }
 }
 
@@ -584,6 +606,7 @@ mod tests {
             event(),
             sink,
             std::time::Instant::now(),
+            None,
         );
 
         assert!(stream.next().await.is_some());
@@ -593,6 +616,47 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].decision, "deny");
         assert_eq!(events[0].detail["stream_error"], true);
+    }
+
+    #[tokio::test]
+    async fn a_fully_delivered_content_length_body_is_not_marked_incomplete() {
+        use futures_util::StreamExt as _;
+
+        let recorder = Arc::new(crate::testing::RecordingAudit::default());
+        let sink: Arc<dyn AuditSink> = recorder.clone();
+        let body =
+            axum::body::Body::from_stream(futures_util::stream::iter(vec![
+                Ok::<Bytes, axum::Error>(Bytes::from_static(b"hello")),
+            ]));
+
+        let mut stream = CompletionAudit::new(
+            body.into_data_stream(),
+            event(),
+            sink,
+            std::time::Instant::now(),
+            Some(5),
+        );
+
+        assert!(stream.next().await.is_some());
+        // Hyper may stop polling after the promised bytes; dropping here must
+        // still count as a completed body.
+        drop(stream);
+
+        let events = recorder.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].decision, "allow");
+        assert!(
+            events[0]
+                .detail
+                .get("incomplete")
+                .is_none()
+        );
+        assert!(
+            events[0]
+                .detail
+                .get("stream_error")
+                .is_none()
+        );
     }
 
     fn event() -> DataAuditEvent {

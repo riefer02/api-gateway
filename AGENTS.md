@@ -32,8 +32,7 @@ Delete anything a linter, test, or type already enforces. No repo tours.
 - All environment access lives in `src/config.rs`. A new setting needs a validation
   rule and a test in the same change.
 - Account status applies to every auth method. OAuth has no credential row, so it uses
-  the cached `ApiKeyStore::account_status` lookup; never read the credential tables on
-  the request path for this.
+  the cached `ApiKeyStore::account_status` lookup; only a cache miss reads the store.
 - Caller identity comes from `ConnectInfo` inserted in `run_server`. Forwarding headers are
   believed only when the peer is in `TRUSTED_PROXIES` (`src/net.rs`); never read them
   directly.
