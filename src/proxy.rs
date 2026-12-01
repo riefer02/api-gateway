@@ -7,7 +7,7 @@ use std::{
 
 use axum::{
     body::{Body, Bytes},
-    http::{HeaderMap, HeaderValue, header, request::Parts},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
 use futures_core::Stream;
@@ -118,10 +118,14 @@ pub(crate) async fn forward(
 
     let path = route.upstream_path(parts.uri.path());
     let url = upstream_url(&route.upstream.base_url, &path, parts.uri.query())?;
+    // A filtered tools list and a merged batch both have to be read back as
+    // JSON. Ask for it explicitly for a merged batch too; otherwise the
+    // upstream may answer a batch with the event stream it defaults to.
+    let force_json = options.filter_tools.is_some() || options.batch_denials.is_some();
     let mut headers = Some(outbound_headers(
         &parts,
         options.upstream_authorization.as_ref(),
-        options.filter_tools.is_some(),
+        force_json,
     ));
     let mut breaker = BreakerGuard::new(breakers, upstream_id);
 
@@ -137,11 +141,7 @@ pub(crate) async fn forward(
         };
 
         let attempt_headers = headers.take().unwrap_or_else(|| {
-            outbound_headers(
-                &parts,
-                options.upstream_authorization.as_ref(),
-                options.filter_tools.is_some(),
-            )
+            outbound_headers(&parts, options.upstream_authorization.as_ref(), force_json)
         });
 
         let send = route
@@ -391,7 +391,7 @@ async fn into_gateway_response(
 
             // A partially denied batch was forwarded with only its allowed
             // calls; append the local errors before any tool-list filtering.
-            let body = match batch_denials {
+            let body = match batch_denials.as_ref() {
                 Some(denials) => mcp::merge_batch_denials(&body, &denials.responses)
                     .ok_or(AppError::BadGateway)?,
                 None => body,
@@ -399,9 +399,9 @@ async fn into_gateway_response(
 
             // Fail closed: a response we cannot parse is not passed through
             // unfiltered, because that would disclose tools outside policy.
-            let body = match filter_tools {
+            let body = match filter_tools.as_ref() {
                 Some(allowed) => {
-                    mcp::filter_tool_list(&body, &allowed).ok_or(AppError::BadGateway)?
+                    mcp::filter_tool_list(&body, allowed).ok_or(AppError::BadGateway)?
                 }
                 None => body,
             };
@@ -425,10 +425,18 @@ async fn into_gateway_response(
 
             return Ok((status, headers, Body::from(body)).into_response());
         }
+    }
 
+    if let Some(denials) = batch_denials {
+        // The allowed calls were already forwarded; they may have executed.
+        // Returning a transport error now would invite the client to retry and
+        // run them again. Answer every id locally instead.
+        return Ok(local_batch_failure(status, headers, denials));
+    }
+
+    if needs_buffering {
         // Policy mode requires a JSON response it can parse. Streaming a
-        // partially denied batch unfiltered would hide the local errors and
-        // could disclose tools outside policy.
+        // tools list unfiltered would disclose tools outside policy.
         return Err(AppError::BadGateway);
     }
 
@@ -459,6 +467,53 @@ fn make_response_private(headers: &mut HeaderMap) {
     headers.remove(header::LAST_MODIFIED);
     headers.remove("content-md5");
     headers.append(header::VARY, HeaderValue::from_static("authorization"));
+}
+
+/// The upstream answer for a partially denied batch could not be merged (a
+/// non-2xx status or a non-JSON body). The allowed calls were already sent, so
+/// the only safe answer is a local JSON-RPC response for every id: the local
+/// denial for denied ids, and a "may have executed" error for forwarded ids.
+/// A transport error here would invite a duplicate retry of side effects.
+fn local_batch_failure(
+    status: StatusCode,
+    mut headers: HeaderMap,
+    denials: mcp::BatchDenials,
+) -> Response {
+    metrics::counter!(crate::metric_names::UPSTREAM_BATCH_MERGE_FAILED_TOTAL).increment(1);
+    tracing::warn!(
+        upstream_status = status.as_u16(),
+        "upstream response for a partially denied batch could not be merged; answering every id locally"
+    );
+
+    let mut responses = denials.responses;
+
+    for id in denials.forwarded_ids {
+        responses.push(mcp::rpc_error_value(
+            -32000,
+            Some(id),
+            &format!(
+                "upstream returned {} and the response could not be merged; the call may have executed",
+                status.as_u16()
+            ),
+        ));
+    }
+
+    let body = serde_json::to_vec(&serde_json::Value::Array(responses)).unwrap_or_default();
+
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.remove(header::CONTENT_LENGTH);
+    headers.remove(header::TRANSFER_ENCODING);
+    headers.remove(header::CONTENT_ENCODING);
+    make_response_private(&mut headers);
+
+    if let Ok(value) = HeaderValue::from_str(&body.len().to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
+
+    (StatusCode::OK, headers, Body::from(body)).into_response()
 }
 
 async fn read_bounded(

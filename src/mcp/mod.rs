@@ -407,6 +407,9 @@ pub(crate) trait CallValidator {
 #[derive(Clone, Debug)]
 pub(crate) struct BatchDenials {
     pub(crate) responses: Vec<Value>,
+    /// Request ids whose calls were forwarded to the upstream. If the upstream
+    /// response cannot be merged, these ids still need a local response.
+    pub(crate) forwarded_ids: Vec<Value>,
 }
 
 /// A request the gateway understood well enough to audit and authorize.

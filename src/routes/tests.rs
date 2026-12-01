@@ -761,6 +761,160 @@ async fn a_batch_denial_answers_every_request_id() {
 }
 
 #[tokio::test]
+async fn a_denied_notification_gets_no_response() {
+    let upstream = wiremock::MockServer::start().await;
+
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&upstream)
+        .await;
+
+    let policy = crate::mcp::ToolPolicy {
+        mode: crate::mcp::ToolMode::AllowList,
+        roles: std::collections::HashMap::from([("service".to_owned(), vec!["search".to_owned()])]),
+        sequence: None,
+    };
+    let (app, token) = app_with_policy(&upstream.uri(), policy);
+
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": { "name": "delete_all", "arguments": {} }
+    })
+    .to_string();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/swapi")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(
+        upstream
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_partially_denied_batch_answers_every_id_when_the_upstream_is_not_json() {
+    let Some(pool) = testing::pg_pool().await else {
+        eprintln!("skipping: DATABASE_URL is not set");
+        return;
+    };
+
+    let upstream = wiremock::MockServer::start().await;
+
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string("event: message\n\n"),
+        )
+        .mount(&upstream)
+        .await;
+
+    let config = testing::config();
+    let (app, token, _recorder) = app_with_policy_and_pool(
+        &upstream.uri(),
+        sequence_policy(Some(1)),
+        &config,
+        pool.clone(),
+    );
+
+    let run_id = testing::unique("batch-non-json");
+    let body = serde_json::json!([
+        {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search"}},
+        {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search"}}
+    ])
+    .to_string();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/swapi")
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-run-id", run_id.clone())
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // The allowed call was forwarded and may have executed. A transport error
+    // here would invite a retry that executes it twice.
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .unwrap(),
+        "application/json"
+    );
+
+    let response_body = to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let response_body: serde_json::Value = serde_json::from_slice(&response_body).unwrap();
+    let responses = response_body
+        .as_array()
+        .expect("batch response");
+
+    assert_eq!(responses.len(), 2, "every id gets a response");
+    let denied = responses
+        .iter()
+        .find(|response| response["id"] == 2)
+        .expect("denied id");
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("run policy")
+    );
+
+    let forwarded = responses
+        .iter()
+        .find(|response| response["id"] == 1)
+        .expect("forwarded id");
+    assert!(
+        forwarded["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("may have executed")
+    );
+
+    let requests = upstream
+        .received_requests()
+        .await
+        .expect("recorded requests");
+    assert_eq!(requests.len(), 1);
+    let forwarded_body: serde_json::Value =
+        serde_json::from_slice(&requests[0].body).expect("forwarded batch");
+    assert_eq!(
+        forwarded_body
+            .as_array()
+            .expect("batch")
+            .len(),
+        1,
+        "only the allowed call was forwarded"
+    );
+
+    crate::ledger::delete_run_for_test(&pool, "tenant-in-memory", &run_id).await;
+}
+
+#[tokio::test]
 async fn tools_list_is_filtered_by_policy() {
     let upstream = wiremock::MockServer::start().await;
 

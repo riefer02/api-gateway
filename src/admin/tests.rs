@@ -897,6 +897,78 @@ async fn a_partial_upstream_update_preserves_omitted_security_fields() {
         .expect("cleanup");
 }
 
+#[tokio::test]
+async fn deleting_an_account_notifies_other_replicas() {
+    let Some(pool) = pg_pool().await else {
+        eprintln!("skipping: DATABASE_URL is not set");
+        return;
+    };
+
+    let store: Arc<dyn ApiKeyStore> = Arc::new(auth::store::InMemoryApiKeyStore::default());
+    let service = AdminService::new(
+        pool.clone(),
+        Arc::new(KeyVerifier::new(crate::config::SecretString::new("pepper"))),
+        crate::routing::test_routing(),
+        store,
+        std::time::Duration::from_secs(300),
+        false,
+    );
+
+    let actor = Actor::local("test");
+    let tenant = unique("delete-tenant");
+    let client = unique("delete-client");
+
+    service
+        .create_tenant(&actor, &tenant)
+        .await
+        .expect("create tenant");
+    service
+        .create_client(&actor, &client, &tenant)
+        .await
+        .expect("create client");
+
+    let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+        .await
+        .expect("listener");
+    listener
+        .listen(crate::auth::cache::REVOCATION_CHANNEL)
+        .await
+        .expect("subscribe");
+
+    service
+        .delete_client(&actor, &client)
+        .await
+        .expect("delete client");
+
+    let expected = format!("client:{client}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut matched = false;
+
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+
+        match tokio::time::timeout(remaining, listener.recv()).await {
+            Ok(Ok(notification)) if notification.payload() == expected => {
+                matched = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            Ok(Err(error)) => panic!("listener failed: {error}"),
+            Err(_) => break,
+        }
+    }
+
+    assert!(
+        matched,
+        "a delete must invalidate the account on other replicas"
+    );
+
+    service
+        .delete_tenant(&actor, &tenant)
+        .await
+        .expect("cleanup tenant");
+}
+
 #[test]
 fn empty_id_cursor_survives_page_request() {
     let next_cursor = encode_cursor(CursorKind::Routes, &[""]);

@@ -71,7 +71,9 @@ Suspension applies to **every** auth method. API keys carry the account status i
 the credential row; OAuth has no such row, so the gateway checks the account
 status through the same cache and revokes it over the same channel. A tenant
 that is suspended therefore stops OAuth traffic too, not only API-key traffic.
-If a replica's listener is down, both fall back to `AUTH_CACHE_TTL_SECS`.
+If a replica's listener is down, both fall back to `AUTH_CACHE_TTL_SECS`. Deleting an
+OAuth-only tenant is not a suspension: the row is gone, unknown is active, and its
+tokens are admitted again. Suspend before deleting, or revoke at the identity provider.
 
 During a rolling upgrade, replicas still running the previous build do not understand the
 `tenant:`/`client:` invalidation payloads; finish the rollout before relying on immediate
@@ -276,9 +278,11 @@ release may carry the legacy `rule=max_units`; the migration folded the effectiv
 `max_distinct_tools` and `deny_after` use the run's actual tool membership. A denial
 writes a ledger row with its rule and never reaches the upstream. A JSON-RPC batch that
 the **sequence policy** partially denies forwards only the allowed calls and returns
-per-item errors for the rest. A batch that fails the **allowlist** or argument validation
-is rejected whole and answers every request id; nothing executes. A ledger write failure
-denies the call: evidence is not optional on an opted-in route.
+per-item errors for the rest. If the upstream answers that batch with non-JSON or a
+non-2xx status, the gateway still returns a local response for every id, marking the
+forwarded calls "may have executed". A batch that fails the **allowlist** or argument
+validation is rejected whole and answers every request id; nothing executes. A ledger
+write failure denies the call: evidence is not optional on an opted-in route.
 
 Read one run's ledger:
 

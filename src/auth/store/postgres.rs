@@ -120,23 +120,22 @@ impl ApiKeyStore for PostgresApiKeyStore {
         tenant_id: &str,
         client_id: &str,
     ) -> Result<AccountStatus, StoreError> {
+        // The tenant and the client are independent controls. `clients.id` is
+        // global, so a suspended client binds for OAuth tokens from every
+        // tenant that presents it; pairing the lookup to the token's tenant
+        // would silently miss every tenant except the one that registered it.
         let row = sqlx::query(
-            "SELECT t.status AS tenant_status, c.status AS client_status
-             FROM tenants t
-             LEFT JOIN clients c ON c.id = $2 AND c.tenant_id = t.id
-             WHERE t.id = $1",
+            "SELECT COALESCE(
+                        (SELECT status FROM tenants WHERE id = $1),
+                        'active'
+                    ) AS tenant_status,
+                    (SELECT status FROM clients WHERE id = $2) AS client_status",
         )
         .bind(tenant_id)
         .bind(client_id)
-        .fetch_optional(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(unavailable)?;
-
-        let Some(row) = row else {
-            // The IdP may assert a tenant the control plane has not created.
-            // Unknown is not suspended.
-            return Ok(AccountStatus::Active);
-        };
 
         let tenant_status: String = row
             .try_get("tenant_status")
@@ -537,6 +536,47 @@ mod tests {
             .execute(pool)
             .await
             .ok();
+    }
+
+    #[tokio::test]
+    async fn a_suspended_client_binds_for_another_tenants_token() {
+        let Some(pool) = pg_pool().await else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+
+        let (tenant_a, client_a) = provision(&pool).await;
+        let (tenant_b, client_x) = provision(&pool).await;
+
+        sqlx::query("UPDATE clients SET status = 'suspended' WHERE id = $1")
+            .bind(client_x.as_str())
+            .execute(&pool)
+            .await
+            .expect("suspend client");
+
+        let store = PostgresApiKeyStore::new(pool.clone());
+
+        // `clients.id` is global. A token for tenant A that names the client
+        // registered under tenant B must still see the suspension.
+        assert_eq!(
+            store
+                .account_status(tenant_a.as_str(), client_x.as_str())
+                .await
+                .expect("status"),
+            AccountStatus::Suspended
+        );
+
+        // The tenant_id/azp pair is not a tenant-scoped lookup.
+        assert_eq!(
+            store
+                .account_status("tenant-never-created", client_x.as_str())
+                .await
+                .expect("status"),
+            AccountStatus::Suspended
+        );
+
+        cleanup(&pool, &tenant_a, &client_a).await;
+        cleanup(&pool, &tenant_b, &client_x).await;
     }
 
     #[tokio::test]

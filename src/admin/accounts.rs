@@ -27,10 +27,21 @@ impl AdminService {
         .await
         .map_err(AdminError::Store)?;
 
+        // A recreated id may still have a suspended status cached from its
+        // previous life. Clear it locally and tell the other replicas.
+        notify_account_change(&mut transaction, &format!("tenant:{id}")).await?;
+        self.store
+            .invalidate_account(Some(id), None);
+
         transaction
             .commit()
             .await
-            .map_err(AdminError::Store)
+            .map_err(AdminError::Store)?;
+
+        self.store
+            .invalidate_account(Some(id), None);
+
+        Ok(())
     }
 
     pub(crate) async fn create_client(
@@ -74,32 +85,120 @@ impl AdminService {
         .await
         .map_err(AdminError::Store)?;
 
+        // A recreated id may still have a suspended status cached from its
+        // previous life. Clear it locally and tell the other replicas.
+        notify_account_change(&mut transaction, &format!("client:{id}")).await?;
+        self.store
+            .invalidate_account(None, Some(id));
+
         transaction
             .commit()
             .await
-            .map_err(AdminError::Store)
+            .map_err(AdminError::Store)?;
+
+        self.store
+            .invalidate_account(None, Some(id));
+
+        Ok(())
     }
 
     pub(crate) async fn delete_tenant(&self, actor: &Actor, id: &str) -> Result<(), AdminError> {
-        self.delete_row(
+        self.delete_account_row(
             actor,
             "tenant",
             "tenant.delete",
             id,
             "DELETE FROM tenants WHERE id = $1",
+            Some(id),
+            None,
         )
         .await
     }
 
     pub(crate) async fn delete_client(&self, actor: &Actor, id: &str) -> Result<(), AdminError> {
-        self.delete_row(
+        self.delete_account_row(
             actor,
             "client",
             "client.delete",
             id,
             "DELETE FROM clients WHERE id = $1",
+            None,
+            Some(id),
         )
         .await
+    }
+
+    /// A tenant/client delete also has to invalidate the status cache. Without
+    /// this, a status cached before the delete outlives the row, and a
+    /// recreated id can be denied (or a suspended one re-admitted) until the
+    /// TTL. The notification is transactional with the delete.
+    #[allow(clippy::too_many_arguments)] // One delete shape, kept explicit.
+    async fn delete_account_row(
+        &self,
+        actor: &Actor,
+        entity: &'static str,
+        action: &'static str,
+        id: &str,
+        statement: &'static str,
+        tenant_id: Option<&str>,
+        client_id: Option<&str>,
+    ) -> Result<(), AdminError> {
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(AdminError::Store)?;
+
+        let result = sqlx::query(statement)
+            .bind(id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| {
+                if is_reference_violation(&error) {
+                    AdminError::Conflict {
+                        message: format!(
+                            "{entity} `{id}` is still referenced and cannot be deleted"
+                        ),
+                    }
+                } else {
+                    AdminError::Store(error)
+                }
+            })?;
+
+        if result.rows_affected() == 0 {
+            return Err(AdminError::NotFound {
+                entity,
+                id: id.to_owned(),
+            });
+        }
+
+        audit::insert(&mut transaction, actor, action, id, &serde_json::json!({}))
+            .await
+            .map_err(AdminError::Store)?;
+
+        let payload = match (tenant_id, client_id) {
+            (Some(tenant), _) => format!("tenant:{tenant}"),
+            (_, Some(client)) => format!("client:{client}"),
+            _ => {
+                return Err(AdminError::Invalid(
+                    "account delete requires a tenant or client".to_owned(),
+                ));
+            }
+        };
+
+        notify_account_change(&mut transaction, &payload).await?;
+        self.store
+            .invalidate_account(tenant_id, client_id);
+
+        transaction
+            .commit()
+            .await
+            .map_err(AdminError::Store)?;
+
+        self.store
+            .invalidate_account(tenant_id, client_id);
+
+        Ok(())
     }
 
     pub(crate) async fn list_tenants(

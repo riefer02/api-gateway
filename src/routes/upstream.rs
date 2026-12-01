@@ -252,7 +252,7 @@ async fn handle(
             ForwardOptions {
                 upstream_authorization,
                 filter_tools,
-                batch_denials,
+                batch_denials: batch_denials.map(|denials| *denials),
                 response_cap,
                 stream_idle_timeout: state.stream_idle_timeout,
             },
@@ -324,7 +324,7 @@ impl futures_core::Stream for PermitStream {
 /// policy. Returns the rebuilt request and, for `tools/list`, the set used to
 /// filter the response.
 enum PolicyOutcome {
-    Forward(Request, Option<ToolFilter>, Option<BatchDenials>),
+    Forward(Request, Option<ToolFilter>, Option<Box<BatchDenials>>),
     Deny(Response),
 }
 
@@ -606,7 +606,13 @@ async fn apply_tool_policy(
             let batch_denials = if denials.is_empty() {
                 None
             } else {
-                Some(BatchDenials { responses: denials })
+                Some(Box::new(BatchDenials {
+                    responses: denials,
+                    forwarded_ids: allowed_calls
+                        .iter()
+                        .filter_map(|call| call.id.clone())
+                        .collect(),
+                }))
             };
 
             Ok(PolicyOutcome::Forward(
@@ -621,6 +627,11 @@ async fn apply_tool_policy(
             metrics::counter!(crate::metric_names::MCP_INVALID_PARAMS_TOTAL, "route" => route.id.clone())
                 .increment(1);
             count_tool_call(identity, &tool, "invalid", !allowed.is_all());
+
+            if id.is_none() && is_notification_only(&bytes) {
+                // JSON-RPC forbids a response to a notification.
+                return Ok(PolicyOutcome::Deny(StatusCode::NO_CONTENT.into_response()));
+            }
 
             // A protocol error, not a transport failure: the client gets a
             // JSON-RPC body it can show the model.
@@ -657,6 +668,11 @@ async fn apply_tool_policy(
             metrics::counter!(crate::metric_names::MCP_DENIED_TOTAL, "route" => route.id.clone())
                 .increment(1);
             count_tool_call(identity, &tool, "deny", false);
+
+            if id.is_none() && is_notification_only(&bytes) {
+                // JSON-RPC forbids a response to a notification.
+                return Ok(PolicyOutcome::Deny(StatusCode::NO_CONTENT.into_response()));
+            }
 
             let message = mcp::McpError::Denied {
                 tool: tool.clone(),
@@ -756,6 +772,12 @@ fn header_mismatch(message: &str) -> PolicyOutcome {
         .into_response();
 
     PolicyOutcome::Deny(response)
+}
+
+/// True for a message or batch whose only messages are notifications. The
+/// gateway must not answer one, even when it denies the call.
+fn is_notification_only(body: &[u8]) -> bool {
+    mcp::request_ids(body).is_some_and(|ids| ids.is_empty())
 }
 
 /// A batch-wide rejection must answer every request id, not only the call that

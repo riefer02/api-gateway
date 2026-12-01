@@ -18,8 +18,10 @@ use super::{Actor, AdminError};
 pub(crate) struct ChainReport {
     /// Rows whose hash was recomputed and matched.
     pub(crate) verified: usize,
-    /// Unhashed rows before the chain starts. Rows retained after a prune are
-    /// not counted here: the walk begins at the oldest surviving hashed row.
+    /// Unhashed rows before the chain starts, plus hashed legacy rows after
+    /// the start that were verified without the `chained` marker. Rows retained
+    /// after a prune are not counted here: the walk begins at the oldest
+    /// surviving hashed row.
     pub(crate) unchained: usize,
     /// Id of the oldest hashed row the walk could verify. `None` means no
     /// hashed row was found at all, which proves nothing either way.

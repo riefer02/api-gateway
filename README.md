@@ -283,8 +283,9 @@ not an unaudited credential.
 
 Because the admin listener shares the process, a revoke invalidates the credential cache
 immediately. Revocations and account status changes are also broadcast on a Postgres
-channel, so every replica drops the affected cached credentials at the same moment;
-`AUTH_CACHE_TTL_SECS` is only the fallback for a replica whose listener is disconnected.
+channel, so every replica drops the affected cached entries; `AUTH_CACHE_TTL_SECS` is
+the fallback for a replica whose listener is disconnected, and a request already in
+flight can still complete on the pre-change row.
 
 ### Per-call data audit
 
@@ -299,8 +300,10 @@ Each row carries the tenant, OIDC subject, assistant client, MCP method, tool, d
 status, latency, request id, and token id. Payloads, tokens, and verifier material never
 appear. Writes go through a bounded queue and a batched insert; a full queue increments
 `gateway_data_audit_dropped_total` rather than slowing the request. The audit row is per
-request (a batch names its first tool) and is recorded when the response body completes;
-the opt-in call ledger below is per `tools/call`.
+request (a batch names its first tool) and is recorded when the response body completes.
+For a long-lived SSE stream that is the disconnect time, and `latency_ms` is the stream
+lifetime; `detail.incomplete` means the body was not fully delivered. The opt-in call
+ledger below is per `tools/call`.
 
 ### Per-run call ledger
 

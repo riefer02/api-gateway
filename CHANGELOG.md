@@ -24,6 +24,12 @@ versions follow [Semantic Versioning](https://semver.org).
   `Vary: Authorization`, and without the upstream's `ETag`/`Last-Modified`/`Content-MD5`.
 - **A caller-supplied `traceparent` is honoured only from a trusted proxy**, matching the
   rule the outbound proxy already applied to trace headers.
+- **A suspended client binds for OAuth tokens from every tenant.** `clients.id` is global;
+  the status lookup no longer pairs it to the token's tenant, which silently missed every
+  tenant except the one that registered the client.
+- **Account create and delete invalidate the status cache and notify other replicas.** A
+  recreated id no longer inherits a cached suspension, and a deleted id no longer keeps
+  one. Deleting an OAuth-only tenant is still not a suspension; use `tenant suspend`.
 
 ### Fixed
 
@@ -54,6 +60,12 @@ versions follow [Semantic Versioning](https://semver.org).
   handler, and entity ids are bounded to 128 characters without control characters.
 - **`admin ledger verify --tenant` pages run ids** instead of loading every run into
   memory, and `run_state.updated_at` is indexed for retention.
+- **A partially denied batch that the upstream answers with non-JSON or a non-2xx status
+  gets a local JSON-RPC response for every id** instead of a 502 after the forwarded calls
+  may have executed. The forwarded ids carry an explicit "may have executed" error.
+- **A denied JSON-RPC notification gets no response** (204), as the protocol requires.
+- **The per-run ledger lock registry evicts idle entries before resetting** at its cap,
+  so a hot run is not split across two mutex groups.
 
 ### Added
 

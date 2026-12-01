@@ -45,9 +45,19 @@ async fn lock_run(tenant_id: &str, run_id: &str) -> tokio::sync::OwnedMutexGuard
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         if locks.len() >= MAX_RUN_LOCKS && !locks.contains_key(&key) {
-            // Clearing a lock map is safe: any guard already handed out keeps
-            // its own Arc, and the database CAS still serialises the writers.
-            locks.clear();
+            // Drop entries nobody holds or waits on first. Clearing every
+            // entry is safe but splits a hot run into two mutex groups, which
+            // spends the retry budget and can surface as a false ledger
+            // failure. Only a registry with every entry in use falls back to
+            // the old clear.
+            evict_idle_locks(&mut locks);
+
+            if locks.len() >= MAX_RUN_LOCKS {
+                locks.clear();
+                tracing::warn!(
+                    "run lock registry reached its cap with every entry in use; resetting"
+                );
+            }
         }
 
         Arc::clone(
@@ -58,6 +68,12 @@ async fn lock_run(tenant_id: &str, run_id: &str) -> tokio::sync::OwnedMutexGuard
     };
 
     lock.lock_owned().await
+}
+
+/// Keeps entries that are held or have a waiter; the map's own Arc is the only
+/// other reference to an idle lock.
+fn evict_idle_locks(locks: &mut HashMap<String, Arc<tokio::sync::Mutex<()>>>) {
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
 }
 
 const VERIFY_PAGE: i64 = 512;
@@ -1187,6 +1203,21 @@ mod tests {
             .iter()
             .map(|name| (*name).to_owned())
             .collect()
+    }
+
+    #[test]
+    fn an_idle_run_lock_is_evicted_but_a_held_one_is_kept() {
+        let idle = Arc::new(tokio::sync::Mutex::new(()));
+        let held = Arc::new(tokio::sync::Mutex::new(()));
+        let waiter = Arc::clone(&held);
+        let mut locks = HashMap::from([("idle".to_owned(), idle), ("held".to_owned(), held)]);
+
+        evict_idle_locks(&mut locks);
+
+        assert!(!locks.contains_key("idle"));
+        assert!(locks.contains_key("held"));
+
+        drop(waiter);
     }
 
     #[test]

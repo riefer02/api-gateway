@@ -19,6 +19,8 @@ pub(crate) const UPSTREAM_REQUESTS_TOTAL: &str = "gateway_upstream_requests_tota
 pub(crate) const UPSTREAM_AUTH_FAILURES_TOTAL: &str = "gateway_upstream_auth_failures_total";
 pub(crate) const UPSTREAM_RETRIES_TOTAL: &str = "gateway_upstream_retries_total";
 pub(crate) const UPSTREAM_SATURATED_TOTAL: &str = "gateway_upstream_saturated_total";
+pub(crate) const UPSTREAM_BATCH_MERGE_FAILED_TOTAL: &str =
+    "gateway_upstream_batch_merge_failed_total";
 pub(crate) const CIRCUIT_OPEN_TOTAL: &str = "gateway_circuit_open_total";
 pub(crate) const RETRY_BUDGET_EXHAUSTED_TOTAL: &str = "gateway_retry_budget_exhausted_total";
 
@@ -60,6 +62,7 @@ pub(crate) const ALL: &[&str] = &[
     UPSTREAM_AUTH_FAILURES_TOTAL,
     UPSTREAM_RETRIES_TOTAL,
     UPSTREAM_SATURATED_TOTAL,
+    UPSTREAM_BATCH_MERGE_FAILED_TOTAL,
     CIRCUIT_OPEN_TOTAL,
     RETRY_BUDGET_EXHAUSTED_TOTAL,
     MCP_DENIED_TOTAL,
