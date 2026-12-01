@@ -667,10 +667,11 @@ stateless-only.
   wrong-content-type or unparseable list fails closed. `server/discover` and
   JSON-RPC error envelopes pass through. `Mcp-Method`, `Mcp-Name`, and
   `MCP-Protocol-Version` must agree with the body when present. Filtered lists are
-  rewritten `cacheScope: private` and lose their shared-cache `ttlMs`. A catalogue
-  larger than `MCP_FILTER_MAX_BYTES` is refused with `502` rather than parsed: the
-  buffered `Value` costs several times the raw bytes, and an unbounded one is an
-  out-of-memory kill rather than an error. Setting
+  rewritten `cacheScope: private` and lose their shared-cache `ttlMs`; retained tool
+  objects and allowed batch messages keep their raw JSON, so numeric schema bounds are
+  not rounded. A catalogue larger than `MCP_FILTER_MAX_BYTES` is refused with `502`
+  rather than parsed: an unbounded parse costs several times the raw bytes, and one
+  that big is an out-of-memory kill rather than an error. Setting
   `RATE_LIMIT_TOOL_PER_MINUTE` adds a per-tenant bucket per tool, so one tenant
   cannot monopolise an expensive one; `gateway_mcp_tool_calls_total` counts calls
   by tenant, tool and decision, with denied names collapsed to `unlisted` so a
@@ -783,9 +784,10 @@ direction.
 
 | Command | What it does |
 |---|---|
-| `just check` | fmt + architecture checks + clippy + tests + dependency policy (mirrors CI) |
+| `just check` | fmt + architecture checks + clippy + tests + dependency policy (mirrors CI; requires `DATABASE_URL`, loads `.env`) |
 | `just architecture` | Module direction, table ownership, metric-name rules |
 | `just test` | Tests; Postgres tests run only when `DATABASE_URL` is set |
+| `just test-db` | Tests with Postgres enforced; loads `.env` and fails when `DATABASE_URL` is missing |
 | `just deny` | Licenses, advisories, duplicates, wildcards |
 | `just bench` | Measures gateway overhead against a local stub upstream |
 | `just replicas` | Starts two replicas and proves revocation + route convergence |
@@ -798,8 +800,9 @@ direction.
 Rules: CI must be green before a change lands; no `unwrap` on request paths; secrets never
 reach logs or error bodies; new dependencies go through `cargo add` and must pass `just deny`.
 
-The suite runs in about two seconds. Database tests run only when `DATABASE_URL` is set and
-fail loudly, with a hint, when it is unreachable — they never skip silently. Property tests
-cover the path, header, and client-identity invariants. `just mutants` runs mutation testing
-on demand; the retry, error, client-identity, and routing modules currently report no
-surviving mutants.
+The suite runs in about two seconds. `just test` skips Postgres tests when
+`DATABASE_URL` is unset; `just check` runs `just test-db`, which loads `.env` and fails
+when `DATABASE_URL` is missing or unreachable, so the local gate covers the database
+paths. Property tests cover the path, header, and client-identity invariants.
+`just mutants` runs mutation testing on demand; the retry, error, client-identity, and
+routing modules currently report no surviving mutants.

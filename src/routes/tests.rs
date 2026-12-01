@@ -920,16 +920,13 @@ async fn tools_list_is_filtered_by_policy() {
 
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .respond_with(
-            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "result": {
-                    "tools": [
-                        {"name": "search", "description": "ok"},
-                        {"name": "delete_ticket", "description": "no"}
-                    ]
-                }
-            })),
+            wiremock::ResponseTemplate::new(200).set_body_raw(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[
+                    {"name":"search","description":"ok","inputSchema":{"type":"object","properties":{"limit":{"maximum":123456789012345678901234567890,"multipleOf":0.1000000000000000055511151231257827}}}},
+                    {"name":"delete_ticket","description":"no"}
+                ]}}"#,
+                "application/json",
+            ),
         )
         .mount(&upstream)
         .await;
@@ -982,6 +979,16 @@ async fn tools_list_is_filtered_by_policy() {
     let body = to_bytes(response.into_body(), 4096)
         .await
         .unwrap();
+    let text = std::str::from_utf8(&body).expect("utf8");
+    assert!(
+        text.contains("123456789012345678901234567890"),
+        "the filtered catalogue rewrote a schema integer: {text}"
+    );
+    assert!(
+        text.contains("0.1000000000000000055511151231257827"),
+        "the filtered catalogue rewrote a schema decimal: {text}"
+    );
+
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let tools = body["result"]["tools"]
         .as_array()
@@ -2261,12 +2268,15 @@ async fn a_partially_denied_batch_forwards_only_the_allowed_calls() {
     );
 
     let run_id = testing::unique("batch-run");
-    let body = serde_json::json!([
-        {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search"}},
+    // Built as text, not through `json!`: a large integer must reach the
+    // upstream exactly as written, so the regression also covers the pipeline
+    // and not only the `without_calls` helper.
+    let body = r#"[
+        {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"account":123456789012345678901234567890}}},
         {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search"}},
         {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search"}}
-    ])
-    .to_string();
+    ]"#
+    .to_owned();
 
     let response = app
         .oneshot(
@@ -2314,6 +2324,12 @@ async fn a_partially_denied_batch_forwards_only_the_allowed_calls() {
             .len(),
         2,
         "the denied call was removed before forwarding"
+    );
+
+    let forwarded_text = std::str::from_utf8(&forwarded[0].body).expect("utf8");
+    assert!(
+        forwarded_text.contains("123456789012345678901234567890"),
+        "the allowed call's integer argument was rewritten: {forwarded_text}"
     );
 
     let rows = crate::ledger::list_run(&pool, "tenant-in-memory", &run_id, None, 10)

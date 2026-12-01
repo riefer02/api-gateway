@@ -7,6 +7,11 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Security
 
+- **An admin token belongs to exactly one identity.** Two `ADMIN_TOKENS` entries that
+  share a token, or a legacy `ADMIN_TOKEN` that duplicates a named one, now fail
+  configuration validation instead of resolving to whichever account happened to be
+  parsed last and its scopes. A named token that still grants `*` produces a startup
+  advisory so a full-admin operator token is visible.
 - **Account suspension applies to OAuth, not only API keys.** `tenant suspend` and
   `client suspend` now reject OAuth callers whose tenant/client row is suspended. The
   status is read through the cached credential store and invalidated over the existing
@@ -33,6 +38,16 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- **An upstream base URL cannot carry a query or a fragment.** `upstream_url` builds the
+  target by concatenating the base and the request path; a query or fragment in the base
+  swallowed the request path (all traffic reached the base path). Both the admin write
+  path and the compiler now reject it.
+- **A partially denied batch forwards the allowed calls byte-for-byte.** Removing denied
+  calls by round-tripping through `serde_json::Value` could turn a large integer or a
+  high-precision decimal into an `f64`, so the upstream executed different arguments than
+  the caller sent. Kept messages, upstream responses merged with local denials, and a
+  filtered `tools/list` catalogue now keep their raw JSON, so numeric schema bounds are
+  not rewritten either.
 - **A batch denial answers every request id.** An allowlist or argument rejection used to
   execute none of the batch's calls but return an error for only the one that tripped the
   policy; clients waited forever for the rest. Every id in the rejected batch now gets a
@@ -69,6 +84,10 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- **`just check` requires the database tests.** The gate now runs `just test-db`, which
+  loads `.env` and fails when `DATABASE_URL` is missing or unreachable, instead of
+  silently passing with every Postgres test skipped. `just test` remains the unit-only
+  path.
 - **Tenant and client lifecycle endpoints.** `GET /v1/tenants`, `GET /v1/tenants/{id}`,
   `GET /v1/clients`, `GET /v1/clients/{id}`, and `PATCH` with
   `{"status":"active"|"suspended"}`. The CLI gained `tenant list|suspend|activate` and

@@ -16,6 +16,13 @@ clippy:
 test:
     cargo test --all-targets --locked
 
+# Tests with Postgres enforced. Loads .env when present and refuses to run
+# without DATABASE_URL, so a green local gate covers the database paths too.
+test-db:
+    @set -a; if [ -f .env ]; then . ./.env; fi; set +a; \
+    : "${DATABASE_URL:?DATABASE_URL is not set: run 'just db-up' and add it to .env, or export it}"; \
+    cargo test --all-targets --locked
+
 # Dependency, license, and advisory policy
 deny:
     cargo deny check
@@ -25,7 +32,7 @@ architecture:
     ./scripts/check-architecture.sh
 
 # Full local gate; mirrors CI
-check: fmt-check architecture clippy test deny
+check: fmt-check architecture clippy test-db deny
     @echo "all checks passed"
 
 run:

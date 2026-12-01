@@ -711,6 +711,46 @@ async fn deleting_a_tenant_with_routes_is_a_conflict() {
 }
 
 #[tokio::test]
+async fn an_upstream_base_url_must_not_carry_a_query_or_fragment() {
+    // Validation runs before the first query, so a lazy pool is enough.
+    let store: Arc<dyn ApiKeyStore> = Arc::new(auth::store::InMemoryApiKeyStore::default());
+    let service = AdminService::new(
+        crate::testing::lazy_pool(),
+        Arc::new(KeyVerifier::new(crate::config::SecretString::new("pepper"))),
+        crate::routing::test_routing(),
+        store,
+        std::time::Duration::from_secs(300),
+        false,
+    );
+
+    let actor = Actor::local("test");
+
+    for base_url in [
+        "https://mcp.internal?api-version=1",
+        "https://mcp.internal/v1#fragment",
+    ] {
+        let error = service
+            .put_upstream(
+                &actor,
+                &unique("query-upstream"),
+                base_url,
+                5_000,
+                None,
+                None,
+            )
+            .await
+            .expect_err("a base URL with a query or fragment must be refused");
+
+        assert!(
+            error
+                .to_string()
+                .contains("query or fragment"),
+            "expected a query/fragment refusal for {base_url}, got {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_upstream_literal_must_pass_the_egress_policy() {
     let Some(pool) = pg_pool().await else {
         eprintln!("skipping: DATABASE_URL is not set");

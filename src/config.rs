@@ -100,6 +100,18 @@ impl Config {
         if self.admin.tokens.is_empty() {
             notes.push("ADMIN_TOKEN is unset: the HTTP control plane is disabled".to_owned());
         }
+        if let Some(account) = self
+            .admin
+            .tokens
+            .iter()
+            .find(|account| account.name != "admin" && account.scopes.contains("*"))
+        {
+            notes.push(format!(
+                "ADMIN_TOKENS grants every scope to `{}`; give each operator token only the \
+                 scopes it needs",
+                account.name
+            ));
+        }
         if self.admin.allow_public_bind {
             notes.push(
                 "ADMIN_ALLOW_PUBLIC_BIND=true: the control plane relies on the network \
@@ -1611,6 +1623,10 @@ fn dev_scopes(value: Option<String>) -> Vec<String> {
 /// `ADMIN_TOKEN=x` remains supported and maps to the actor `admin`.
 fn admin_tokens(source: &dyn EnvSource, problems: &mut Vec<String>) -> Vec<AdminToken> {
     let mut tokens: Vec<AdminToken> = Vec::new();
+    // One secret, one identity. Duplicate values would make the actor (and its
+    // scopes) depend on config order: the last match wins. Fingerprints keep
+    // the duplicate check from retaining another plaintext copy of the secret.
+    let mut owners: HashMap<[u8; 32], String> = HashMap::new();
 
     if let Some(list) = non_empty(source.get("ADMIN_TOKENS")) {
         for entry in list.split(',') {
@@ -1647,10 +1663,21 @@ fn admin_tokens(source: &dyn EnvSource, problems: &mut Vec<String>) -> Vec<Admin
                 continue;
             }
 
+            let fingerprint = token_fingerprint(&token);
+
+            if let Some(owner) = owners.get(&fingerprint) {
+                problems.push(format!(
+                    "ADMIN_TOKENS entries `{owner}` and `{name}` share a token; \
+                     each token must belong to exactly one identity"
+                ));
+                continue;
+            }
+
             let Some(scopes) = parse_admin_scopes(&name, scopes_part, problems) else {
                 continue;
             };
 
+            owners.insert(fingerprint, name.clone());
             tokens.push(AdminToken {
                 name,
                 token: SecretString::new(token),
@@ -1662,6 +1689,11 @@ fn admin_tokens(source: &dyn EnvSource, problems: &mut Vec<String>) -> Vec<Admin
     if let Some(legacy) = non_empty(source.get("ADMIN_TOKEN")) {
         if legacy.len() < 16 {
             problems.push("ADMIN_TOKEN must be at least 16 characters".to_owned());
+        } else if let Some(owner) = owners.get(&token_fingerprint(&legacy)) {
+            problems.push(format!(
+                "ADMIN_TOKEN duplicates the token for `{owner}`; remove one so its scopes \
+                 are unambiguous"
+            ));
         } else if !tokens
             .iter()
             .any(|existing| existing.name == "admin")
@@ -1675,6 +1707,12 @@ fn admin_tokens(source: &dyn EnvSource, problems: &mut Vec<String>) -> Vec<Admin
     }
 
     tokens
+}
+
+fn token_fingerprint(token: &str) -> [u8; 32] {
+    use sha2::Digest as _;
+
+    sha2::Sha256::digest(token.as_bytes()).into()
 }
 
 /// A missing scope list means full admin, so `name:token` keeps working.
@@ -2231,6 +2269,66 @@ mod tests {
             error
                 .to_string()
                 .contains("duplicate name")
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_admin_token_values() {
+        let mut values = valid_development();
+        values.insert(
+            "ADMIN_TOKENS".to_owned(),
+            "alice:shared-token-0123456789:accounts:read,bob:shared-token-0123456789:*".to_owned(),
+        );
+
+        let error = Config::from_source(&values).expect_err("duplicate token values");
+
+        assert!(
+            error
+                .to_string()
+                .contains("share a token"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn rejects_a_legacy_token_that_duplicates_a_named_one() {
+        let mut values = valid_development();
+        values.insert(
+            "ADMIN_TOKENS".to_owned(),
+            "alice:shared-token-0123456789:accounts:read".to_owned(),
+        );
+        values.insert(
+            "ADMIN_TOKEN".to_owned(),
+            "shared-token-0123456789".to_owned(),
+        );
+
+        let error = Config::from_source(&values).expect_err("duplicate token values");
+
+        assert!(
+            error
+                .to_string()
+                .contains("duplicates the token"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_full_scope_named_token_is_an_advisory() {
+        let mut values = valid_development();
+        values.insert(
+            "ADMIN_TOKENS".to_owned(),
+            "alice:alice-token-0123456".to_owned(),
+        );
+
+        let config = Config::from_source(&values).expect("valid config");
+
+        assert!(
+            config
+                .advisories()
+                .iter()
+                .any(|note| note.contains("every scope")),
+            "{:?}",
+            config.advisories()
         );
     }
 

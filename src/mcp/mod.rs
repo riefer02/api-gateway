@@ -7,13 +7,13 @@
 
 pub(crate) mod schema;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{
     Deserialize, Serialize,
     de::{self, Deserializer, MapAccess, SeqAccess, Visitor},
 };
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::fmt;
 
 const MAX_ROLES: usize = 256;
@@ -599,54 +599,84 @@ pub(crate) fn rpc_error_body(code: i64, id: Option<Value>, message: &str) -> Vec
 /// Removes the `tools/call` messages at the given message indices. Returns
 /// `None` when the request would be left empty, which is how a fully denied
 /// batch becomes a response without an upstream call.
+///
+/// Kept messages are forwarded as the caller wrote them. Parsing into
+/// `serde_json::Value` and re-serializing would turn a large integer or a
+/// high-precision decimal into an `f64`, so the upstream could execute a call
+/// with arguments the caller never sent.
 pub(crate) fn without_calls(body: &[u8], remove: &HashSet<usize>) -> Option<Vec<u8>> {
     if remove.is_empty() {
         return Some(body.to_vec());
     }
 
-    let value: Value = serde_json::from_slice(body).ok()?;
+    if !is_json_array(body) {
+        let message: Box<RawValue> = serde_json::from_slice(body).ok()?;
 
-    match value {
-        Value::Array(messages) => {
-            let mut kept = Vec::with_capacity(messages.len());
-
-            for (index, message) in messages.into_iter().enumerate() {
-                if !remove.contains(&index) {
-                    kept.push(message);
-                }
-            }
-
-            if kept.is_empty() {
-                return None;
-            }
-
-            serde_json::to_vec(&Value::Array(kept)).ok()
+        // A single JSON-RPC message is an object. Anything else was already
+        // rejected by the policy parser.
+        if !message
+            .get()
+            .trim_start()
+            .starts_with('{')
+        {
+            return None;
         }
-        Value::Object(_) => {
-            if remove.contains(&0) {
-                None
-            } else {
-                Some(body.to_vec())
-            }
-        }
-        _ => None,
+
+        return (!remove.contains(&0)).then(|| body.to_vec());
     }
+
+    let messages: Vec<Box<RawValue>> = serde_json::from_slice(body).ok()?;
+    let kept: Vec<&str> = messages
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !remove.contains(index))
+        .map(|(_, message)| message.get())
+        .collect();
+
+    if kept.is_empty() {
+        return None;
+    }
+
+    Some(format!("[{}]", kept.join(",")).into_bytes())
 }
 
 /// Appends per-call denials to an upstream JSON-RPC response. JSON-RPC batch
 /// responses are unordered by id, so appending is legal; the client matches
 /// each error to its request id.
+///
+/// The upstream's elements are kept as raw JSON for the same reason as
+/// [`without_calls`]: re-encoding a response through `serde_json::Value` can
+/// change large integers and high-precision decimals before the caller sees
+/// them.
 pub(crate) fn merge_batch_denials(body: &[u8], denials: &[Value]) -> Option<Vec<u8>> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    let mut responses = match value {
-        Value::Array(responses) => responses,
-        Value::Object(_) => vec![value],
-        _ => return None,
-    };
+    let mut responses: Vec<String> = Vec::new();
 
-    responses.extend(denials.iter().cloned());
+    if is_json_array(body) {
+        let messages: Vec<Box<RawValue>> = serde_json::from_slice(body).ok()?;
+        responses.extend(
+            messages
+                .iter()
+                .map(|message| message.get().to_owned()),
+        );
+    } else {
+        let response: Box<RawValue> = serde_json::from_slice(body).ok()?;
 
-    serde_json::to_vec(&Value::Array(responses)).ok()
+        if !response
+            .get()
+            .trim_start()
+            .starts_with('{')
+        {
+            return None;
+        }
+
+        responses.push(response.get().to_owned());
+    }
+
+    for denial in denials {
+        responses.push(serde_json::to_string(denial).ok()?);
+    }
+
+    Some(format!("[{}]", responses.join(",")).into_bytes())
 }
 
 /// A denial the model can render. HTTP 200 is deliberate: a non-2xx response
@@ -666,78 +696,116 @@ pub(crate) fn header_mismatch_body(message: &str) -> Vec<u8> {
 /// `None` when the caller must not receive the body: an unparseable response or
 /// a `tools/list` result that carries no tool array. Discovery and error
 /// envelopes pass through unchanged.
+///
+/// Filtering rewrites the catalogue, but it must not rewrite the upstream's
+/// numbers: a schema bound such as `maximum` is data, and `serde_json::Value`
+/// would round a large integer or a high-precision decimal. Each tool object is
+/// therefore kept as raw JSON; only the envelope and its `result` object are
+/// re-serialized so `cacheScope` can be added and `ttlMs` removed.
 pub(crate) fn filter_tool_list(body: &[u8], filter: &ToolFilter) -> Option<Vec<u8>> {
     if filter.allowed.is_all() {
         return Some(body.to_vec());
     }
 
-    let mut value: Value = serde_json::from_slice(body).ok()?;
-
     // Learn before filtering: the shapes belong to the tools that were listed,
     // whether or not this caller may see them, and a filtered list still tells
-    // the gateway what a permitted tool requires.
-    if let Some(sink) = &filter.schemas {
+    // the gateway what a permitted tool requires. Learning only reads strings,
+    // so this parse is separate from the byte-preserving rewrite below.
+    if let Some(sink) = &filter.schemas
+        && let Ok(value) = serde_json::from_slice::<Value>(body)
+    {
         schema::learn(&value, &sink.upstream, &sink.cache);
     }
 
-    if !filter_value(&mut value, filter) {
-        return None;
-    }
-
-    serde_json::to_vec(&value).ok()
-}
-
-fn filter_value(value: &mut Value, filter: &ToolFilter) -> bool {
-    if let Some(array) = value.as_array_mut() {
+    if is_json_array(body) {
+        let messages: Vec<Box<RawValue>> = serde_json::from_slice(body).ok()?;
         let mut found = false;
+        let mut filtered = Vec::with_capacity(messages.len());
 
-        for item in array {
-            found |= filter_object(item, filter);
+        for message in &messages {
+            let (output, matched) = filter_message(message, filter)?;
+            found |= matched;
+            filtered.push(output);
         }
 
-        return found || !filter.require_tools;
+        if !found {
+            return (!filter.require_tools).then(|| body.to_vec());
+        }
+
+        return Some(format!("[{}]", filtered.join(",")).into_bytes());
     }
 
-    filter_object(value, filter)
+    let message: Box<RawValue> = serde_json::from_slice(body).ok()?;
+    let (output, found) = filter_message(&message, filter)?;
+
+    if !found {
+        return (!filter.require_tools).then(|| body.to_vec());
+    }
+
+    Some(output.into_bytes())
 }
 
-fn filter_object(value: &mut Value, filter: &ToolFilter) -> bool {
-    let Some(object) = value.as_object_mut() else {
-        return !filter.require_tools;
+/// Filters one message, returning the bytes to emit and whether it counted as
+/// a catalogue. A raw pass-through keeps the upstream's exact bytes.
+fn filter_message(message: &RawValue, filter: &ToolFilter) -> Option<(String, bool)> {
+    let Ok(mut envelope) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(message.get())
+    else {
+        return Some((message.get().to_owned(), !filter.require_tools));
     };
 
     // An error envelope for tools/list is a legitimate response; it carries no
     // tool catalogue and must not be replaced with a gateway 502.
-    if object.contains_key("error") {
-        return true;
+    if envelope.contains_key("error") {
+        return Some((message.get().to_owned(), true));
     }
 
-    let Some(result) = object
-        .get_mut("result")
-        .and_then(Value::as_object_mut)
+    let Some(result_raw) = envelope.get("result") else {
+        return Some((message.get().to_owned(), !filter.require_tools));
+    };
+    let Ok(mut result) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(result_raw.get())
     else {
-        return !filter.require_tools;
+        return Some((message.get().to_owned(), !filter.require_tools));
+    };
+    let Some(tools_raw) = result.get("tools") else {
+        return Some((message.get().to_owned(), !filter.require_tools));
+    };
+    let Ok(tools) = serde_json::from_str::<Vec<Box<RawValue>>>(tools_raw.get()) else {
+        return Some((message.get().to_owned(), !filter.require_tools));
     };
 
-    let Some(tools) = result
-        .get_mut("tools")
-        .and_then(Value::as_array_mut)
-    else {
-        return !filter.require_tools;
-    };
+    let kept: Vec<&str> = tools
+        .iter()
+        .filter(|tool| tool_name(tool).is_some_and(|name| filter.allowed.allows(&name)))
+        .map(|tool| tool.get())
+        .collect();
 
-    tools.retain(|tool| {
-        tool.get("name")
-            .and_then(Value::as_str)
-            .is_some_and(|name| filter.allowed.allows(name))
-    });
-
+    let cache_scope = RawValue::from_string("\"private\"".to_owned()).ok()?;
+    result.insert(
+        "tools".to_owned(),
+        RawValue::from_string(format!("[{}]", kept.join(","))).ok()?,
+    );
     // A filtered list is a per-user authorization artifact. Never let a shared
     // cache reuse it, and drop the now-wrong freshness hint.
-    result.insert("cacheScope".to_owned(), Value::String("private".to_owned()));
+    result.insert("cacheScope".to_owned(), cache_scope);
     result.remove("ttlMs");
 
-    true
+    let result = RawValue::from_string(serde_json::to_string(&result).ok()?).ok()?;
+    envelope.insert("result".to_owned(), result);
+
+    Some((serde_json::to_string(&envelope).ok()?, true))
+}
+
+/// Reads just the tool name, without re-encoding the tool object.
+fn tool_name(tool: &RawValue) -> Option<String> {
+    #[derive(Deserialize)]
+    struct ToolName {
+        #[serde(default)]
+        name: Option<String>,
+    }
+
+    serde_json::from_str::<ToolName>(tool.get())
+        .ok()?
+        .name
 }
 
 /// A validation-only deserializer that rejects repeated object keys at any
@@ -1054,6 +1122,27 @@ mod tests {
     }
 
     #[test]
+    fn filtering_preserves_tool_schema_numbers_exactly() {
+        let filter = ToolFilter {
+            allowed: std::sync::Arc::new(AllowedTools::Set(HashSet::from(["search".to_owned()]))),
+            require_tools: true,
+            schemas: None,
+        };
+        let body = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"search","inputSchema":{"type":"object","properties":{"limit":{"maximum":123456789012345678901234567890,"multipleOf":0.1000000000000000055511151231257827}}}},{"name":"delete","inputSchema":{}}],"nextCursor":"abc"}}"#;
+
+        let filtered = filter_tool_list(body, &filter).expect("filtered");
+        let text = std::str::from_utf8(&filtered).expect("utf8");
+
+        assert!(text.contains("123456789012345678901234567890"));
+        assert!(text.contains("0.1000000000000000055511151231257827"));
+        assert!(!text.contains("\"delete\""));
+        assert!(text.contains("\"cacheScope\":\"private\""));
+
+        let value: Value = serde_json::from_slice(&filtered).expect("valid JSON");
+        assert_eq!(value["result"]["nextCursor"], "abc");
+    }
+
+    #[test]
     fn discovery_and_error_envelopes_pass_through() {
         let filter = ToolFilter {
             allowed: std::sync::Arc::new(AllowedTools::Set(HashSet::from(["search".to_owned()]))),
@@ -1256,6 +1345,29 @@ mod tests {
     }
 
     #[test]
+    fn a_rebuilt_batch_preserves_the_forwarded_calls_exactly() {
+        // `serde_json::Value` stores these as f64 and would round them; the
+        // upstream must receive the caller's literal arguments.
+        let body = br#"[
+            {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"transfer","arguments":{"account":123456789012345678901234567890,"amount":0.1000000000000000055511151231257827}}},
+            {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"denied"}}
+        ]"#;
+
+        let rebuilt = without_calls(body, &HashSet::from([1])).expect("rebuilt");
+        let text = std::str::from_utf8(&rebuilt).expect("utf8");
+
+        assert!(text.contains("123456789012345678901234567890"));
+        assert!(text.contains("0.1000000000000000055511151231257827"));
+        assert!(
+            !text.contains("\"denied\""),
+            "the denied call was forwarded"
+        );
+
+        let messages: Vec<Value> = serde_json::from_str(text).expect("valid JSON");
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[test]
     fn batch_denials_are_appended_to_the_upstream_response() {
         let upstream = json!([
             {"jsonrpc":"2.0","id":1,"result":{"ok":true}}
@@ -1271,6 +1383,18 @@ mod tests {
         assert_eq!(responses.len(), 2);
         assert_eq!(responses[1]["id"], 3);
         assert_eq!(responses[1]["error"]["code"], -32000);
+    }
+
+    #[test]
+    fn merging_denials_preserves_the_upstream_numbers_exactly() {
+        let upstream = br#"[{"jsonrpc":"2.0","id":1,"result":{"big":123456789012345678901234567890,"ratio":0.1000000000000000055511151231257827}}]"#;
+        let denials = vec![rpc_error_value(-32000, Some(json!(2)), "denied")];
+
+        let merged = merge_batch_denials(upstream, &denials).expect("merged");
+        let text = std::str::from_utf8(&merged).expect("utf8");
+
+        assert!(text.contains("123456789012345678901234567890"));
+        assert!(text.contains("0.1000000000000000055511151231257827"));
     }
 
     #[test]

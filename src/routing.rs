@@ -602,6 +602,13 @@ pub(crate) fn validate_upstream_url(
         return Err("upstream URL must not embed credentials".to_owned());
     }
 
+    // A base URL is a prefix, not a request. A query or fragment here would be
+    // concatenated with the request path and then silently lost: the caller's
+    // path would no longer be the path the upstream receives.
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("upstream URL must not contain a query or fragment".to_owned());
+    }
+
     let host = url.host_str().unwrap_or_default();
 
     if !allow_hosts.is_empty()
@@ -1736,6 +1743,18 @@ mod behaviour_tests {
             "https is required when the policy says so"
         );
         assert!(validate_upstream_url("https://x.test", &[], true).is_ok());
+
+        for unsafe_url in [
+            "https://x.test?api-version=1",
+            "https://x.test/v1?key=abc",
+            "https://x.test#fragment",
+            "https://x.test/v1#fragment",
+        ] {
+            assert!(
+                validate_upstream_url(unsafe_url, &[], false).is_err(),
+                "{unsafe_url} must be refused: a base URL cannot carry a query or fragment"
+            );
+        }
     }
 
     #[test]

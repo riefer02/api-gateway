@@ -7,7 +7,8 @@ Delete anything a linter, test, or type already enforces. No repo tours.
 
 ## Commands
 
-- `just check` — fmt, clippy (`-D warnings`), tests, dependency policy. Run before handing work back.
+- `just check` — fmt, clippy (`-D warnings`), tests, dependency policy. Requires
+  `DATABASE_URL` (the recipe loads `.env`); run before handing work back.
 - `just test` — tests. Postgres tests run only when `DATABASE_URL` is set; start it with `just db-up`.
 - `just deny` — licenses, advisories, wildcards, unknown registries.
 - `cargo add <crate>` — dependencies are added by CLI, never by hand-editing versions.
