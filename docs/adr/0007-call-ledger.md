@@ -108,14 +108,56 @@ chain would answer nothing at all. Per-run chains keep contention inside the
 run, match the retention unit, and make the verification story one run at a
 time or one tenant across independent runs.
 
+## Canonical encoding
+
+`chain_hash = sha256(prev_hash_bytes || utf8(canonical_json(material)))`.
+`canonical_json` sorts object keys at every depth and emits no whitespace. The
+material is one object with these fields:
+
+- `tenant_id`, `run_id`, `auth_method`, `mcp_method`, `route_id`, `tool_name`,
+  `decision`, `unit_kind`: strings;
+- `subject`, `assistant`, `rule`, `request_id`, `token_id`: string or null;
+- `seq`, `units`, `cumulative_units`, `cost_micros`, `cumulative_cost_micros`:
+  numbers;
+- `request_bytes`, `response_bytes`: number or null;
+- `occurred_at`: a decimal string of Unix nanoseconds, truncated to
+  microseconds because that is Postgres's `timestamptz` precision;
+- `detail`: the stored `jsonb`, canonicalised recursively.
+
+The `BIGSERIAL id` is deliberately excluded: it is a surrogate assigned by the
+insert and is not part of the logical row. `prev_hash` is the 32-byte prefix,
+not a JSON field. The `call_ledger` read endpoint returns both hashes as hex so
+an external verifier can reproduce this without the binary.
+
+## Residual risks of a caller-supplied run id
+
+`x-run-id` is a correlation key, not an authorization boundary. Two
+consequences follow, and they are accepted rather than hidden:
+
+- **A caller can start a fresh run to reset a per-run budget.** The `sequence`
+  limits are per run, so the caller's per-tenant and per-user rate limits are
+  the backstop. If a contract requires a hard budget the caller cannot reset,
+  runs must be bound to a server-issued token, which is a different design.
+- **Run ids are a shared namespace inside a tenant.** The key is
+  `(tenant_id, run_id)`, not `(tenant_id, subject, run_id)`. A caller who reuses
+  another user's run id in the same tenant can consume that run's budget or add
+  rows to its chain. The rows still record the actual `subject`; the run is a
+  tenant-scoped correlation unit. Include the subject in the key if runs are
+  meant to be private to one user.
+
 ## What the chain does and does not detect
 
 The chain is **unkeyed** and lives in the same database as the rows it covers.
 It detects an edit, an insertion, a reordering, or a deletion that leaves a
-gap, and it names the first row that fails. It does not detect a writer with
-database write access who recomputes the suffix, and it cannot distinguish
-whole-run retention from deletion of a whole run. Export the ledger to an
-append-only sink if the threat includes a database writer.
+gap, and it names the first row that fails. Verification also recomputes
+`calls`, `units`, `distinct_tools`, and `cumulative_cost_micros` from the rows
+and compares them to `run_state`, so a quiet edit to the policy counters is a
+break too. It does not detect a writer with database write access who
+recomputes the suffix, and it cannot distinguish whole-run retention from
+deletion of a whole run. `run_tools` is policy state, not evidence; its
+membership is not chained, although the derived distinct-tool count is checked
+against the rows. Export the ledger to an append-only sink if the threat
+includes a database writer.
 
 Whole-run retention is deliberate: a partial prune would leave a chain that
 cannot be verified from its start. The price is that the oldest runs disappear
@@ -130,6 +172,9 @@ as units, not as rows.
   audit rows when no route opts in.
 - `run_state` and `run_tools` grow with runs until retention removes whole runs.
   An idle run is removed after the data-audit retention window.
+- Verification reads the head and the rows from one repeatable-read snapshot, so a
+  concurrent writer cannot look like a missing tail. A very large run holds a read
+  transaction for the walk; verification is a scheduled or manual task, not hot-path.
 - Approval is deferred. There is no `approval` decision in v1; a policy that
   would ask for one is documented as future work, and the reserved rule name is
   `sequence_approval_required`.

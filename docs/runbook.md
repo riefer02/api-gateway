@@ -7,6 +7,7 @@ Postgres directly and does not read admin tokens. It does **not** migrate automa
 run `api-gateway admin migrate` explicitly (or let `serve` apply migrations on boot).
 The shell examples use `$ADMIN`, `$TOKEN`, `$AUDITOR_TOKEN`, and `$METRICS_TOKEN`
 from your environment; define them from `ADMIN_TOKENS`/`METRICS_TOKEN` first.
+`$RUN_ID` is the caller's `X-Run-Id` value, not the gateway request id.
 
 ## Health
 
@@ -266,7 +267,8 @@ curl -s "$ADMIN/v1/runs/$RUN_ID/ledger?tenant=acme&limit=100" \
 
 `tenant` is required. A run under another tenant is `404`, never `403`. The listing is
 oldest-first and keyset-paged by `seq`; pass the previous page's `next_cursor` back as
-`cursor`.
+`cursor`. `audit:read` is a global admin scope: the `tenant` parameter scopes the query,
+not the credential. Tenant-scoped admin roles remain future work (ADR 0002).
 
 Verify a run or every run in a tenant:
 
@@ -277,10 +279,18 @@ api-gateway admin ledger verify --tenant acme
 
 Both exit non-zero at the first break and print the tenant, run, and `seq` that failed.
 A tenant walk checks runs in `run_id` order and stops at the first broken run, so the
-reported break is deterministic. The check covers: the first row links to genesis, every `seq` increments by one, every
+reported break is deterministic. A run removed by whole-run retention between listing
+and verification is skipped and counted as such, not reported as a break. The check
+covers: the first row links to genesis, every `seq` increments by one, every
 `prev_hash` matches the preceding `chain_hash`, every recomputed `chain_hash` matches its
-row, and the final row matches `run_state.last_seq`/`last_hash`. A deleted middle row, a
-deleted tail, an edit, a reorder, or a `seq` gap is a break.
+row, the final row matches `run_state.last_seq`/`last_hash`, and the derived
+`calls`/`units`/`distinct_tools`/`cumulative_cost_micros` counters match the rows. A
+deleted middle row, a deleted tail, an edit, a reorder, a `seq` gap, or a counter edit is
+a break.
+
+`gateway_ledger_chain_breaks_total` is incremented by the verification path. There is no
+background verifier; if you want an alert, schedule `admin ledger verify` and scrape the
+process that runs it, or add a verifier as a separate task.
 
 If it reports a break:
 
@@ -329,6 +339,12 @@ logs show `credential store query failed`.
 The route table keeps serving from memory, and the credential cache keeps working for its
 TTL. Neither is a substitute for the database. Restore Postgres; the pool reconnects on its
 own.
+
+Routes without a `sequence` policy keep proxying from the in-memory route table and the
+credential cache. Routes that opt into the ledger fail closed while the database is
+unavailable: the call is denied with a JSON-RPC error and an audit row carrying
+`sequence_rule="ledger_write_failed"`. That is deliberate; a call with no evidence is the
+thing the ledger exists to prevent.
 
 ## Overload
 

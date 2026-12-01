@@ -478,6 +478,7 @@ paths:
         Requires `audit:read`. `tenant` is required because a run id is only
         unique inside a tenant. A run that exists for another tenant is `404`,
         never `403`, so the endpoint does not confirm existence across tenants.
+        The admin scope is global; `tenant` scopes the query, not the credential.
         Rows are ordered by `seq` ascending; the cursor is the last `seq`.
       parameters:
         - name: run_id

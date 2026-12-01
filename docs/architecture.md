@@ -95,8 +95,11 @@ method on the owner, not a new query. That is how rotation became atomic.
 
 ## State ownership
 
-All mutable state is in-process, per replica, and bounded. There is no shared mutable
-state across a module boundary.
+Most request-path state is in-process, per replica, and bounded. The exception is the
+opt-in per-run call ledger: `run_state`, `run_tools`, and `call_ledger` live in Postgres
+because a run is sequential and its evidence must survive a replica restart (ADR 0007).
+There is still no shared mutable state across a module boundary; `ledger` owns all three
+tables, and the audit writer remains the only writer to `data_audit_events`.
 
 | State | Owner | Bound |
 |---|---|---|

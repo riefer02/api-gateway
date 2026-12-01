@@ -339,7 +339,8 @@ what it does and does not detect.
 - **Deadlines**: connect and header waits are bounded per upstream; the whole request has
   its own deadline; request heads must arrive within `HEADER_READ_TIMEOUT_SECS`, and
   `MAX_CONNECTIONS` caps open sockets so a slowloris cannot exhaust file descriptors.
-- **Bounded growth**: audit rows are pruned on a timer (`AUDIT_RETENTION_DAYS`); the rate
+- **Bounded growth**: audit rows are pruned on a timer (`AUDIT_RETENTION_DAYS`); the call
+  ledger is pruned as whole runs on the `DATA_AUDIT_RETENTION_DAYS` window; the rate
   limiter and credential cache sweep their shards on a timer, not on every insert.
 - **Header hygiene**: hop-by-hop headers — including those named by `Connection` — plus
   `Forwarded`/`X-Forwarded-*`, `Host`, the caller's `Authorization`, and `Cookie` are

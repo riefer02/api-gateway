@@ -36,8 +36,9 @@ Delete anything a linter, test, or type already enforces. No repo tours.
   directly.
 - Reject paths with `routing::is_unsafe_path` before matching. Anything that normalizes
   differently in `url` than in our matcher is an authorization bypass.
-- Postgres is the source of truth for credentials and routes, but never on the request
-  path: compile to memory at boot, swap atomically on version bump.
+- Postgres is the source of truth for credentials and routes, but never the request
+  path: compile to memory at boot, swap atomically on version bump. The opt-in per-run
+  call ledger is the one exception (ADR 0007); it writes synchronously and fails closed.
 - Admin mutations go through `src/admin`; the CLI is one adapter over that service.
   Every mutation records an audit event with the actor bound to the admin token. SQL-only
   mutations write the chained row in the same transaction; credential-store mutations
@@ -45,8 +46,10 @@ Delete anything a linter, test, or type already enforces. No repo tours.
   chain. The `detail` payload holds identifiers only — never tokens or verifier material.
 - Limits and breakers are in-process state (`src/limits.rs`). They are per replica and
   deliberately not shared; do not add cross-request locks outside those structures.
-  The JWKS and token-exchange caches are the exception: their locks are short, and the
-  JWKS refresh mutex is a single-flight fetch, never held across a proxied request.
+  The per-run ledger is the narrow sequential-protocol exception (ADR 0007): it contends
+  only with its own run. The JWKS and token-exchange caches are the other exception:
+  their locks are short, and the JWKS refresh mutex is a single-flight fetch, never held
+  across a proxied request.
 - Anything personal — local deploy config, credentials, scratch notes — lives in
   `.local/`, which is gitignored. Never reference a personal path from tracked files.
 - Tracked docs stay product-neutral: no customer, employer, prospect, or internal project
