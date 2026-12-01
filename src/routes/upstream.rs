@@ -469,42 +469,34 @@ async fn apply_tool_policy(
                         Ok(decisions) => decisions,
                         Err(error) => {
                             tracing::warn!(%error, "call ledger write failed; denying request");
-                            audit.mcp(
-                                Some("tools/call"),
-                                evaluated
-                                    .calls
-                                    .first()
-                                    .map(|call| call.name.as_str()),
-                            );
-                            audit.deny();
-                            audit.rule("ledger_write_failed");
-
-                            for call in &evaluated.calls {
-                                count_sequence_denial(identity, "ledger_write_failed");
-                                count_tool_call(identity, &call.name, "deny", false);
-                            }
-
-                            let denials: Vec<serde_json::Value> = evaluated
-                                .calls
-                                .iter()
-                                .map(|call| {
-                                    mcp::rpc_error_value(
-                                        -32000,
-                                        call.id.clone(),
-                                        "run ledger unavailable; call not executed",
-                                    )
-                                })
-                                .collect();
-
-                            return Ok(PolicyOutcome::Deny(denial_response(
-                                evaluated.batch,
-                                denials,
-                            )));
+                            return Ok(ledger_unavailable_outcome(
+                                identity,
+                                audit,
+                                &evaluated,
+                                "run ledger unavailable; call not executed",
+                            ));
                         }
                     }
                 }
-                _ => Vec::new(),
+                // The inactive path still gets one decision per call, so the
+                // loop below never has to guess. A missing decision is a bug,
+                // not an implicit allow.
+                _ => vec![LedgerDecision::Allow; evaluated.calls.len()],
             };
+
+            if ledger_active && decisions.len() != evaluated.calls.len() {
+                tracing::error!(
+                    expected = evaluated.calls.len(),
+                    got = decisions.len(),
+                    "ledger returned the wrong number of decisions; denying"
+                );
+                return Ok(ledger_unavailable_outcome(
+                    identity,
+                    audit,
+                    &evaluated,
+                    "run ledger invariant violated; call not executed",
+                ));
+            }
 
             let mut allowed_calls: Vec<&mcp::ToolCall> = Vec::with_capacity(evaluated.calls.len());
             let mut denied_calls: Vec<(&mcp::ToolCall, crate::mcp::SequenceRule)> = Vec::new();
@@ -512,11 +504,7 @@ async fn apply_tool_policy(
             let mut denials = Vec::new();
 
             for (index, call) in evaluated.calls.iter().enumerate() {
-                match decisions
-                    .get(index)
-                    .copied()
-                    .unwrap_or(LedgerDecision::Allow)
-                {
+                match decisions[index] {
                     LedgerDecision::Allow => allowed_calls.push(call),
                     LedgerDecision::Deny(rule) => {
                         remove.insert(evaluated.call_indices[index]);
@@ -734,6 +722,39 @@ fn denial_response(batch: bool, denials: Vec<serde_json::Value>) -> Response {
         Body::from(serde_json::to_vec(&body).unwrap_or_default()),
     )
         .into_response()
+}
+
+/// Fail closed when the ledger cannot produce one decision per call. Both the
+/// database error and the internal invariant violation use the same outcome:
+/// no upstream call, one audited rule, one JSON-RPC error per call.
+fn ledger_unavailable_outcome(
+    identity: &auth::Principal,
+    audit: &mut AuditDraft,
+    evaluated: &mcp::EvaluatedRequest,
+    message: &str,
+) -> PolicyOutcome {
+    audit.mcp(
+        Some("tools/call"),
+        evaluated
+            .calls
+            .first()
+            .map(|call| call.name.as_str()),
+    );
+    audit.deny();
+    audit.rule("ledger_write_failed");
+
+    for call in &evaluated.calls {
+        count_sequence_denial(identity, "ledger_write_failed");
+        count_tool_call(identity, &call.name, "deny", false);
+    }
+
+    let denials: Vec<serde_json::Value> = evaluated
+        .calls
+        .iter()
+        .map(|call| mcp::rpc_error_value(-32000, call.id.clone(), message))
+        .collect();
+
+    PolicyOutcome::Deny(denial_response(evaluated.batch, denials))
 }
 
 /// Exchanges the caller's token for one addressed to this upstream. A route

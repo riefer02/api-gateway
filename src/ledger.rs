@@ -92,38 +92,11 @@ struct RunCounts {
     distinct_tools: u64,
 }
 
-/// One row, independent of sqlx, so the hash and verification are testable.
+/// One ledger row, shared by the write path and the read/verify path. A second
+/// mirror struct was the first drift risk: the SQL column list and the hash
+/// material would have had to stay in step by hand.
 #[derive(Clone, Debug)]
-struct LedgerRow {
-    occurred_at: OffsetDateTime,
-    tenant_id: String,
-    run_id: String,
-    seq: i64,
-    prev_hash: [u8; 32],
-    chain_hash: [u8; 32],
-    subject: Option<String>,
-    assistant: Option<String>,
-    auth_method: String,
-    mcp_method: String,
-    route_id: String,
-    tool_name: String,
-    decision: String,
-    rule: Option<String>,
-    units: i64,
-    unit_kind: String,
-    cumulative_units: i64,
-    cost_micros: i64,
-    cumulative_cost_micros: i64,
-    request_bytes: Option<i64>,
-    response_bytes: Option<i64>,
-    request_id: Option<String>,
-    token_id: Option<String>,
-    detail: serde_json::Value,
-}
-
-/// A row as an operator or SIEM exporter reads it.
-#[derive(Clone, Debug)]
-pub(crate) struct LedgerEntry {
+pub(crate) struct LedgerRow {
     pub(crate) occurred_at: OffsetDateTime,
     pub(crate) tenant_id: String,
     pub(crate) run_id: String,
@@ -149,6 +122,10 @@ pub(crate) struct LedgerEntry {
     pub(crate) token_id: Option<String>,
     pub(crate) detail: serde_json::Value,
 }
+
+/// The read model is the same row. Kept as an alias so the admin adapters do
+/// not need to know whether a row came from the writer or the database.
+pub(crate) type LedgerEntry = LedgerRow;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LedgerBreak {
@@ -360,8 +337,8 @@ async fn try_record(
             tenant_id: context.tenant_id.clone(),
             run_id: context.run_id.clone(),
             seq,
-            prev_hash: previous_hash,
-            chain_hash: GENESIS_HASH,
+            prev_hash: previous_hash.to_vec(),
+            chain_hash: GENESIS_HASH.to_vec(),
             subject: context.subject.clone(),
             assistant: context.assistant.clone(),
             auth_method: context.auth_method.clone(),
@@ -387,9 +364,10 @@ async fn try_record(
             token_id: context.token_id.clone(),
             detail: context.detail.clone(),
         };
-        row.chain_hash = hash_row(&row);
+        let chain_hash = hash_row(&row);
+        row.chain_hash = chain_hash.to_vec();
 
-        previous_hash = row.chain_hash;
+        previous_hash = chain_hash;
         counts = RunCounts {
             calls: new_calls,
             units: new_units,
@@ -532,7 +510,7 @@ fn hash_row(row: &LedgerRow) -> [u8; 32] {
     });
 
     let mut hasher = sha2::Sha256::new();
-    hasher.update(row.prev_hash);
+    hasher.update(&row.prev_hash);
     hasher.update(crate::canonical::canonical_json(&material).as_bytes());
 
     let digest = hasher.finalize();
@@ -553,15 +531,18 @@ fn truncate_to_micros(at: OffsetDateTime) -> OffsetDateTime {
         .unwrap_or(at)
 }
 
-/// Reads one run's ledger page, oldest first. Returns `limit + 1` rows so the
-/// caller can decide whether another page exists.
-pub(crate) async fn list_run(
-    pool: &PgPool,
+/// The one ledger read shape. The page reader and the verifier must not drift
+/// into two column lists or two mappings.
+async fn select_rows<'e, E>(
+    executor: E,
     tenant_id: &str,
     run_id: &str,
     after_seq: Option<i64>,
-    limit: u32,
-) -> Result<Vec<LedgerEntry>, LedgerError> {
+    limit: i64,
+) -> Result<Vec<LedgerRow>, LedgerError>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
     let rows = sqlx::query(
         "SELECT occurred_at, tenant_id, run_id, seq, prev_hash, chain_hash, subject,
                 assistant, auth_method, mcp_method, route_id, tool_name, decision, rule,
@@ -576,46 +557,39 @@ pub(crate) async fn list_run(
     .bind(tenant_id)
     .bind(run_id)
     .bind(after_seq)
-    .bind(i64::from(limit.saturating_add(1)))
-    .fetch_all(pool)
+    .bind(limit)
+    .fetch_all(executor)
     .await
     .map_err(LedgerError::Store)?;
+
+    rows.into_iter()
+        .map(entry_from_row)
+        .collect()
+}
+
+/// Reads one run's ledger page, oldest first. Returns `limit + 1` rows so the
+/// caller can decide whether another page exists.
+pub(crate) async fn list_run(
+    pool: &PgPool,
+    tenant_id: &str,
+    run_id: &str,
+    after_seq: Option<i64>,
+    limit: u32,
+) -> Result<Vec<LedgerEntry>, LedgerError> {
+    let rows = select_rows(
+        pool,
+        tenant_id,
+        run_id,
+        after_seq,
+        i64::from(limit.saturating_add(1)),
+    )
+    .await?;
 
     if rows.is_empty() && !run_exists(pool, tenant_id, run_id).await? {
         return Err(LedgerError::NotFound(run_id.to_owned()));
     }
 
-    rows.into_iter()
-        .map(|row| {
-            Ok(LedgerEntry {
-                occurred_at: row.try_get("occurred_at")?,
-                tenant_id: row.try_get("tenant_id")?,
-                run_id: row.try_get("run_id")?,
-                seq: row.try_get("seq")?,
-                prev_hash: row.try_get("prev_hash")?,
-                chain_hash: row.try_get("chain_hash")?,
-                subject: row.try_get("subject")?,
-                assistant: row.try_get("assistant")?,
-                auth_method: row.try_get("auth_method")?,
-                mcp_method: row.try_get("mcp_method")?,
-                route_id: row.try_get("route_id")?,
-                tool_name: row.try_get("tool_name")?,
-                decision: row.try_get("decision")?,
-                rule: row.try_get("rule")?,
-                units: row.try_get("units")?,
-                unit_kind: row.try_get("unit_kind")?,
-                cumulative_units: row.try_get("cumulative_units")?,
-                cost_micros: row.try_get("cost_micros")?,
-                cumulative_cost_micros: row.try_get("cumulative_cost_micros")?,
-                request_bytes: row.try_get("request_bytes")?,
-                response_bytes: row.try_get("response_bytes")?,
-                request_id: row.try_get("request_id")?,
-                token_id: row.try_get("token_id")?,
-                detail: row.try_get("detail")?,
-            })
-        })
-        .collect::<Result<Vec<_>, sqlx::Error>>()
-        .map_err(LedgerError::Store)
+    Ok(rows)
 }
 
 async fn run_exists(pool: &PgPool, tenant_id: &str, run_id: &str) -> Result<bool, LedgerError> {
@@ -724,31 +698,20 @@ async fn verify_run_in(
     let mut last_cumulative_cost = 0_i64;
 
     loop {
-        let rows = sqlx::query(
-            "SELECT occurred_at, tenant_id, run_id, seq, prev_hash, chain_hash, subject,
-                    assistant, auth_method, mcp_method, route_id, tool_name, decision, rule,
-                    units, unit_kind, cumulative_units, cost_micros, cumulative_cost_micros,
-                    request_bytes, response_bytes, request_id, token_id, detail
-             FROM call_ledger
-             WHERE tenant_id = $1 AND run_id = $2 AND seq > $3
-             ORDER BY seq ASC
-             LIMIT $4",
+        let rows = select_rows(
+            &mut **transaction,
+            tenant_id,
+            run_id,
+            Some(cursor),
+            VERIFY_PAGE,
         )
-        .bind(tenant_id)
-        .bind(run_id)
-        .bind(cursor)
-        .bind(VERIFY_PAGE)
-        .fetch_all(&mut **transaction)
-        .await
-        .map_err(LedgerError::Store)?;
+        .await?;
 
         if rows.is_empty() {
             break;
         }
 
-        for row in rows {
-            let entry = entry_from_row(row)?;
-
+        for entry in rows {
             if entry.seq != expected_seq {
                 return Ok(broken_at(
                     tenant_id,
@@ -769,7 +732,7 @@ async fn verify_run_in(
                 ));
             }
 
-            let recomputed = hash_entry(&entry);
+            let recomputed = hash_row(&entry);
             if recomputed.as_slice() != entry.chain_hash.as_slice() {
                 return Ok(broken_at(
                     tenant_id,
@@ -972,41 +935,6 @@ fn entry_from_row(row: sqlx::postgres::PgRow) -> Result<LedgerEntry, LedgerError
             .try_get("detail")
             .map_err(LedgerError::Store)?,
     })
-}
-
-fn hash_entry(entry: &LedgerEntry) -> [u8; 32] {
-    let row = LedgerRow {
-        occurred_at: entry.occurred_at,
-        tenant_id: entry.tenant_id.clone(),
-        run_id: entry.run_id.clone(),
-        seq: entry.seq,
-        prev_hash: entry
-            .prev_hash
-            .as_slice()
-            .try_into()
-            .unwrap_or(GENESIS_HASH),
-        chain_hash: GENESIS_HASH,
-        subject: entry.subject.clone(),
-        assistant: entry.assistant.clone(),
-        auth_method: entry.auth_method.clone(),
-        mcp_method: entry.mcp_method.clone(),
-        route_id: entry.route_id.clone(),
-        tool_name: entry.tool_name.clone(),
-        decision: entry.decision.clone(),
-        rule: entry.rule.clone(),
-        units: entry.units,
-        unit_kind: entry.unit_kind.clone(),
-        cumulative_units: entry.cumulative_units,
-        cost_micros: entry.cost_micros,
-        cumulative_cost_micros: entry.cumulative_cost_micros,
-        request_bytes: entry.request_bytes,
-        response_bytes: entry.response_bytes,
-        request_id: entry.request_id.clone(),
-        token_id: entry.token_id.clone(),
-        detail: entry.detail.clone(),
-    };
-
-    hash_row(&row)
 }
 
 /// Verifies every run in a tenant, stopping at the first break.
@@ -1285,8 +1213,8 @@ mod tests {
             tenant_id: "acme".to_owned(),
             run_id: "run-1".to_owned(),
             seq: 1,
-            prev_hash: GENESIS_HASH,
-            chain_hash: GENESIS_HASH,
+            prev_hash: GENESIS_HASH.to_vec(),
+            chain_hash: GENESIS_HASH.to_vec(),
             subject: Some("user-1".to_owned()),
             assistant: Some("chatgpt".to_owned()),
             auth_method: "oauth".to_owned(),
@@ -1315,7 +1243,7 @@ mod tests {
         assert_ne!(base, hash_row(&edited));
 
         let mut edited = row.clone();
-        edited.prev_hash = [1; 32];
+        edited.prev_hash = vec![1; 32];
         assert_ne!(base, hash_row(&edited));
 
         let mut edited = row.clone();
