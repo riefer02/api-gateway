@@ -29,13 +29,16 @@ The guarantees are structural where they can be:
 - **Configuration fails closed.** A production deployment cannot start with a development
   secret, an empty upstream allowlist, a missing pepper, an unauthenticated metrics
   endpoint, a public admin bind without an explicit opt-in, or a short admin token.
-- **Postgres is not on the steady-state request path.** Policy is compiled to memory and
-  swapped atomically. A credential-cache miss is one bounded read, and readiness keeps the
-  last good snapshot while that cache can still serve — the readiness window is never
-  shorter than the cache lifetime, so a database blip does not drain the fleet first.
+- **Postgres is not on the steady-state request path, with one opt-in exception.** Policy
+  is compiled to memory and swapped atomically. A credential-cache miss is one bounded
+  read, and readiness keeps the last good snapshot while that cache can still serve — the
+  readiness window is never shorter than the cache lifetime, so a database blip does not
+  drain the fleet first. Routes with a `sequence` policy write their per-run ledger
+  synchronously and fail closed; routes without one never touch Postgres on the path.
 - **Every failure carries the request id.** Every request that reaches a route is audited
   with its tenant and subject, whether allowed or denied, and with any claims the operator
-  configured. A JSON-RPC batch is one audited request naming its first tool.
+  configured. A JSON-RPC batch is one audited request naming its first tool; the opt-in
+  call ledger is one row per `tools/call`.
 - **Header hygiene in both directions.** Hop-by-hop, `Connection`-named, forwarded,
   credential, trace and gateway-owned headers are stripped; redirects are never followed.
 - **Egress is resolved, not just parsed.** An allowlisted hostname is filtered by address
@@ -295,7 +298,8 @@ api-gateway admin audit data --limit 20
 Each row carries the tenant, OIDC subject, assistant client, MCP method, tool, decision,
 status, latency, request id, and token id. Payloads, tokens, and verifier material never
 appear. Writes go through a bounded queue and a batched insert; a full queue increments
-`gateway_data_audit_dropped_total` rather than slowing the request.
+`gateway_data_audit_dropped_total` rather than slowing the request. The audit row is per
+request (a batch names its first tool); the opt-in call ledger below is per `tools/call`.
 
 ### Per-run call ledger
 
@@ -327,7 +331,8 @@ what it does and does not detect.
 - **MCP policy**: routes may enforce a role-based tool allow-list; denied calls are
   JSON-RPC errors, `tools/list` is filtered, and every authenticated call is audited
   with the user, assistant, tool, and decision. Tool arguments are checked against
-  the schema the upstream advertised in `tools/list`.
+  the schema the upstream advertised in `tools/list`. A route may also opt into a
+  per-run `sequence` policy and synchronous call ledger.
 - **Circuit breaker**: per upstream, consecutive-failure trigger, cooldown, single
   half-open probe. Open circuits answer `503` with `Retry-After`.
 - **Retries**: idempotent, body-less requests are retried on `502`/`503`/`504`,
@@ -546,8 +551,9 @@ with the runbook's client-address check.
 
 ## Scaling and replicas
 
-The gateway keeps no request-affecting state that needs to be shared. Run as many replicas
-as you like behind one load balancer, all pointing at the same Postgres.
+The gateway keeps no request-affecting state that needs to be shared, with one narrow
+exception: the opt-in per-run call ledger is shared because a run is sequential. Run as
+many replicas as you like behind one load balancer, all pointing at the same Postgres.
 
 | State | Scope | How it converges |
 |---|---|---|
@@ -559,6 +565,7 @@ as you like behind one load balancer, all pointing at the same Postgres.
 | JWKS cache | per replica | each replica fetches and refreshes the issuer's keys independently |
 | Token-exchange cache | per replica | short-lived tokens; a miss exchanges again |
 | Data audit | per replica queue, shared table | batched inserts; a full queue drops with a metric |
+| Call ledger | shared table, per run | synchronous write for opted-in routes; one row per tool call; whole-run retention; fail closed |
 | Upstream connections | per replica | one pooled client per upstream config; idle sockets bounded by `UPSTREAM_POOL_MAX_IDLE_PER_HOST` |
 | Migrations | global | sqlx takes an advisory lock, so concurrent starters serialise |
 

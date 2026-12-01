@@ -175,9 +175,9 @@ as units, not as rows.
 - Verification reads the head and the rows from one repeatable-read snapshot, so a
   concurrent writer cannot look like a missing tail. A very large run holds a read
   transaction for the walk; verification is a scheduled or manual task, not hot-path.
-- Approval is deferred. There is no `approval` decision in v1; a policy that
-  would ask for one is documented as future work, and the reserved rule name is
-  `sequence_approval_required`.
+- Approval is deferred. There is no `approval` decision and no
+  `approval_after_calls` field in v1; the rule name `sequence_approval_required` is
+  reserved for the future workflow.
 - Anchors are deferred. With whole-run retention there is no pruned prefix to
   anchor.
 

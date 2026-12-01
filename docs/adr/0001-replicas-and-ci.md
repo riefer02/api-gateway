@@ -13,6 +13,10 @@ both the deployment shape and the value of a multi-replica test.
 The gateway holds no request-affecting state that must be shared between replicas. The only
 shared dependency is Postgres.
 
+> [ADR 0007](0007-call-ledger.md) records one narrow exception: an opt-in per-run call
+> ledger is shared in Postgres because a run is sequential. Everything else in this table
+> stands; rate limits, retry budgets, and breakers remain per replica.
+
 | State | Scope | Convergence |
 |---|---|---|
 | Route table | per replica | poll `route_table_state.version`, swap the snapshot atomically |

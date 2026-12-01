@@ -135,7 +135,9 @@ curl -s "$ADMIN/v1/audit?limit=50" -H "Authorization: Bearer $TOKEN"
 
 Rows carry the actor bound to the admin token, the action, the subject, the source IP, and
 the request id from the response. Tokens can be scoped (`config:read`, `keys:write`, …), so
-`actor` answers *who* and the token's scopes bound *what they could do*.
+`actor` answers *who* and the token's scopes bound *what they could do*. A `route.put` row
+includes the `sequence` policy when one is present, so a budget or flow-rule change is
+visible in the control-plane trail.
 
 ## Audit integrity
 
@@ -210,7 +212,9 @@ api-gateway admin route put mcp \
 ```
 
 `off` stops inspecting MCP bodies; it does not widen route scopes. Prefer narrowing
-the allow-list over turning policy off.
+the allow-list over turning policy off. A policy without a `sequence` object also removes
+the ledger opt-in; omitting `--tool-policy` preserves the stored policy, including its
+sequence block.
 
 ## Inspect data-plane audit
 
@@ -330,7 +334,8 @@ WHERE tenant_id IS NOT NULL OR tool_policy->>'mode' <> 'off';
 
 If it is non-zero, drain the old version, remove or re-scope those routes deliberately,
 and only then roll back. The schema down migration drops `data_audit_events`; export it
-first.
+first. Rolling back below this release also drops `call_ledger`, `run_state`, and
+`run_tools`; export the ledger first if it is evidence.
 
 ## Database outage
 

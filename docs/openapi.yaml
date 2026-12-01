@@ -954,6 +954,9 @@ components:
           enum: [allow, deny]
         rule:
           type: [string, "null"]
+          description: |
+            The fixed sequence rule for a denial. `sequence_approval_required` is
+            reserved for the deferred approval workflow and is not emitted in v1.
           enum:
             - max_calls
             - max_distinct_tools
@@ -974,8 +977,10 @@ components:
           type: integer
         request_bytes:
           type: [integer, "null"]
+          description: MCP request body size; informational, never a policy input.
         response_bytes:
           type: [integer, "null"]
+          description: Null in v1; the ledger row is written before the response exists.
         request_id:
           type: [string, "null"]
         token_id:

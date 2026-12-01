@@ -134,8 +134,9 @@ Measured guarantees worth keeping in tests:
 - A partially denied batch never forwards the denied calls; the client gets a per-item
   JSON-RPC error for each.
 - A ledger write failure denies the call before dispatch.
-- Editing a ledger row, deleting a middle row, or deleting the tail makes
-  `admin ledger verify` exit non-zero at the first break.
+- Editing a ledger row, deleting a middle row, deleting the tail, editing the derived
+  `run_state` counters, or editing `run_tools` membership makes `admin ledger verify`
+  exit non-zero at the first break.
 
 ---
 
@@ -267,12 +268,13 @@ PodDisruptionBudget, and anti-affinity.
 
 | Component | Failure mode | Mitigation |
 |---|---|---|
-| Postgres | The real SPOF: auth resolution, route reload, both audit tables, admin. | Managed HA, PITR, connection budget (replicas × 10), restore drill. Requests use cached credentials and the in-memory route table, so a short outage is `503` on misses. |
+| Postgres | The real SPOF: auth resolution, route reload, audit and ledger tables, admin. | Managed HA, PITR, connection budget (replicas × 10), restore drill. Requests use cached credentials and the in-memory route table, so a short outage is `503` on misses. |
 | Edge TLS | Routing outage | Two Caddy instances or a managed LB; health-check `/ready`. |
 | Long SSE | Deploy drain cuts the stream. | Raise `SHUTDOWN_DRAIN_SECS` or accept reconnects; clients reconnect. |
 | Per-replica limits | N replicas allow N × configured. | Divide by replica count or document it. Per-user limits are the real protection. |
 | JWKS cache | IdP rotation or outage. | Cache, refresh on unknown `kid`, serve `503` on outage, alert. |
 | Audit queue | Spikes drop events. | Bounded queue, `gateway_data_audit_dropped_total`, batch inserts, alert. |
+| Call ledger | A synchronous Postgres write or per-run contention; the call fails closed. | Keep the pool sized; alert on `gateway_sequence_denials_total{rule="ledger_write_failed"}`. A database outage denies opted-in calls while non-opted-in routes keep serving from cache. |
 
 ### Stateless MCP and replicas
 

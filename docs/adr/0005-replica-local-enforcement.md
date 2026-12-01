@@ -1,6 +1,9 @@
 # ADR 0005 — Replica-local limits and breakers, measured
 
 Status: accepted · 2026-11-19 · extends [ADR 0001](0001-replicas-and-ci.md)
+> [ADR 0007](0007-call-ledger.md) records one narrow exception: the opt-in per-run call
+> ledger is shared in Postgres because a run is sequential. Rate limits and breakers are
+> unchanged and remain per replica.
 
 ## Context
 

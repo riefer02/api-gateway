@@ -133,6 +133,12 @@ rule. No module reads the environment.
 through `CompiledRoute` and the OpenAPI document, then add a write-path test and a
 compile-path test. Two copies of the rule is how they drift.
 
+**A sequence rule.** Add the field to `SequencePolicy`, validate it in
+`mcp::ToolPolicy::validate` (the one validator both the write path and the compiler
+call), evaluate it in `ledger::decide` with a fixed `SequenceRule` name, and add a
+boundary test plus a ledger row assertion. The rule name is a database value; renaming
+it needs a migration.
+
 **A metric.** Add the constant to `src/metric_names.rs` and use it. If an alert should
 fire, add it to `deploy/alerts.yml`; the test fails if the rule names a metric the
 process does not emit.
@@ -154,11 +160,11 @@ document's map in the same commit.
 These are deliberate and documented rather than hidden. Capacity planning should start
 here.
 
-- **Every control-plane listing is keyset-paginated** — keys (per client), upstreams,
-  routes, control-plane audit, and data audit: `limit` (default 100, max 1000) plus an
-  opaque `cursor`, with the next cursor in the response body. Every sort key is
-  immutable (`id`, `created_at`, `occurred_at`), so inserts, deletes, and even an edit to
-  a route's path prefix cannot move a row across a page boundary.
+- **Every admin listing is keyset-paginated** — keys (per client), upstreams, routes,
+  control-plane audit, data audit, and the run ledger: `limit` (default 100, max 1000)
+  plus an opaque `cursor`, with the next cursor in the response body. Every sort key is
+  immutable (`id`, `created_at`, `occurred_at`, `seq`), so inserts, deletes, and even an
+  edit to a route's path prefix cannot move a row across a page boundary.
 - **Rate limits and breakers are per replica** (ADR 0005). `RATE_LIMIT_REPLICAS` divides
   the local rate budgets for a static fleet, but uneven load still overshoots and an
   autoscaler moves the divisor. A breaker needs N × its threshold before every replica
@@ -175,6 +181,10 @@ here.
 - **Ledger retention deletes whole runs.** A run older than the data-audit retention
   window disappears as a unit, so every retained chain starts at `seq = 1`. The cost is
   explicit: deleting a whole run is indistinguishable from retention.
+- **Run count is caller-controlled.** A caller can choose a fresh `X-Run-Id` and create
+  another `run_state` row and chain; retention and the tenant/user rate limits bound the
+  growth, not a separate table quota. The per-run budget is therefore resettable by the
+  caller (ADR 0007).
 - **The JWKS and exchange caches are per replica.** An IdP outage is absorbed per replica
   and a cold replica re-fetches on first use.
 

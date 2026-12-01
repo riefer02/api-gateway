@@ -36,7 +36,7 @@ Delete anything a linter, test, or type already enforces. No repo tours.
   directly.
 - Reject paths with `routing::is_unsafe_path` before matching. Anything that normalizes
   differently in `url` than in our matcher is an authorization bypass.
-- Postgres is the source of truth for credentials and routes, but never the request
+- Postgres is the source of truth for credentials and routes, but never on the request
   path: compile to memory at boot, swap atomically on version bump. The opt-in per-run
   call ledger is the one exception (ADR 0007); it writes synchronously and fails closed.
 - Admin mutations go through `src/admin`; the CLI is one adapter over that service.
