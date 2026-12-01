@@ -1244,7 +1244,7 @@ mod tests {
         );
         assert!(
             serde_json::from_value::<SequencePolicy>(json!({"max_units": 10})).is_err(),
-            "units are calls, so max_units must not be a second spelling of max_calls"
+            "the separate unit cap is folded into max_calls by migration"
         );
     }
 }

@@ -59,9 +59,10 @@ versions follow [Semantic Versioning](https://semver.org).
 ### Changed
 
 - **The call-ledger sequence policy is smaller before its first release.** The no-op
-  `window` field and the `max_units` alias are gone: the run is the only scope, and units
-  are calls, so `max_calls` is the single limit. Existing route policies are rewritten by
-  migration `20261130130000`; ledger rows written with `rule=max_units` remain readable.
+  `window` field and the separate `max_units` cap are gone: the run is the only scope,
+  and units are calls, so `max_calls` is the single limit. Existing route policies are
+  folded to the effective `min(max_calls, max_units)` by migration `20261130130000`;
+  ledger rows written with `rule=max_units` remain readable.
   The never-emitted `sequence_approval_required` rule was removed. Breaking for a client
   that still sends `window` or `max_units` in a route PUT.
 - **Production fails closed at more edges.** `METRICS_TOKEN` is required in production and

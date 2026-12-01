@@ -256,7 +256,8 @@ api-gateway admin route put mcp \
 
 The run is the only scope, so there is no `window` field. `max_calls` counts allowed
 calls; v1 units are calls, so there is no separate unit limit. Rows written before this
-release may carry `rule=max_units`; it is equivalent to `max_calls`.
+release may carry the legacy `rule=max_units`; the migration folded the effective limit
+(the smaller of `max_calls` and `max_units`) into `max_calls`.
 `max_distinct_tools` and `deny_after` use the run's actual tool membership. A denial
 writes a ledger row with its rule and never reaches the upstream. A partially denied
 JSON-RPC batch forwards only

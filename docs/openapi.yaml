@@ -947,8 +947,9 @@ components:
           type: [string, "null"]
           description: |
             The fixed sequence rule for a denial. `max_units` is a legacy value
-            written by releases that accepted it as an alias for `max_calls`;
-            new policies use `max_calls`.
+            written by releases that accepted a separate unit cap; new policies
+            use `max_calls`, and stored policies were folded to the effective
+            smaller limit by the migration.
           enum:
             - max_calls
             - max_distinct_tools

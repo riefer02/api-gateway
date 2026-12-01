@@ -47,7 +47,7 @@ Add a separate `call_ledger` table. Do not chain `data_audit_events`.
   interpret payloads, so it does not pretend to measure model tokens. There is no
   `max_units` policy field: units are calls, and `max_calls` is the only count limit.
   The unit columns remain evidence, and a row written by a release that accepted
-  the alias may still carry `rule=max_units`. An optional per-tool
+  the separate unit cap may still carry `rule=max_units`. An optional per-tool
   `unit_cost_micros` records an integer cost the operator chooses; `cost_micros`
   and `cumulative_cost_micros` carry it. `request_bytes` is the MCP request body
   size; `response_bytes` is null in v1 because the ledger row is written before

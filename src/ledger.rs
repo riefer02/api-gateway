@@ -2085,6 +2085,7 @@ mod tests {
              );
              INSERT INTO routes (id, tool_policy) VALUES
                  ('both', '{\"mode\":\"allow_list\",\"roles\":{},\"sequence\":{\"window\":\"run\",\"max_calls\":10,\"max_units\":99}}'::jsonb),
+                 ('units-tighter', '{\"mode\":\"allow_list\",\"roles\":{},\"sequence\":{\"window\":\"run\",\"max_calls\":99,\"max_units\":10}}'::jsonb),
                  ('units-only', '{\"mode\":\"allow_list\",\"roles\":{},\"sequence\":{\"window\":\"run\",\"max_units\":7}}'::jsonb),
                  ('clean', '{\"mode\":\"off\",\"roles\":{}}'::jsonb);
              INSERT INTO call_ledger (rule) VALUES
@@ -2125,6 +2126,18 @@ mod tests {
         assert!(
             both["sequence"].get("window").is_none(),
             "run is the only scope, so the field is removed"
+        );
+
+        let units_tighter = read_policy(&mut transaction, "units-tighter").await;
+        assert_eq!(
+            units_tighter["sequence"]["max_calls"], 10,
+            "the effective limit is the smaller of max_calls and max_units"
+        );
+        assert!(
+            units_tighter["sequence"]
+                .get("max_units")
+                .is_none(),
+            "the alias is removed"
         );
 
         let units_only = read_policy(&mut transaction, "units-only").await;
@@ -2226,6 +2239,12 @@ mod tests {
         assert_eq!(
             both["sequence"]["max_units"], 10,
             "down reconstructs the alias from the equivalent max_calls"
+        );
+
+        let units_tighter = read_policy(&mut transaction, "units-tighter").await;
+        assert_eq!(
+            units_tighter["sequence"]["max_units"], 10,
+            "down restores the effective limit for both directions"
         );
 
         transaction
