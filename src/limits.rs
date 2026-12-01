@@ -8,7 +8,7 @@ use crate::config::{LimitsConfig, RateLimitBackend};
 
 /// Upstreams tracked by the in-process registries. The control plane can create
 /// and delete them indefinitely; these maps must not grow with that history.
-const MAX_TRACKED_UPSTREAMS: usize = 4_096;
+pub(crate) const MAX_TRACKED_UPSTREAMS: usize = 4_096;
 
 /// Drops the whole registry when it reaches its cap and the key is new.
 ///
@@ -120,8 +120,15 @@ impl RateLimiter {
             evict_idle(&mut shard.buckets, now);
 
             if shard.buckets.len() >= self.max_buckets_per_shard
-                && let Some(oldest) = shard.buckets.keys().next().cloned()
+                && let Some(oldest) = shard
+                    .buckets
+                    .iter()
+                    .min_by_key(|(_, bucket)| bucket.updated_at)
+                    .map(|(key, _)| key.clone())
             {
+                // Evict the least recently used bucket. An arbitrary key would
+                // let a caller with many source addresses reset a victim's
+                // limit, which is the opposite of a rate limiter.
                 shard.buckets.remove(&oldest);
             }
         }

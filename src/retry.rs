@@ -1,24 +1,32 @@
 use std::{
-    sync::atomic::{AtomicI64, Ordering},
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
     time::Duration,
 };
 
 use axum::http::{Method, StatusCode};
 
 use crate::config::RetryConfig;
+use crate::limits::MAX_TRACKED_UPSTREAMS;
 
 /// One retry costs a full token; a request deposits a fraction of one.
 ///
 /// This is the Envoy-style retry budget: retries are allowed only as a
 /// percentage of the traffic that is actually succeeding, so a total upstream
-/// outage cannot be amplified into a retry storm.
+/// outage cannot be amplified into a retry storm. The budget is per upstream:
+/// a budget shared by every upstream lets one bad dependency starve retries
+/// for the healthy ones, while the breaker next to it is already per upstream.
 const TOKEN: i64 = 1_000;
 const MAX_TOKENS: i64 = 10_000;
 
 pub(crate) struct RetryPolicy {
     pub(crate) max_attempts: u32,
     pub(crate) base_delay: Duration,
-    budget: RetryBudget,
+    budget_ratio: f64,
+    budgets: Mutex<HashMap<String, Arc<RetryBudget>>>,
 }
 
 impl RetryPolicy {
@@ -26,19 +34,40 @@ impl RetryPolicy {
         Self {
             max_attempts: config.max_attempts,
             base_delay: config.base_delay,
-            budget: RetryBudget::new(config.budget_ratio),
+            budget_ratio: config.budget_ratio,
+            budgets: Mutex::new(HashMap::new()),
         }
     }
 
     /// Called once per proxied request, whether or not it is retried.
-    pub(crate) fn deposit(&self) {
-        self.budget.deposit();
+    pub(crate) fn deposit(&self, upstream: &str) {
+        self.budget(upstream).deposit();
     }
 
-    /// Withdraws one retry from the budget. False means "do not retry, serve
-    /// what you have" so the gateway sheds instead of amplifying.
-    pub(crate) fn try_retry(&self) -> bool {
-        self.budget.try_withdraw()
+    /// Withdraws one retry from the upstream's budget. False means "do not
+    /// retry, serve what you have" so the gateway sheds instead of amplifying.
+    pub(crate) fn try_retry(&self, upstream: &str) -> bool {
+        self.budget(upstream).try_withdraw()
+    }
+
+    fn budget(&self, upstream: &str) -> Arc<RetryBudget> {
+        let mut budgets = self
+            .budgets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // The control plane can create upstreams indefinitely; this registry
+        // must not grow with that history. Resetting forgets an outage, which
+        // is the safe direction.
+        if budgets.len() >= MAX_TRACKED_UPSTREAMS && !budgets.contains_key(upstream) {
+            budgets.clear();
+        }
+
+        Arc::clone(
+            budgets
+                .entry(upstream.to_owned())
+                .or_insert_with(|| Arc::new(RetryBudget::new(self.budget_ratio))),
+        )
     }
 
     /// Exponential backoff with full jitter, capped at one second.
@@ -190,14 +219,37 @@ mod tests {
     fn budget_accrues_before_allowing_a_retry() {
         let policy = policy(2, 0.2);
 
-        assert!(!policy.try_retry(), "no traffic yet, no retries");
+        assert!(!policy.try_retry("upstream"), "no traffic yet, no retries");
 
         for _ in 0..5 {
-            policy.deposit();
+            policy.deposit("upstream");
         }
 
-        assert!(policy.try_retry(), "five requests fund one retry");
-        assert!(!policy.try_retry(), "budget spent");
+        assert!(policy.try_retry("upstream"), "five requests fund one retry");
+        assert!(!policy.try_retry("upstream"), "budget spent");
+    }
+
+    #[test]
+    fn one_upstream_cannot_spend_another_upstreams_retry_budget() {
+        let policy = policy(2, 0.2);
+
+        for _ in 0..5 {
+            policy.deposit("a");
+        }
+
+        assert!(policy.try_retry("a"));
+        assert!(!policy.try_retry("a"));
+
+        assert!(
+            !policy.try_retry("b"),
+            "b has not earned a retry, and a's traffic must not fund it"
+        );
+
+        for _ in 0..5 {
+            policy.deposit("b");
+        }
+
+        assert!(policy.try_retry("b"));
     }
 
     #[test]
@@ -205,13 +257,13 @@ mod tests {
         let policy = policy(2, 100.0);
 
         for _ in 0..1_000 {
-            policy.deposit();
+            policy.deposit("upstream");
         }
 
         let mut allowed = 0;
 
         // Bounded loop: a broken budget must fail the assertion, not hang.
-        while allowed < 1_000 && policy.try_retry() {
+        while allowed < 1_000 && policy.try_retry("upstream") {
             allowed += 1;
         }
 

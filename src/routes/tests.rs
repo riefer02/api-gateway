@@ -653,6 +653,114 @@ async fn a_denied_tool_is_a_json_rpc_error_and_an_audit_event() {
 }
 
 #[tokio::test]
+async fn a_non_post_body_is_refused_on_an_enforcing_route() {
+    let upstream = wiremock::MockServer::start().await;
+
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&upstream)
+        .await;
+
+    let policy = crate::mcp::ToolPolicy {
+        mode: crate::mcp::ToolMode::AllowList,
+        roles: std::collections::HashMap::from([("service".to_owned(), vec!["search".to_owned()])]),
+        sequence: None,
+    };
+    let (app, token) = app_with_policy(&upstream.uri(), policy);
+
+    // No Content-Length and no Transfer-Encoding is the HTTP/2 shape: the body
+    // arrives in DATA frames. The policy must see it rather than forward it.
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "delete_all", "arguments": {} }
+    })
+    .to_string();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/swapi")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let requests = upstream
+        .received_requests()
+        .await
+        .expect("recorded requests");
+    assert!(
+        requests.is_empty(),
+        "a body on a non-POST method must never reach the upstream"
+    );
+}
+
+#[tokio::test]
+async fn a_batch_denial_answers_every_request_id() {
+    let upstream = wiremock::MockServer::start().await;
+
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&upstream)
+        .await;
+
+    let policy = crate::mcp::ToolPolicy {
+        mode: crate::mcp::ToolMode::AllowList,
+        roles: std::collections::HashMap::from([("service".to_owned(), vec!["search".to_owned()])]),
+        sequence: None,
+    };
+    let (app, token) = app_with_policy(&upstream.uri(), policy);
+
+    let body = serde_json::json!([
+        {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search"}},
+        {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_all"}}
+    ])
+    .to_string();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/swapi")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("content-length", body.len())
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let responses = body.as_array().expect("batch response");
+    assert_eq!(responses.len(), 2, "every id must get a response");
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[1]["id"], 2);
+
+    let requests = upstream
+        .received_requests()
+        .await
+        .expect("recorded requests");
+    assert!(
+        requests.is_empty(),
+        "a rejected batch must not execute the allowed call alone"
+    );
+}
+
+#[tokio::test]
 async fn tools_list_is_filtered_by_policy() {
     let upstream = wiremock::MockServer::start().await;
 
@@ -1720,6 +1828,9 @@ async fn a_sequence_block_without_a_run_id_is_inert() {
         "without x-run-id the feature is off, not a denial"
     );
 
+    // The data audit is recorded when the streamed body completes.
+    let _ = to_bytes(response.into_body(), 1024).await;
+
     let events = recorder.events();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].detail, serde_json::json!({}));
@@ -1957,6 +2068,9 @@ async fn an_empty_sequence_object_opts_in_with_defaults() {
     assert_eq!(rows[0].seq, 1);
     assert_eq!(rows[0].decision, "allow");
     assert_eq!(rows[0].rule, None);
+
+    // The data audit is recorded when the streamed body completes.
+    let _ = to_bytes(response.into_body(), 1024).await;
 
     let events = recorder.events();
     assert_eq!(events.len(), 1);

@@ -47,9 +47,9 @@ struct AuditRow {
     detail: serde_json::Value,
     prev_hash: String,
     row_hash: String,
-    /// False for rows written before the chain, or by a replica that had not
-    /// been upgraded. Their hash column is irrelevant: they are gaps, and a
-    /// hashed row that claims to be chained must still verify.
+    /// False for rows written before the chain, or by a replica from before the
+    /// `chained` marker. A false row with no hash is a gap; a false row that
+    /// still carries a hash is verified like any other row.
     chained: bool,
 }
 
@@ -103,12 +103,15 @@ pub(super) async fn insert_row(
         .execute(&mut *connection)
         .await?;
 
-    // Link to the last *hashed* row. During a rolling deploy an older binary
-    // may still insert an unchained row; linking to it would restart the chain
-    // at genesis and break verification for everything after it.
+    // Link to the last row that carries a hash, chained or not. During a
+    // rolling deploy a replica from before the `chained` marker may still
+    // insert a hashed row with the marker at its default; its hash is valid
+    // evidence and skipping it would leave the next row pointing at an older
+    // predecessor than the walk expects. A row with no hash at all is skipped:
+    // linking to it would restart the chain at genesis.
     let previous: Option<String> = sqlx::query_scalar(
         "SELECT row_hash FROM audit_events
-         WHERE chained AND row_hash <> ''
+         WHERE row_hash <> ''
          ORDER BY id DESC LIMIT 1",
     )
     .fetch_optional(&mut *connection)
@@ -354,11 +357,18 @@ impl Walk {
     /// Returns false once the chain has broken and the walk should stop.
     fn push(&mut self, row: &AuditRow) -> bool {
         if !row.chained {
-            // Before the chain starts, this is simply history. After it starts,
-            // an unchained row is a break: otherwise clearing the marker on a
-            // suffix would present an edited log as intact, which is the same
-            // attack as blanking the hash with one extra column.
-            if self.expected.is_some() {
+            // Before the chain starts, this is simply history.
+            if self.expected.is_none() {
+                self.report.unchained += 1;
+                return true;
+            }
+
+            // After the chain starts, an unchained row with no hash is
+            // indistinguishable from a row whose hash was blanked, so it is a
+            // break. A row that still carries a hash is a writer from before
+            // the `chained` marker: its content can be verified like any other
+            // row, and the marker itself proves nothing once the hash is gone.
+            if row.row_hash.is_empty() {
                 self.report.broken = Some(ChainBreak {
                     id: row.id,
                     reason: "a row after the chain start is outside the chain".to_owned(),
@@ -367,7 +377,6 @@ impl Walk {
             }
 
             self.report.unchained += 1;
-            return true;
         }
 
         if row.row_hash.is_empty() {
@@ -658,6 +667,34 @@ mod tests {
                 reason: "a row after the chain start is outside the chain".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn a_hashed_legacy_row_between_chained_rows_still_verifies() {
+        // A replica from before the `chained` marker writes a valid hash but
+        // leaves the marker at its default. The next writer links to that hash
+        // (not to an older row), so the walk must verify it rather than call it
+        // tampering.
+        let first = row(
+            1,
+            AUDIT_GENESIS,
+            "tenant.create",
+            serde_json::json!({"a": 1}),
+        );
+        let mut legacy = row(
+            2,
+            &first.row_hash,
+            "legacy.event",
+            serde_json::json!({"b": 2}),
+        );
+        legacy.chained = false;
+        let third = row(3, &legacy.row_hash, "after", serde_json::json!({"c": 3}));
+
+        let report = verify_rows(&[first, legacy, third]);
+
+        assert_eq!(report.verified, 3);
+        assert_eq!(report.unchained, 1);
+        assert_eq!(report.broken, None);
     }
 
     #[test]

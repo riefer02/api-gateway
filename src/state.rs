@@ -23,6 +23,9 @@ const PING_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) struct Readiness {
     state: tokio::sync::Mutex<ReadyState>,
+    /// One probe at a time. A second `/ready` returns the last known value
+    /// immediately instead of queueing behind a hung database ping.
+    probing: tokio::sync::Mutex<()>,
     ttl: Duration,
     /// How long a failed ping is tolerated, normally the credential cache TTL.
     grace: Duration,
@@ -40,15 +43,39 @@ impl Readiness {
                 checked: None,
                 last_ok: None,
             }),
+            probing: tokio::sync::Mutex::new(()),
             ttl,
             grace,
         }
     }
 
     pub(crate) async fn check(&self, pool: &sqlx::PgPool) -> bool {
-        let mut state = self.state.lock().await;
+        let cached = {
+            let state = self.state.lock().await;
+            state.checked
+        };
 
-        if let Some((at, ready)) = state.checked
+        if let Some((at, ready)) = cached
+            && at.elapsed() < self.ttl
+        {
+            return ready;
+        }
+
+        // A probe is already in flight. Answer from the last known value rather
+        // than piling every concurrent health check onto the same mutex.
+        let Ok(_probe) = self.probing.try_lock() else {
+            return cached
+                .map(|(_, ready)| ready)
+                .unwrap_or(false);
+        };
+
+        // Another probe may have completed between the check and the lock.
+        let cached = {
+            let state = self.state.lock().await;
+            state.checked
+        };
+
+        if let Some((at, ready)) = cached
             && at.elapsed() < self.ttl
         {
             return ready;
@@ -63,6 +90,8 @@ impl Readiness {
             .await
             .map(|result| result.is_ok())
             .unwrap_or(false);
+
+        let mut state = self.state.lock().await;
 
         if healthy {
             state.last_ok = Some(now);

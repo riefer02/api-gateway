@@ -12,7 +12,10 @@
 
 use std::{
     collections::HashSet,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -51,7 +54,7 @@ pub(crate) struct OAuth {
     resource_metadata_url: String,
     metadata_path: String,
     metadata: serde_json::Value,
-    jwks: JwksCache,
+    jwks: Arc<JwksCache>,
     require_jwks_for_readiness: bool,
     /// Claims to copy into the audit log. Empty means none.
     audit_claims: Vec<String>,
@@ -120,7 +123,7 @@ impl OAuth {
             resource_metadata_url: metadata_url.to_string(),
             metadata_path: metadata_url.path().to_owned(),
             metadata,
-            jwks: JwksCache::new(&config.jwks_uri, config.jwks_ttl)?,
+            jwks: Arc::new(JwksCache::new(&config.jwks_uri, config.jwks_ttl)?),
             require_jwks_for_readiness: config.require_jwks_for_readiness,
             audit_claims: config.audit_claims.clone(),
         })
@@ -491,6 +494,7 @@ struct JwksCache {
     ttl: Duration,
     state: RwLock<CacheState>,
     refresh: tokio::sync::Mutex<()>,
+    refreshing: AtomicBool,
 }
 
 #[derive(Default)]
@@ -516,31 +520,67 @@ impl JwksCache {
             ttl,
             state: RwLock::new(CacheState::default()),
             refresh: tokio::sync::Mutex::new(()),
+            refreshing: AtomicBool::new(false),
         })
     }
 
-    async fn key(&self, kid: Option<&str>) -> Result<jsonwebtoken::jwk::Jwk, OAuthError> {
+    async fn key(
+        self: &Arc<Self>,
+        kid: Option<&str>,
+    ) -> Result<jsonwebtoken::jwk::Jwk, OAuthError> {
         if let Some(jwk) = self.find(kid) {
             if self.is_fresh() {
                 return Ok(jwk);
             }
 
-            // A stale set is refreshed in the background of this request; a
-            // failure still lets the cached key serve until the cooldown.
-            self.refresh(false).await?;
+            // Serve the cached key and refresh in the background. A stale key
+            // set is still usable; making every concurrent request wait on a
+            // slow issuer turns a JWKS latency event into a gateway outage.
+            self.refresh_in_background();
 
-            return self
-                .find(kid)
-                .ok_or(OAuthError::Invalid);
+            return Ok(jwk);
         }
 
-        // An unknown `kid` usually means the issuer rotated keys. Refresh even
-        // within the TTL, but respect the cooldown so a stream of unknown kids
-        // cannot become a JWKS amplifier.
+        // An unknown `kid` usually means the issuer rotated keys. There is no
+        // cached key to serve, so this one has to wait; the cooldown bounds it.
         self.refresh(true).await?;
 
         self.find(kid)
             .ok_or(OAuthError::Invalid)
+    }
+
+    fn refresh_in_background(self: &Arc<Self>) {
+        if self.is_fresh() || self.recently_attempted() {
+            return;
+        }
+
+        if self
+            .refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let cache = Arc::clone(self);
+
+        tokio::spawn(async move {
+            if let Err(error) = cache.refresh(false).await {
+                tracing::debug!(?error, "background JWKS refresh failed");
+            }
+
+            cache
+                .refreshing
+                .store(false, Ordering::Release);
+        });
+    }
+
+    fn recently_attempted(&self) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_attempt
+            .is_some_and(|at| at.elapsed() < REFRESH_COOLDOWN)
     }
 
     fn has_keys(&self) -> bool {
@@ -820,6 +860,34 @@ IBtZQ7lereVwJCPn4Be5FQ==
             audit_claims: vec!["project_id".to_owned()],
             token_exchange: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_stale_key_is_served_without_waiting_for_the_refresh() {
+        let cache = Arc::new(
+            JwksCache::new("http://127.0.0.1:1/jwks", Duration::from_secs(300)).expect("cache"),
+        );
+
+        {
+            let mut state = cache
+                .state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.keys = Some(Arc::new(jwks()));
+            state.fetched_at = Some(Instant::now() - Duration::from_secs(600));
+        }
+
+        let started = Instant::now();
+        let key = cache
+            .key(Some("test-key"))
+            .await
+            .expect("stale key is still served");
+
+        assert_eq!(key.common.key_id.as_deref(), Some("test-key"));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the request must not wait for the background refresh"
+        );
     }
 
     #[test]

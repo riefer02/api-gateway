@@ -9,6 +9,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -24,6 +25,40 @@ pub(crate) const GENESIS_HASH: [u8; 32] = [0; 32];
 /// Bound on optimistic retries. A lost race is normal under concurrency; an
 /// unbounded loop is a retry storm with no failure mode.
 const MAX_ATTEMPTS: usize = 8;
+
+/// In-process serializers, one per run. A run's writers already contend on the
+/// same `run_state` row; letting them race inside one replica only spends the
+/// optimistic retry budget and turns contention into a denial. The database
+/// CAS remains the cross-replica guard.
+const MAX_RUN_LOCKS: usize = 4_096;
+
+static RUN_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+async fn lock_run(tenant_id: &str, run_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    // NUL cannot occur in either id, so the concatenation is unambiguous.
+    let key = format!("{tenant_id}\0{run_id}");
+
+    let lock = {
+        let mut locks = RUN_LOCKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if locks.len() >= MAX_RUN_LOCKS && !locks.contains_key(&key) {
+            // Clearing a lock map is safe: any guard already handed out keeps
+            // its own Arc, and the database CAS still serialises the writers.
+            locks.clear();
+        }
+
+        Arc::clone(
+            locks
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+
+    lock.lock_owned().await
+}
 
 const VERIFY_PAGE: i64 = 512;
 const PRUNE_BATCH: i64 = 100;
@@ -218,6 +253,10 @@ pub(crate) async fn record_calls(
     if calls.is_empty() {
         return Ok(Vec::new());
     }
+
+    // One writer per run inside this replica. Requests for different runs
+    // never wait for each other.
+    let _run = lock_run(&context.tenant_id, &context.run_id).await;
 
     for attempt in 0..MAX_ATTEMPTS {
         match try_record(pool, policy, context, calls).await {
@@ -942,34 +981,59 @@ pub(crate) async fn verify_tenant(
     pool: &PgPool,
     tenant_id: &str,
 ) -> Result<TenantLedgerReport, LedgerError> {
-    let runs: Vec<String> =
-        sqlx::query_scalar("SELECT run_id FROM run_state WHERE tenant_id = $1 ORDER BY run_id")
-            .bind(tenant_id)
-            .fetch_all(pool)
-            .await
-            .map_err(LedgerError::Store)?;
+    const RUN_PAGE: i64 = 512;
 
     let mut report = TenantLedgerReport {
-        runs: runs.len(),
+        runs: 0,
         verified: 0,
         skipped: 0,
         broken: None,
     };
+    let mut after: Option<String> = None;
 
-    for run_id in runs {
-        match verify_run(pool, tenant_id, &run_id).await {
-            Ok(run) => {
-                report.verified += run.verified;
+    loop {
+        let runs: Vec<String> = sqlx::query_scalar(
+            "SELECT run_id FROM run_state
+             WHERE tenant_id = $1
+               AND ($2::text IS NULL OR run_id > $2)
+             ORDER BY run_id
+             LIMIT $3",
+        )
+        .bind(tenant_id)
+        .bind(after.as_deref())
+        .bind(RUN_PAGE)
+        .fetch_all(pool)
+        .await
+        .map_err(LedgerError::Store)?;
 
-                if let Some(broken) = run.broken {
-                    report.broken = Some(broken);
-                    break;
+        if runs.is_empty() {
+            break;
+        }
+
+        report.runs += runs.len();
+        let page_len = runs.len();
+        after = runs.last().cloned();
+
+        for run_id in runs {
+            match verify_run(pool, tenant_id, &run_id).await {
+                Ok(run) => {
+                    report.verified += run.verified;
+
+                    if let Some(broken) = run.broken {
+                        report.broken = Some(broken);
+                        return Ok(report);
+                    }
                 }
+                // Whole-run retention can delete a run between the listing and
+                // the walk. That is not a break; the deletion is the retention
+                // unit.
+                Err(LedgerError::NotFound(_)) => report.skipped += 1,
+                Err(error) => return Err(error),
             }
-            // Whole-run retention can delete a run between the listing and the
-            // walk. That is not a break; the deletion is the retention unit.
-            Err(LedgerError::NotFound(_)) => report.skipped += 1,
-            Err(error) => return Err(error),
+        }
+
+        if page_len < RUN_PAGE as usize {
+            break;
         }
     }
 
@@ -1340,6 +1404,40 @@ mod tests {
 
             assert_eq!(seqs, (1..=8).collect::<Vec<_>>());
         }
+
+        cleanup(&pool, &tenant).await;
+    }
+
+    #[tokio::test]
+    async fn many_writers_to_one_run_are_serialized_rather_than_denied() {
+        let Some(pool) = crate::testing::pg_pool_with_max(16).await else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+
+        let tenant = crate::testing::unique("ledger-one-run");
+        let run_id = crate::testing::unique("run");
+        let policy = SequencePolicy::default();
+        let context = context(&tenant, &run_id);
+        let calls = [call("search")];
+
+        let mut futures = Vec::new();
+
+        for _ in 0..24 {
+            futures.push(record_calls(&pool, &policy, &context, &calls));
+        }
+
+        for result in futures_util::future::join_all(futures).await {
+            result.expect("a same-run writer must not exhaust the retry budget");
+        }
+
+        let report = verify_run(&pool, &tenant, &run_id)
+            .await
+            .expect("verify");
+        assert_eq!(report.verified, 24);
+        assert_eq!(report.first_seq, Some(1));
+        assert_eq!(report.last_seq, Some(24));
+        assert_eq!(report.broken, None);
 
         cleanup(&pool, &tenant).await;
     }

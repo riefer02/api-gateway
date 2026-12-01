@@ -125,7 +125,7 @@ pub(crate) async fn forward(
     ));
     let mut breaker = BreakerGuard::new(breakers, upstream_id);
 
-    retry.deposit();
+    retry.deposit(upstream_id);
 
     let mut body = Some(body);
     let mut attempt = 1;
@@ -163,7 +163,7 @@ pub(crate) async fn forward(
                     && replayable
                     && RetryPolicy::should_retry_status(status)
                 {
-                    if retry.try_retry() {
+                    if retry.try_retry(upstream_id) {
                         record_retry(upstream_id, "status", attempt);
                         tokio::time::sleep(retry.delay(attempt)).await;
                         attempt += 1;
@@ -196,7 +196,11 @@ pub(crate) async fn forward(
             Ok(Err(error)) => {
                 let transient = error.is_timeout() || error.is_connect();
 
-                if attempt < retry.max_attempts && replayable && transient && retry.try_retry() {
+                if attempt < retry.max_attempts
+                    && replayable
+                    && transient
+                    && retry.try_retry(upstream_id)
+                {
                     record_retry(upstream_id, "transport", attempt);
                     tokio::time::sleep(retry.delay(attempt)).await;
                     attempt += 1;
@@ -208,7 +212,7 @@ pub(crate) async fn forward(
                 return Err(upstream_error(error));
             }
             Err(_) => {
-                if attempt < retry.max_attempts && replayable && retry.try_retry() {
+                if attempt < retry.max_attempts && replayable && retry.try_retry(upstream_id) {
                     record_retry(upstream_id, "timeout", attempt);
                     tokio::time::sleep(retry.delay(attempt)).await;
                     attempt += 1;
@@ -409,6 +413,12 @@ async fn into_gateway_response(
             headers.remove(header::CONTENT_LENGTH);
             headers.remove(header::TRANSFER_ENCODING);
             headers.remove(header::CONTENT_ENCODING);
+            // A filtered or merged body is produced for one caller. The
+            // upstream's public cache directives and validators describe the
+            // unfiltered body, so keeping them would let a shared cache replay
+            // one caller's tool catalogue to another and revalidate with a
+            // validator that no longer matches.
+            make_response_private(&mut headers);
             if let Ok(value) = HeaderValue::from_str(&body.len().to_string()) {
                 headers.insert(header::CONTENT_LENGTH, value);
             }
@@ -434,6 +444,21 @@ fn is_json(content_type: Option<&HeaderValue>) -> bool {
     content_type
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("application/json") || value.contains("+json"))
+}
+
+/// The gateway rewrote a per-caller artifact. Strip the upstream's shared-cache
+/// directives and content validators; add `Authorization` to `Vary` so a cache
+/// that does honour it keys on the credential.
+fn make_response_private(headers: &mut HeaderMap) {
+    headers.remove(header::CACHE_CONTROL);
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.remove(header::ETAG);
+    headers.remove(header::LAST_MODIFIED);
+    headers.remove("content-md5");
+    headers.append(header::VARY, HeaderValue::from_static("authorization"));
 }
 
 async fn read_bounded(
@@ -1118,6 +1143,34 @@ mod tests {
             "application/json, text/event-stream"
         );
         assert!(!headers.contains_key(header::AUTHORIZATION));
+    }
+
+    #[test]
+    fn a_rewritten_body_is_not_cacheable_by_a_shared_cache() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=600"),
+        );
+        headers.insert(header::ETAG, HeaderValue::from_static("\"v1\""));
+        headers.insert(
+            header::LAST_MODIFIED,
+            HeaderValue::from_static("Wed, 21 Oct 2026 07:28:00 GMT"),
+        );
+        headers.insert("content-md5", HeaderValue::from_static("abc"));
+
+        make_response_private(&mut headers);
+
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .unwrap(),
+            "private, no-store"
+        );
+        assert!(!headers.contains_key(header::ETAG));
+        assert!(!headers.contains_key(header::LAST_MODIFIED));
+        assert!(!headers.contains_key("content-md5"));
+        assert_eq!(headers.get(header::VARY).unwrap(), "authorization");
     }
 
     #[test]

@@ -34,8 +34,29 @@ pub(crate) async fn dispatch(State(state): State<AppState>, request: Request) ->
         Err(error) => error.into_response(),
     };
 
-    if let Some(event) = audit.finish(response.status().as_u16(), started.elapsed()) {
-        state.audit.record(event);
+    let status = response.status().as_u16();
+
+    if response
+        .body()
+        .size_hint()
+        .exact()
+        .is_some()
+    {
+        if let Some(event) = audit.finish(status, started.elapsed()) {
+            state.audit.record(event);
+        }
+    } else if let Some(event) = audit.finish(status, started.elapsed()) {
+        // The status line is not the call. Finish the audit when the body
+        // reaches EOF, fails, or is dropped, so a stream that dies after its
+        // headers is not recorded as an allowed success.
+        let (parts, body) = response.into_parts();
+        let stream = crate::audit::CompletionAudit::new(
+            body.into_data_stream(),
+            event,
+            Arc::clone(&state.audit),
+            started,
+        );
+        response = Response::from_parts(parts, Body::from_stream(stream));
     }
 
     // Rate-limit headers belong on failures too, but never overwrite the ones a
@@ -312,24 +333,23 @@ async fn apply_tool_policy(
 
     // Only POST carries JSON-RPC messages. A legacy GET is the server-to-client
     // event stream and a DELETE terminates a session; neither should carry a
-    // body. A body on another method would otherwise bypass policy parsing.
+    // body. Buffer first, without trusting `Content-Length`: HTTP/2 carries a
+    // body in DATA frames with neither that header nor `Transfer-Encoding`, so
+    // a header-only check would forward an unparsed body and bypass the policy.
     if request.method() != axum::http::Method::POST {
+        let request = limit_undeclared_body(request, state.body_limit).await?;
         let has_body = request
             .headers()
             .get(header::CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok())
-            .is_some_and(|length| length > 0)
-            || request
-                .headers()
-                .contains_key(header::TRANSFER_ENCODING);
+            .is_some_and(|length| length > 0);
 
         if has_body {
             audit.deny();
             return Ok(header_mismatch("MCP request bodies must use POST"));
         }
 
-        let request = limit_undeclared_body(request, state.body_limit).await?;
         return Ok(PolicyOutcome::Forward(request, None, None));
     }
 
@@ -584,19 +604,28 @@ async fn apply_tool_policy(
 
             // A protocol error, not a transport failure: the client gets a
             // JSON-RPC body it can show the model.
+            let message = mcp::McpError::InvalidArguments {
+                tool: tool.clone(),
+                id: None,
+                reason,
+            }
+            .message();
+            // The whole batch is rejected, so every request id in it needs a
+            // response. Otherwise a client waits forever for the calls that
+            // were never executed.
+            let body = batch_rejection_body(
+                &bytes,
+                id.as_ref(),
+                &message,
+                &format!("batch rejected: tool `{tool}` has invalid arguments"),
+                -32602,
+            )
+            .unwrap_or_else(|| mcp::rpc_error_body(-32602, id, &message));
+
             let response = (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "application/json")],
-                Body::from(mcp::rpc_error_body(
-                    -32602,
-                    id,
-                    &mcp::McpError::InvalidArguments {
-                        tool,
-                        id: None,
-                        reason,
-                    }
-                    .message(),
-                )),
+                Body::from(body),
             )
                 .into_response();
 
@@ -609,14 +638,20 @@ async fn apply_tool_policy(
                 .increment(1);
             count_tool_call(identity, &tool, "deny", false);
 
-            let body = mcp::denial_body(
-                id,
-                &mcp::McpError::Denied {
-                    tool: tool.clone(),
-                    id: None,
-                }
-                .message(),
-            );
+            let message = mcp::McpError::Denied {
+                tool: tool.clone(),
+                id: None,
+            }
+            .message();
+            let body = batch_rejection_body(
+                &bytes,
+                id.as_ref(),
+                &message,
+                &format!("batch rejected because tool `{tool}` is not permitted"),
+                -32000,
+            )
+            .unwrap_or_else(|| mcp::denial_body(id, &message));
+
             let response = (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "application/json")],
@@ -701,6 +736,42 @@ fn header_mismatch(message: &str) -> PolicyOutcome {
         .into_response();
 
     PolicyOutcome::Deny(response)
+}
+
+/// A batch-wide rejection must answer every request id, not only the call that
+/// triggered it. Returns `None` for a single request or an unparseable body,
+/// where the caller already has the right single-error body.
+fn batch_rejection_body(
+    body: &[u8],
+    rejected_id: Option<&serde_json::Value>,
+    rejected_message: &str,
+    other_message: &str,
+    code: i64,
+) -> Option<Vec<u8>> {
+    let is_batch = body
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| *byte == b'[');
+    let ids = mcp::request_ids(body)?;
+
+    if !is_batch || ids.is_empty() {
+        return None;
+    }
+
+    let responses: Vec<serde_json::Value> = ids
+        .into_iter()
+        .map(|id| {
+            let message = if Some(&id) == rejected_id {
+                rejected_message
+            } else {
+                other_message
+            };
+
+            mcp::rpc_error_value(code, Some(id), message)
+        })
+        .collect();
+
+    serde_json::to_vec(&serde_json::Value::Array(responses)).ok()
 }
 
 /// A denial response for one call or a whole batch. HTTP 200 is deliberate:

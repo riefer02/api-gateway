@@ -5,8 +5,10 @@
 //! latency. `detail` carries identifiers and decisions only — never payloads,
 //! tokens, or verifier material.
 
-use std::{sync::Arc, time::Duration};
+use std::{pin::Pin, sync::Arc, task::Poll, time::Duration};
 
+use axum::body::{BodyDataStream, Bytes};
+use futures_core::Stream;
 use sqlx::{PgPool, QueryBuilder};
 use tokio::sync::mpsc;
 
@@ -187,6 +189,89 @@ impl AuditSink for ChannelAudit {
         if self.sender.try_send(event).is_err() {
             metrics::counter!(crate::metric_names::DATA_AUDIT_DROPPED_TOTAL).increment(1);
         }
+    }
+}
+
+/// Records the audit event when the response body finishes, not when its
+/// headers arrive. A streamed response can still fail (idle timeout, cap,
+/// upstream reset) after a successful status line; recording at header time
+/// would call that call an allowed success.
+pub(crate) struct CompletionAudit {
+    inner: Pin<Box<BodyDataStream>>,
+    event: Option<DataAuditEvent>,
+    sink: Arc<dyn AuditSink>,
+    started: std::time::Instant,
+}
+
+impl CompletionAudit {
+    pub(crate) fn new(
+        inner: BodyDataStream,
+        event: DataAuditEvent,
+        sink: Arc<dyn AuditSink>,
+        started: std::time::Instant,
+    ) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            event: Some(event),
+            sink,
+            started,
+        }
+    }
+
+    fn finish(&mut self, stream_error: bool, incomplete: bool) {
+        let Some(mut event) = self.event.take() else {
+            return;
+        };
+
+        if stream_error {
+            event.decision = "deny";
+
+            if let Some(detail) = event.detail.as_object_mut() {
+                detail.insert("stream_error".to_owned(), serde_json::Value::Bool(true));
+            }
+        } else if incomplete && let Some(detail) = event.detail.as_object_mut() {
+            // A client that stops reading is not an upstream failure. Mark the
+            // body incomplete without turning a normal SSE disconnect into a
+            // denial.
+            detail.insert("incomplete".to_owned(), serde_json::Value::Bool(true));
+        }
+
+        event.occurred_at = time::OffsetDateTime::now_utc();
+        event.latency_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.sink.record(event);
+    }
+}
+
+impl Stream for CompletionAudit {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+
+        match this.inner.as_mut().poll_next(context) {
+            Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(chunk))),
+            Poll::Ready(Some(Err(error))) => {
+                this.finish(true, false);
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                this.finish(false, false);
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for CompletionAudit {
+    fn drop(&mut self) {
+        // The client went away, or the connection was cancelled, before the
+        // body finished. Record the incomplete body; a plain disconnect is not
+        // an upstream failure.
+        self.finish(false, true);
     }
 }
 
@@ -482,6 +567,32 @@ mod tests {
             .expect("event");
 
         assert_eq!(event.detail, serde_json::json!({}));
+    }
+
+    #[tokio::test]
+    async fn a_stream_error_finishes_the_audit_as_a_denial() {
+        use futures_util::StreamExt as _;
+
+        let recorder = Arc::new(crate::testing::RecordingAudit::default());
+        let sink: Arc<dyn AuditSink> = recorder.clone();
+        let body = axum::body::Body::from_stream(futures_util::stream::once(async {
+            Err::<Bytes, axum::Error>(axum::Error::new(std::io::Error::other("boom")))
+        }));
+
+        let mut stream = CompletionAudit::new(
+            body.into_data_stream(),
+            event(),
+            sink,
+            std::time::Instant::now(),
+        );
+
+        assert!(stream.next().await.is_some());
+        drop(stream);
+
+        let events = recorder.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].decision, "deny");
+        assert_eq!(events[0].detail["stream_error"], true);
     }
 
     fn event() -> DataAuditEvent {
