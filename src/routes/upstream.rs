@@ -333,24 +333,32 @@ async fn apply_tool_policy(
 
     // Only POST carries JSON-RPC messages. A legacy GET is the server-to-client
     // event stream and a DELETE terminates a session; neither should carry a
-    // body. Buffer first, without trusting `Content-Length`: HTTP/2 carries a
-    // body in DATA frames with neither that header nor `Transfer-Encoding`, so
-    // a header-only check would forward an unparsed body and bypass the policy.
+    // body. Buffer unconditionally instead of trusting `Content-Length`:
+    // HTTP/2 carries a body in DATA frames with neither that header nor
+    // `Transfer-Encoding`, so a header-only check would forward an unparsed
+    // body and bypass the policy.
     if request.method() != axum::http::Method::POST {
-        let request = limit_undeclared_body(request, state.body_limit).await?;
-        let has_body = request
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .is_some_and(|length| length > 0);
+        let (mut parts, body) = request.into_parts();
+        let bytes = axum::body::to_bytes(body, state.body_limit)
+            .await
+            .map_err(|_| AppError::PayloadTooLarge)?;
 
-        if has_body {
+        if !bytes.is_empty() {
             audit.deny();
             return Ok(header_mismatch("MCP request bodies must use POST"));
         }
 
-        return Ok(PolicyOutcome::Forward(request, None, None));
+        if let Ok(length) = HeaderValue::from_str(&bytes.len().to_string()) {
+            parts
+                .headers
+                .insert(header::CONTENT_LENGTH, length);
+        }
+
+        return Ok(PolicyOutcome::Forward(
+            Request::from_parts(parts, Body::from(bytes)),
+            None,
+            None,
+        ));
     }
 
     // Built once per request and shared into the response path; the set is
