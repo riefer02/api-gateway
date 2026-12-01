@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use thiserror::Error;
 use time::OffsetDateTime;
 
-use super::{ApiKeyId, ClientId, Credential, SecretVerifier};
+use super::{AccountStatus, ApiKeyId, ClientId, Credential, SecretVerifier};
 
 pub(crate) mod postgres;
 
@@ -76,6 +76,16 @@ pub(crate) struct KeyPage {
 #[async_trait]
 pub(crate) trait ApiKeyStore: Send + Sync {
     async fn find_by_key_id(&self, key_id: &ApiKeyId) -> Result<Option<Credential>, StoreError>;
+
+    /// The control-plane status of an account, for auth methods that do not
+    /// carry a credential row. An unknown account is `Active`: OAuth tenants
+    /// may be asserted by the IdP before an operator creates a row, and the
+    /// gateway must not invent a denial for them.
+    async fn account_status(
+        &self,
+        tenant_id: &str,
+        client_id: &str,
+    ) -> Result<AccountStatus, StoreError>;
 
     /// Summary rows for one client, newest first, at most `page.limit` of them.
     async fn list_for_client(
@@ -195,6 +205,26 @@ mod memory {
             self.insert_locked(&mut records, key, client_status, tenant_status)
         }
 
+        /// Test-only: flip the status of every stored credential. Stands in
+        /// for the control-plane `PATCH /v1/tenants|clients/{id}` path.
+        pub(crate) fn set_statuses(
+            &self,
+            tenant_status: AccountStatus,
+            client_status: AccountStatus,
+        ) -> Result<(), StoreError> {
+            let mut records = self
+                .records
+                .write()
+                .map_err(|_| StoreError::Unavailable)?;
+
+            for stored in records.values_mut() {
+                stored.credential.tenant.status = tenant_status;
+                stored.credential.client.status = client_status;
+            }
+
+            Ok(())
+        }
+
         fn insert_locked(
             &self,
             records: &mut HashMap<ApiKeyId, StoredKey>,
@@ -251,6 +281,34 @@ mod memory {
             Ok(records
                 .get(key_id)
                 .map(|stored| stored.credential.clone()))
+        }
+
+        async fn account_status(
+            &self,
+            tenant_id: &str,
+            client_id: &str,
+        ) -> Result<AccountStatus, StoreError> {
+            let records = self
+                .records
+                .read()
+                .map_err(|_| StoreError::Unavailable)?;
+
+            let tenant_status = records
+                .values()
+                .find(|stored| stored.credential.tenant.id.as_str() == tenant_id)
+                .map(|stored| stored.credential.tenant.status);
+            let client_status = records
+                .values()
+                .find(|stored| stored.credential.client.id.as_str() == client_id)
+                .map(|stored| stored.credential.client.status);
+
+            if tenant_status == Some(AccountStatus::Suspended)
+                || client_status == Some(AccountStatus::Suspended)
+            {
+                Ok(AccountStatus::Suspended)
+            } else {
+                Ok(AccountStatus::Active)
+            }
         }
 
         async fn list_for_client(

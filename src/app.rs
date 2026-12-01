@@ -1,6 +1,6 @@
 use axum::{Router, body::Body, http::Request, http::header, response::IntoResponse};
-use opentelemetry::{global, trace::TraceContextExt};
-use std::{collections::HashSet, sync::Arc, time::Instant};
+use opentelemetry::{Context, global, trace::TraceContextExt};
+use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Instant};
 use tower::ServiceBuilder;
 use tower_http::{
     catch_panic::CatchPanicLayer,
@@ -21,10 +21,23 @@ use crate::{request_context, state};
 /// the request id must exist before anything logs, the deadline must cover
 /// body reads, and panics must become responses instead of dropped sockets.
 pub fn build_app(config: &Config, state: state::AppState) -> Router {
-    let trace_layer = TraceLayer::new_for_http().make_span_with(|request: &Request<Body>| {
-        let parent_context = global::get_text_map_propagator(|propagator| {
-            propagator.extract(&opentelemetry_http::HeaderExtractor(request.headers()))
-        });
+    // A trace context is parentage. A caller that is not a trusted proxy would
+    // otherwise choose the trace it appears in; the proxy strips the same
+    // headers on the way out for the same reason.
+    let trusted_proxies = Arc::clone(&state.trusted_proxies);
+    let trace_layer = TraceLayer::new_for_http().make_span_with(move |request: &Request<Body>| {
+        let from_trusted_peer = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .is_some_and(|connect| trusted_proxies.contains(connect.0.ip()));
+
+        let parent_context = if from_trusted_peer {
+            global::get_text_map_propagator(|propagator| {
+                propagator.extract(&opentelemetry_http::HeaderExtractor(request.headers()))
+            })
+        } else {
+            Context::new()
+        };
 
         let request_id = request
             .headers()

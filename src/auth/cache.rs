@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::auth::store::{ApiKeyStore, AuditIntent, KeyPage, KeySummary, NewApiKey, StoreError};
-use crate::auth::{ApiKeyId, ClientId, Credential};
+use crate::auth::{AccountStatus, ApiKeyId, ClientId, Credential};
 
 /// Postgres channel used to tell every replica that a key was revoked.
 pub(crate) const REVOCATION_CHANNEL: &str = "api_key_revoked";
@@ -161,6 +161,11 @@ pub(crate) struct CachedApiKeyStore {
     /// Unknown keys are cached briefly so credential scanners cannot turn every
     /// request into a database round trip.
     negative: TtlCache<ApiKeyId, ()>,
+    /// Per-account status, for OAuth callers that have no credential row.
+    /// Keyed by `(tenant_id, client_id)`; unknown accounts are cached as active
+    /// for the same TTL because the IdP may assert them before the operator
+    /// creates a control-plane row.
+    status: TtlCache<(String, String), AccountStatus>,
     /// Recently revoked ids. A lookup that raced a *local* revoke must not
     /// re-cache the pre-revocation row. Remote notifications are only hints:
     /// tombstoning them would let any database role deny a known key id for
@@ -181,6 +186,7 @@ impl CachedApiKeyStore {
             inner,
             cache: TtlCache::with_capacity(ttl, 262_144),
             negative: TtlCache::with_capacity(NEGATIVE_TTL, 4_096),
+            status: TtlCache::with_capacity(ttl, 4_096),
             tombstones: TtlCache::with_capacity(tombstone_ttl, 4_096),
             generation: AtomicU64::new(0),
         }
@@ -249,6 +255,31 @@ impl ApiKeyStore for CachedApiKeyStore {
         Ok(credential)
     }
 
+    async fn account_status(
+        &self,
+        tenant_id: &str,
+        client_id: &str,
+    ) -> Result<AccountStatus, StoreError> {
+        let key = (tenant_id.to_owned(), client_id.to_owned());
+
+        if let Some(status) = self.status.get(&key) {
+            return Ok(status);
+        }
+
+        let generation = self.generation.load(Ordering::Acquire);
+        let status = self
+            .inner
+            .account_status(tenant_id, client_id)
+            .await?;
+
+        // A status change that landed while the read was in flight must win.
+        if self.generation.load(Ordering::Acquire) == generation {
+            self.status.insert(key, status);
+        }
+
+        Ok(status)
+    }
+
     #[cfg(test)]
     async fn revoke_by_key_id(&self, key_id: &ApiKeyId) -> Result<bool, StoreError> {
         // Invalidate first: a failed revoke is retried by the caller, and a
@@ -313,6 +344,7 @@ impl ApiKeyStore for CachedApiKeyStore {
             .fetch_add(1, Ordering::AcqRel);
         self.cache.clear();
         self.negative.clear();
+        self.status.clear();
     }
 
     fn invalidate_account(&self, tenant_id: Option<&str>, client_id: Option<&str>) {
@@ -330,6 +362,12 @@ impl ApiKeyStore for CachedApiKeyStore {
 
             true
         });
+
+        self.status
+            .retain(|(tenant, client), _| {
+                !tenant_id.is_some_and(|wanted| tenant == wanted)
+                    && !client_id.is_some_and(|wanted| client == wanted)
+            });
 
         // Negative entries carry only a key id, so they cannot be attributed
         // to an account. Clearing them costs a bounded re-read for scanners.
@@ -586,6 +624,52 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "insert clears the negative entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn account_status_is_cached_until_the_account_is_invalidated() {
+        let inner = Arc::new(crate::auth::store::InMemoryApiKeyStore::default());
+        let cached = CachedApiKeyStore::new(
+            Arc::clone(&inner) as Arc<dyn ApiKeyStore>,
+            Duration::from_secs(60),
+        );
+
+        inner
+            .insert_key(key("k1"))
+            .await
+            .expect("insert");
+
+        assert_eq!(
+            cached
+                .account_status("tenant-in-memory", "client")
+                .await
+                .expect("status"),
+            AccountStatus::Active
+        );
+
+        inner
+            .set_statuses(AccountStatus::Suspended, AccountStatus::Active)
+            .expect("suspend");
+
+        assert_eq!(
+            cached
+                .account_status("tenant-in-memory", "client")
+                .await
+                .expect("cached status"),
+            AccountStatus::Active,
+            "a cached status must not hit the store again"
+        );
+
+        cached.invalidate_account(Some("tenant-in-memory"), None);
+
+        assert_eq!(
+            cached
+                .account_status("tenant-in-memory", "client")
+                .await
+                .expect("reloaded status"),
+            AccountStatus::Suspended,
+            "invalidation must expose the suspension immediately"
         );
     }
 

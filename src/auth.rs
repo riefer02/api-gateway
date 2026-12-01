@@ -229,6 +229,40 @@ fn is_expired(key: &ApiKeyRecord) -> bool {
         .is_some_and(|expires_at| expires_at <= OffsetDateTime::now_utc())
 }
 
+/// A suspended tenant or client is a control-plane decision that must apply to
+/// every auth method, not only to API keys. The lookup is cached by the store,
+/// so this is a memory check on the request path after the first use.
+async fn reject_suspended_account(
+    store: &dyn store::ApiKeyStore,
+    tenant_id: &str,
+    client_id: &str,
+) -> Result<(), AppError> {
+    match store
+        .account_status(tenant_id, client_id)
+        .await
+    {
+        Ok(AccountStatus::Active) => Ok(()),
+        Ok(AccountStatus::Suspended) => {
+            metrics::counter!(
+                crate::metric_names::AUTH_FAILURES_TOTAL,
+                "reason" => "account_suspended",
+            )
+            .increment(1);
+
+            Err(AppError::Forbidden)
+        }
+        Err(_) => {
+            metrics::counter!(
+                crate::metric_names::AUTH_FAILURES_TOTAL,
+                "reason" => "store_unavailable",
+            )
+            .increment(1);
+
+            Err(AppError::ServiceUnavailable)
+        }
+    }
+}
+
 /// The three things authentication needs.
 ///
 /// Deliberately not `AppState`: taking the composition root made `auth` depend
@@ -304,6 +338,16 @@ pub(crate) async fn authenticate(
             subject_token: Some(crate::config::SecretString::new(token.to_owned())),
             asserted: identity.asserted,
         };
+
+        // OAuth carries no credential row, so the account status embedded in an
+        // API-key lookup is not available. Check it explicitly; otherwise
+        // `tenant suspend` would be a no-op for every OAuth caller.
+        reject_suspended_account(
+            store,
+            principal.tenant_id.as_str(),
+            principal.client_id.as_str(),
+        )
+        .await?;
 
         record_identity(&principal);
         return Ok(principal);
@@ -562,6 +606,32 @@ mod tests {
 
         headers.insert(header::AUTHORIZATION, "Bearer two tokens".parse().unwrap());
         assert_eq!(bearer_token(&headers), None);
+    }
+
+    #[tokio::test]
+    async fn a_suspended_account_is_rejected_without_a_credential_row() {
+        let store = store_with_scopes(&[]);
+
+        assert!(
+            reject_suspended_account(&store, "tenant-in-memory", "client-test")
+                .await
+                .is_ok(),
+            "an active account authenticates"
+        );
+
+        store
+            .set_statuses(AccountStatus::Suspended, AccountStatus::Active)
+            .expect("suspend tenant");
+
+        let result = reject_suspended_account(&store, "tenant-in-memory", "client-test").await;
+        assert!(matches!(result, Err(AppError::Forbidden)));
+
+        store
+            .set_statuses(AccountStatus::Active, AccountStatus::Suspended)
+            .expect("suspend client");
+
+        let result = reject_suspended_account(&store, "tenant-in-memory", "client-test").await;
+        assert!(matches!(result, Err(AppError::Forbidden)));
     }
 
     #[test]

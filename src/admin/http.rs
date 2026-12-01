@@ -224,6 +224,7 @@ async fn healthz() -> StatusCode {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateTenant {
     id: String,
 }
@@ -244,6 +245,7 @@ async fn create_tenant(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateClient {
     id: String,
     tenant_id: String,
@@ -419,6 +421,7 @@ async fn patch_client(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateKey {
     client_id: String,
     #[serde(default)]
@@ -451,6 +454,16 @@ async fn create_key(
     ApiJson(body): ApiJson<CreateKey>,
 ) -> Result<(StatusCode, Json<KeyView>), AppError> {
     actor.require(AdminScope::KeysWrite)?;
+
+    if body
+        .expires_in_days
+        .is_some_and(|days| !(1..=crate::admin::MAX_KEY_EXPIRY_DAYS).contains(&days))
+    {
+        return Err(AppError::bad_request(format!(
+            "expires_in_days must be between 1 and {}",
+            crate::admin::MAX_KEY_EXPIRY_DAYS
+        )));
+    }
 
     let expires_at = match body.expires_in_days {
         Some(days) => Some(
@@ -612,11 +625,16 @@ async fn list_upstreams(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PutUpstream {
     base_url: String,
+    /// Omitted keeps the stored value; 10000 when creating.
     timeout_ms: Option<u32>,
-    audience: Option<String>,
-    exchange_scope: Option<String>,
+    /// Omitted keeps the stored value; `null` clears it. Clearing this stops
+    /// the gateway from exchanging a token, so omit it when editing other
+    /// fields rather than sending a partial object without it.
+    audience: Option<Option<String>>,
+    exchange_scope: Option<Option<String>>,
 }
 
 async fn put_upstream(
@@ -629,13 +647,13 @@ async fn put_upstream(
 
     state
         .service
-        .put_upstream(
+        .update_upstream(
             &actor,
             &id,
             &body.base_url,
-            body.timeout_ms.unwrap_or(10_000),
-            body.audience.as_deref(),
-            body.exchange_scope.as_deref(),
+            body.timeout_ms,
+            body.audience,
+            body.exchange_scope,
         )
         .await?;
 
@@ -692,6 +710,7 @@ async fn list_routes(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PutRoute {
     path_prefix: String,
     #[serde(default)]

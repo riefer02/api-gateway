@@ -197,6 +197,10 @@ pub(crate) const DEFAULT_PAGE_SIZE: u32 = 100;
 /// Largest page a caller may ask for. Bounds the work one request can cause.
 pub(crate) const MAX_PAGE_SIZE: u32 = 1_000;
 
+/// Ten years. Also keeps `time::Duration::days` away from an overflow panic
+/// when an operator supplies a hostile or fat-fingered expiry.
+pub(crate) const MAX_KEY_EXPIRY_DAYS: i64 = 3_650;
+
 /// One page of a control-plane listing.
 #[derive(Debug)]
 pub(crate) struct Page<T> {
@@ -531,6 +535,15 @@ fn validate_id(entity: &'static str, id: &str) -> Result<(), AdminError> {
     if id.trim().is_empty() {
         return Err(AdminError::Invalid(format!(
             "{entity} id must not be blank"
+        )));
+    }
+
+    // Ids become audit subjects, ledger columns, metric labels, and URL path
+    // segments. Bound them to the widest CHECK in the schema and keep control
+    // characters out so a log line is still one line.
+    if id.len() > 128 || id.chars().any(char::is_control) {
+        return Err(AdminError::Invalid(format!(
+            "{entity} id must be 1-128 characters without control characters"
         )));
     }
 

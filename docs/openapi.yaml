@@ -242,6 +242,7 @@ paths:
             schema:
               type: object
               required: [client_id]
+              additionalProperties: false
               properties:
                 client_id:
                   type: string
@@ -252,6 +253,7 @@ paths:
                 expires_in_days:
                   type: integer
                   minimum: 1
+                  maximum: 3650
       responses:
         "201":
           description: Issued
@@ -344,7 +346,12 @@ paths:
     put:
       tags: [upstreams]
       summary: Register or update an upstream
-      description: The host must pass `UPSTREAM_ALLOW_HOSTS` when that list is set.
+      description: |
+        The host must pass `UPSTREAM_ALLOW_HOSTS` when that list is set.
+        Omitted optional fields preserve the stored value; `audience` and
+        `exchange_scope` accept an explicit `null` to clear them. Editing only
+        `base_url` therefore does not silently disable token exchange or reset
+        the upstream timeout.
       parameters:
         - $ref: "#/components/parameters/Id"
       requestBody:
@@ -354,6 +361,7 @@ paths:
             schema:
               type: object
               required: [base_url]
+              additionalProperties: false
               properties:
                 base_url:
                   type: string
@@ -364,14 +372,18 @@ paths:
                   default: 10000
                   minimum: 1
                   maximum: 300000
+                  description: Omit to keep the stored value; 10000 when creating.
                 audience:
                   type: [string, "null"]
                   description: |
                     RFC 8693 audience for the exchanged upstream token. Requires
-                    `OAUTH_TOKEN_ENDPOINT` and its client credentials.
+                    `OAUTH_TOKEN_ENDPOINT` and its client credentials. Omit to
+                    keep the stored value; `null` clears it and stops exchange.
                 exchange_scope:
                   type: [string, "null"]
-                  description: Optional scope requested during exchange.
+                  description: |
+                    Optional scope requested during exchange. Omit to keep the
+                    stored value; `null` clears it.
       responses:
         "204":
           description: Stored
@@ -530,6 +542,8 @@ paths:
                 Omitted optional fields preserve the stored value; an explicit empty
                 string/array/`0` clears the field. `tenant_id`, `scopes`, and
                 `tool_policy` are security fields and are never cleared by omission.
+                Unknown fields are rejected rather than silently ignored.
+              additionalProperties: false
               properties:
                 path_prefix:
                   type: string

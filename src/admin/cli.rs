@@ -675,11 +675,21 @@ async fn run_key_command(
             expires_in_days,
         } => {
             let expires_at = match expires_in_days {
-                Some(days) => Some(
-                    OffsetDateTime::now_utc()
-                        .checked_add(Duration::days(days))
-                        .ok_or("expiry is too far in the future")?,
-                ),
+                Some(days) => {
+                    if !(1..=crate::admin::MAX_KEY_EXPIRY_DAYS).contains(&days) {
+                        return Err(format!(
+                            "expires_in_days must be between 1 and {}",
+                            crate::admin::MAX_KEY_EXPIRY_DAYS
+                        )
+                        .into());
+                    }
+
+                    Some(
+                        OffsetDateTime::now_utc()
+                            .checked_add(Duration::days(days))
+                            .ok_or("expiry is too far in the future")?,
+                    )
+                }
                 None => None,
             };
 

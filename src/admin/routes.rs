@@ -13,6 +13,77 @@ impl AdminService {
         audience: Option<&str>,
         exchange_scope: Option<&str>,
     ) -> Result<(), AdminError> {
+        self.write_upstream(
+            actor,
+            id,
+            base_url,
+            timeout_ms,
+            audience.map(str::to_owned),
+            exchange_scope.map(str::to_owned),
+        )
+        .await
+    }
+
+    /// A control-plane update where an omitted field means "keep the stored
+    /// value". `Some(None)` clears an optional field. This is the HTTP shape:
+    /// editing a base URL must not silently remove the audience that makes the
+    /// upstream authenticated, or reset a five-minute timeout to ten seconds.
+    pub(crate) async fn update_upstream(
+        &self,
+        actor: &Actor,
+        id: &str,
+        base_url: &str,
+        timeout_ms: Option<u32>,
+        audience: Option<Option<String>>,
+        exchange_scope: Option<Option<String>>,
+    ) -> Result<(), AdminError> {
+        let existing =
+            sqlx::query("SELECT timeout_ms, audience, exchange_scope FROM upstreams WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(AdminError::Store)?;
+
+        let (stored_timeout, stored_audience, stored_scope) = match existing {
+            Some(row) => (
+                u32::try_from(
+                    row.try_get::<i32, _>("timeout_ms")
+                        .map_err(AdminError::Store)?,
+                )
+                .map(Some)
+                .map_err(|_| {
+                    AdminError::Invalid("stored upstream timeout is out of range".to_owned())
+                })?,
+                row.try_get::<Option<String>, _>("audience")
+                    .map_err(AdminError::Store)?,
+                row.try_get::<Option<String>, _>("exchange_scope")
+                    .map_err(AdminError::Store)?,
+            ),
+            None => (None, None, None),
+        };
+
+        self.write_upstream(
+            actor,
+            id,
+            base_url,
+            timeout_ms
+                .or(stored_timeout)
+                .unwrap_or(10_000),
+            audience.unwrap_or(stored_audience),
+            exchange_scope.unwrap_or(stored_scope),
+        )
+        .await
+    }
+
+    async fn write_upstream(
+        &self,
+        actor: &Actor,
+        id: &str,
+        base_url: &str,
+        timeout_ms: u32,
+        audience: Option<String>,
+        exchange_scope: Option<String>,
+    ) -> Result<(), AdminError> {
         validate_id("upstream", id)?;
 
         let url = routing::validate_upstream_url(
@@ -32,10 +103,12 @@ impl AdminService {
         }
 
         let audience = audience
+            .as_deref()
             .map(str::trim)
-            .filter(|audience| !audience.is_empty());
+            .filter(|audience| !audience.is_empty())
+            .map(str::to_owned);
 
-        if let Some(audience) = audience {
+        if let Some(audience) = &audience {
             if audience.len() > 512 {
                 return Err(AdminError::Invalid(
                     "audience must be at most 512 characters".to_owned(),
@@ -51,8 +124,10 @@ impl AdminService {
         }
 
         let exchange_scope = exchange_scope
+            .as_deref()
             .map(str::trim)
-            .filter(|scope| !scope.is_empty());
+            .filter(|scope| !scope.is_empty())
+            .map(str::to_owned);
 
         if audience.is_none() && exchange_scope.is_some() {
             return Err(AdminError::Invalid(
@@ -92,8 +167,8 @@ impl AdminService {
         .bind(i32::try_from(timeout_ms).map_err(|_| {
             AdminError::Invalid(format!("timeout {timeout_ms}ms does not fit in an i32"))
         })?)
-        .bind(audience)
-        .bind(exchange_scope)
+        .bind(audience.as_deref())
+        .bind(exchange_scope.as_deref())
         .execute(&mut *transaction)
         .await
         .map_err(AdminError::Store)?;

@@ -788,6 +788,115 @@ async fn an_upstream_audience_requires_token_exchange() {
     );
 }
 
+/// A partial update must not silently remove the audience that makes the
+/// upstream authenticated, or reset a long timeout to the ten-second default.
+#[tokio::test]
+async fn a_partial_upstream_update_preserves_omitted_security_fields() {
+    let Some(pool) = pg_pool().await else {
+        eprintln!("skipping: DATABASE_URL is not set");
+        return;
+    };
+
+    use sqlx::Row as _;
+
+    let store: Arc<dyn ApiKeyStore> = Arc::new(crate::auth::store::InMemoryApiKeyStore::default());
+    let service = AdminService::new(
+        pool.clone(),
+        Arc::new(KeyVerifier::new(crate::config::SecretString::new("pepper"))),
+        crate::routing::test_routing(),
+        store,
+        std::time::Duration::from_secs(300),
+        true,
+    );
+
+    let actor = Actor::local("test");
+    let upstream = unique("preserve-upstream");
+
+    service
+        .put_upstream(
+            &actor,
+            &upstream,
+            "https://mcp.internal",
+            300_000,
+            Some("https://mcp.internal"),
+            Some("mcp:tools"),
+        )
+        .await
+        .expect("create upstream");
+
+    service
+        .update_upstream(
+            &actor,
+            &upstream,
+            "https://mcp.internal/v2",
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("partial update");
+
+    let row = sqlx::query(
+        "SELECT base_url, timeout_ms, audience, exchange_scope FROM upstreams WHERE id = $1",
+    )
+    .bind(&upstream)
+    .fetch_one(&pool)
+    .await
+    .expect("read upstream");
+
+    assert_eq!(row.get::<String, _>("base_url"), "https://mcp.internal/v2");
+    assert_eq!(
+        row.get::<i32, _>("timeout_ms"),
+        300_000,
+        "omitted timeout must be preserved"
+    );
+    assert_eq!(
+        row.get::<Option<String>, _>("audience")
+            .as_deref(),
+        Some("https://mcp.internal"),
+        "omitted audience must be preserved"
+    );
+    assert_eq!(
+        row.get::<Option<String>, _>("exchange_scope")
+            .as_deref(),
+        Some("mcp:tools"),
+        "omitted exchange scope must be preserved"
+    );
+
+    // An explicit null is still a clear.
+    service
+        .update_upstream(
+            &actor,
+            &upstream,
+            "https://mcp.internal/v2",
+            None,
+            Some(None),
+            Some(None),
+        )
+        .await
+        .expect("clear optional fields");
+
+    let row = sqlx::query("SELECT audience, exchange_scope FROM upstreams WHERE id = $1")
+        .bind(&upstream)
+        .fetch_one(&pool)
+        .await
+        .expect("read upstream");
+
+    assert!(
+        row.get::<Option<String>, _>("audience")
+            .is_none()
+    );
+    assert!(
+        row.get::<Option<String>, _>("exchange_scope")
+            .is_none()
+    );
+
+    service
+        .delete_upstream(&actor, &upstream)
+        .await
+        .expect("cleanup");
+}
+
 #[test]
 fn empty_id_cursor_survives_page_request() {
     let next_cursor = encode_cursor(CursorKind::Routes, &[""]);

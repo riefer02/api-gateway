@@ -115,6 +115,49 @@ impl ApiKeyStore for PostgresApiKeyStore {
         }))
     }
 
+    async fn account_status(
+        &self,
+        tenant_id: &str,
+        client_id: &str,
+    ) -> Result<AccountStatus, StoreError> {
+        let row = sqlx::query(
+            "SELECT t.status AS tenant_status, c.status AS client_status
+             FROM tenants t
+             LEFT JOIN clients c ON c.id = $2 AND c.tenant_id = t.id
+             WHERE t.id = $1",
+        )
+        .bind(tenant_id)
+        .bind(client_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+
+        let Some(row) = row else {
+            // The IdP may assert a tenant the control plane has not created.
+            // Unknown is not suspended.
+            return Ok(AccountStatus::Active);
+        };
+
+        let tenant_status: String = row
+            .try_get("tenant_status")
+            .map_err(decode)?;
+        let client_status: Option<String> = row
+            .try_get("client_status")
+            .map_err(decode)?;
+
+        let tenant = parse_status(&tenant_status)?;
+        let client = match client_status.as_deref() {
+            Some(status) => parse_status(status)?,
+            None => AccountStatus::Active,
+        };
+
+        if tenant == AccountStatus::Suspended || client == AccountStatus::Suspended {
+            Ok(AccountStatus::Suspended)
+        } else {
+            Ok(AccountStatus::Active)
+        }
+    }
+
     #[cfg(test)]
     async fn revoke_by_key_id(&self, key_id: &ApiKeyId) -> Result<bool, StoreError> {
         let mut transaction = self
