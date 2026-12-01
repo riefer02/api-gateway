@@ -8,7 +8,7 @@
 //! is a denial rather than a silent gap.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -704,6 +704,17 @@ async fn verify_run_in(
         .try_get("cumulative_cost_micros")
         .map_err(LedgerError::Store)?;
 
+    let stored_tools: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT tool_name, first_seq FROM run_tools
+         WHERE tenant_id = $1 AND run_id = $2
+         ORDER BY tool_name",
+    )
+    .bind(tenant_id)
+    .bind(run_id)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(LedgerError::Store)?;
+
     let mut report = LedgerReport {
         verified: 0,
         first_seq: None,
@@ -715,7 +726,7 @@ async fn verify_run_in(
     let mut cursor = 0_i64;
     let mut allowed_calls = 0_u64;
     let mut allowed_units = 0_u64;
-    let mut distinct_tools = HashSet::new();
+    let mut derived_tools: HashMap<String, i64> = HashMap::new();
     let mut last_cumulative_units = 0_i64;
     let mut last_cumulative_cost = 0_i64;
 
@@ -780,7 +791,9 @@ async fn verify_run_in(
                 allowed_calls = allowed_calls.saturating_add(1);
                 allowed_units =
                     allowed_units.saturating_add(u64::try_from(entry.units).unwrap_or(0));
-                distinct_tools.insert(entry.tool_name.clone());
+                derived_tools
+                    .entry(entry.tool_name.clone())
+                    .or_insert(entry.seq);
             }
 
             last_cumulative_units = entry.cumulative_units;
@@ -829,12 +842,12 @@ async fn verify_run_in(
         ));
     }
 
-    // The counters are derived from the rows, so a quiet edit to run_state is
-    // a break too. It would otherwise let a writer widen a future budget while
-    // leaving every chain hash intact.
+    // The counters and membership are derived from the rows, so a quiet edit
+    // to run_state or run_tools is a break too. It would otherwise let a writer
+    // widen a future budget while leaving every chain hash intact.
     let counters_match = allowed_calls == u64::try_from(head_calls).unwrap_or(u64::MAX)
         && allowed_units == u64::try_from(head_units).unwrap_or(u64::MAX)
-        && u64::try_from(distinct_tools.len()).unwrap_or(u64::MAX)
+        && u64::try_from(derived_tools.len()).unwrap_or(u64::MAX)
             == u64::try_from(head_distinct).unwrap_or(u64::MAX)
         && last_cumulative_units == head_units
         && last_cumulative_cost == head_cost;
@@ -845,6 +858,21 @@ async fn verify_run_in(
             run_id,
             head_seq,
             "run_state counters do not match the ledger".to_owned(),
+            report,
+        ));
+    }
+
+    let tools_match = stored_tools.len() == derived_tools.len()
+        && stored_tools
+            .iter()
+            .all(|(tool, first_seq)| derived_tools.get(tool) == Some(first_seq));
+
+    if !tools_match {
+        return Ok(broken_at(
+            tenant_id,
+            run_id,
+            head_seq,
+            "run_tools membership does not match the ledger".to_owned(),
             report,
         ));
     }
@@ -1540,6 +1568,45 @@ mod tests {
 
         assert_eq!(broken.seq, 3, "the reported point is the run head");
         assert!(broken.reason.contains("counters"));
+
+        cleanup(&pool, &tenant).await;
+    }
+
+    #[tokio::test]
+    async fn editing_run_tools_membership_breaks_verification() {
+        let Some(pool) = crate::testing::pg_pool().await else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+
+        let tenant = crate::testing::unique("ledger-tools");
+        let run_id = crate::testing::unique("run");
+        let policy = SequencePolicy::default();
+        record_calls(
+            &pool,
+            &policy,
+            &context(&tenant, &run_id),
+            &[call("search"), call("read"), call("write")],
+        )
+        .await
+        .expect("record");
+
+        sqlx::query(
+            "DELETE FROM run_tools WHERE tenant_id = $1 AND run_id = $2 AND tool_name = 'read'",
+        )
+        .bind(&tenant)
+        .bind(&run_id)
+        .execute(&pool)
+        .await
+        .expect("tamper membership");
+
+        let report = verify_run(&pool, &tenant, &run_id)
+            .await
+            .expect("verify");
+        let broken = report.broken.expect("break");
+
+        assert_eq!(broken.seq, 3, "the reported point is the run head");
+        assert!(broken.reason.contains("run_tools"));
 
         cleanup(&pool, &tenant).await;
     }

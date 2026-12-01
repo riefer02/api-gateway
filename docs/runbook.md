@@ -283,10 +283,11 @@ reported break is deterministic. A run removed by whole-run retention between li
 and verification is skipped and counted as such, not reported as a break. The check
 covers: the first row links to genesis, every `seq` increments by one, every
 `prev_hash` matches the preceding `chain_hash`, every recomputed `chain_hash` matches its
-row, the final row matches `run_state.last_seq`/`last_hash`, and the derived
-`calls`/`units`/`distinct_tools`/`cumulative_cost_micros` counters match the rows. A
-deleted middle row, a deleted tail, an edit, a reorder, a `seq` gap, or a counter edit is
-a break.
+row, the final row matches `run_state.last_seq`/`last_hash`, the derived
+`calls`/`units`/`distinct_tools`/`cumulative_cost_micros` counters match the rows, and
+`run_tools` membership matches the distinct allowed tools and their first `seq`. A
+deleted middle row, a deleted tail, an edit, a reorder, a `seq` gap, a counter edit, or a
+membership edit is a break.
 
 `gateway_ledger_chain_breaks_total` is incremented by the verification path. There is no
 background verifier; if you want an alert, schedule `admin ledger verify` and scrape the

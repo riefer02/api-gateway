@@ -154,10 +154,10 @@ gap, and it names the first row that fails. Verification also recomputes
 and compares them to `run_state`, so a quiet edit to the policy counters is a
 break too. It does not detect a writer with database write access who
 recomputes the suffix, and it cannot distinguish whole-run retention from
-deletion of a whole run. `run_tools` is policy state, not evidence; its
-membership is not chained, although the derived distinct-tool count is checked
-against the rows. Export the ledger to an append-only sink if the threat
-includes a database writer.
+deletion of a whole run. `run_tools` is policy state rather than evidence; the
+table itself is not chained, but verification reconstructs its membership and
+first `seq` from the ledger rows and reports a mismatch. Export the ledger to an
+append-only sink if the threat includes a database writer.
 
 Whole-run retention is deliberate: a partial prune would leave a chain that
 cannot be verified from its start. The price is that the oldest runs disappear
