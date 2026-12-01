@@ -131,6 +131,7 @@ allowlisted upstream
 | `src/auth/` | Tokens, peppered verifiers, credential cache, OAuth/JWKS, store. |
 | `src/mcp/` | Tool policy and the small JSON-RPC surface the gateway enforces. |
 | `src/audit.rs` | Bounded, batched per-call audit off the request path. |
+| `src/ledger.rs` | Synchronous, per-run call ledger for opted-in routes; gap-free sequence, SHA-256 chain, whole-run retention. |
 | `src/admin/` | Control plane split by aggregate (`accounts`, `keys`, `routes`, `audit_read`) with CLI and HTTP adapters. |
 | `src/limits.rs` | Rate limiters and circuit breaker registry. |
 | `src/config.rs` | Typed configuration with validation and redaction. |
@@ -141,7 +142,10 @@ allowlisted upstream
 | `deploy/` | Prometheus alerts, Kubernetes manifests, Caddy edge config. |
 
 Requests never touch Postgres to resolve a route or render a policy: the table is compiled
-to memory at boot and swapped atomically when the version counter changes.
+to memory at boot and swapped atomically when the version counter changes. The one
+exception is a route that opts into a `sequence` policy and receives `X-Run-Id`; it writes
+its per-run ledger synchronously, before dispatch, and fails closed if that write cannot
+commit.
 
 ## Routing model
 
@@ -292,6 +296,27 @@ Each row carries the tenant, OIDC subject, assistant client, MCP method, tool, d
 status, latency, request id, and token id. Payloads, tokens, and verifier material never
 appear. Writes go through a bounded queue and a batched insert; a full queue increments
 `gateway_data_audit_dropped_total` rather than slowing the request.
+
+### Per-run call ledger
+
+A route can opt into a sequence policy by adding a `sequence` object to its tool policy.
+With a caller-supplied `X-Run-Id`, the gateway evaluates `max_calls`,
+`max_distinct_tools`, `max_units`, and `deny_after`, then writes a synchronous
+`call_ledger` row before dispatch. Each row carries a gap-free `seq`, a per-run SHA-256
+`chain_hash`, the decision and rule, and integer units/cost. A ledger write failure denies
+the call rather than leaving no evidence.
+
+```bash
+curl -s "$ADMIN/v1/runs/$RUN_ID/ledger?tenant=acme&limit=100" \
+  -H "Authorization: Bearer $AUDITOR_TOKEN"
+api-gateway admin ledger verify --tenant acme --run "$RUN_ID"
+```
+
+Without a `sequence` block, or without `X-Run-Id`, the route behaves exactly as before:
+no ledger row, no policy evaluation, and the existing audit row is unchanged. Retention
+deletes whole runs so every retained chain is complete. The chain is unkeyed and lives in
+the same database; see [`docs/adr/0007-call-ledger.md`](docs/adr/0007-call-ledger.md) for
+what it does and does not detect.
 
 ## Protection
 
@@ -480,7 +505,7 @@ defaults; `cargo run -- serve --check-config` prints resolved values with secret
 | `AUDIT_RETENTION_DAYS` | `90` | Control-plane audit window; `0` keeps forever |
 | `DATA_AUDIT_ENABLED` | `true` | Per-call data-plane audit |
 | `DATA_AUDIT_QUEUE_CAPACITY` / `DATA_AUDIT_BATCH_SIZE` | `1024` / `100` | Bounded queue and batch size |
-| `DATA_AUDIT_RETENTION_DAYS` | `90` | Data audit window; `0` keeps forever |
+| `DATA_AUDIT_RETENTION_DAYS` | `90` | Data audit and call-ledger window; `0` keeps forever |
 | `AUDIT_CLAIMS` | — | Token claims recorded in the data-plane audit, e.g. `project_id,agent_id`; max 8 |
 | `MAX_REQUEST_BODY_BYTES` | `1048576` | Inbound body limit |
 | `SHUTDOWN_DRAIN_SECS` | `25` | Graceful drain budget |

@@ -470,6 +470,44 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
 
+  /v1/runs/{run_id}/ledger:
+    get:
+      tags: [audit]
+      summary: Read one run's call ledger
+      description: |
+        Requires `audit:read`. `tenant` is required because a run id is only
+        unique inside a tenant. A run that exists for another tenant is `404`,
+        never `403`, so the endpoint does not confirm existence across tenants.
+        Rows are ordered by `seq` ascending; the cursor is the last `seq`.
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: tenant
+          in: query
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of a run's ledger, oldest first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LedgerList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /v1/routes/{id}:
     put:
       tags: [routes]
@@ -789,6 +827,161 @@ components:
           example:
             support: [search_tickets]
             admin: ["*"]
+        sequence:
+          type: object
+          description: |
+            Optional per-run sequence policy. Honoured only when `mode` is
+            `allow_list`, and only for requests that carry a valid `X-Run-Id`.
+            Absent means the route behaves exactly as before.
+          additionalProperties: false
+          properties:
+            window:
+              type: string
+              enum: [run]
+              default: run
+            max_calls:
+              type: integer
+              minimum: 0
+            max_distinct_tools:
+              type: integer
+              minimum: 0
+              maximum: 4096
+            max_units:
+              type: integer
+              minimum: 0
+              description: v1 units are calls; one allowed call consumes one.
+            deny_after:
+              type: array
+              maxItems: 64
+              items:
+                type: object
+                required: [tool, then]
+                additionalProperties: false
+                properties:
+                  tool:
+                    type: string
+                    description: Exact name or a single trailing `*` prefix.
+                  then:
+                    type: array
+                    minItems: 1
+                    maxItems: 64
+                    items:
+                      type: string
+            unit_cost_micros:
+              type: object
+              description: |
+                Optional integer cost per tool. `*` is the default for tools
+                without an exact entry. Never used to infer payload content.
+              additionalProperties:
+                type: integer
+                minimum: 0
+          example:
+            window: run
+            max_calls: 40
+            max_distinct_tools: 8
+            max_units: 50000
+            deny_after:
+              - tool: "export_*"
+                then: ["outbound_*"]
+            unit_cost_micros:
+              search: 100
+              "*": 1
+    LedgerList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/LedgerEntry"
+        next_cursor:
+          type: [string, "null"]
+          description: Pass as `cursor` for the next page; null when the listing ends.
+    LedgerEntry:
+      type: object
+      required:
+        - occurred_at
+        - tenant_id
+        - run_id
+        - seq
+        - prev_hash
+        - chain_hash
+        - auth_method
+        - mcp_method
+        - route_id
+        - tool_name
+        - decision
+        - units
+        - unit_kind
+        - cumulative_units
+        - cost_micros
+        - cumulative_cost_micros
+      properties:
+        occurred_at:
+          type: string
+          format: date-time
+        tenant_id:
+          type: string
+        run_id:
+          type: string
+        seq:
+          type: integer
+          minimum: 1
+          description: Gap-free inside `(tenant_id, run_id)`.
+        prev_hash:
+          type: string
+          description: Hex-encoded SHA-256 predecessor; 32 zero bytes for seq 1.
+        chain_hash:
+          type: string
+          description: Hex-encoded SHA-256 of `prev_hash || canonical row`.
+        subject:
+          type: [string, "null"]
+        assistant:
+          type: [string, "null"]
+        auth_method:
+          type: string
+          enum: [api_key, oauth]
+        mcp_method:
+          type: string
+          enum: [tools/call]
+        route_id:
+          type: string
+        tool_name:
+          type: string
+        decision:
+          type: string
+          enum: [allow, deny]
+        rule:
+          type: [string, "null"]
+          enum:
+            - max_calls
+            - max_distinct_tools
+            - max_units
+            - deny_after
+            - sequence_approval_required
+            - null
+        units:
+          type: integer
+        unit_kind:
+          type: string
+          enum: [call]
+        cumulative_units:
+          type: integer
+        cost_micros:
+          type: integer
+        cumulative_cost_micros:
+          type: integer
+        request_bytes:
+          type: [integer, "null"]
+        response_bytes:
+          type: [integer, "null"]
+        request_id:
+          type: [string, "null"]
+        token_id:
+          type: [string, "null"]
+        detail:
+          type: object
+          additionalProperties: true
     DataAuditList:
       type: object
       required: [items]

@@ -188,9 +188,13 @@ api-gateway admin route put billing-v1 --prefix /v1/billing --upstream billing -
 it to `0` to keep everything forever, and make sure the table is backed up if you do.
 
 Per-call data-plane audit is pruned separately by `DATA_AUDIT_RETENTION_DAYS`
-(default 90). Watch `gateway_data_audit_dropped_total` and
+(default 90). The synchronous call ledger uses the same window and prunes whole runs
+(`call_ledger`, `run_state`, and `run_tools`) so a retained chain is always complete.
+Watch `gateway_data_audit_dropped_total` and
 `gateway_data_audit_write_failures_total`: a non-zero rate means the queue or the
-database cannot keep up, and the audit trail has gaps.
+database cannot keep up, and the audit trail has gaps. The ledger does not drop; a
+ledger write failure is a denial and is visible as `gateway_sequence_denials_total`
+with `rule="ledger_write_failed"`.
 
 ## Roll back a tool policy
 
@@ -223,6 +227,83 @@ page do not shift the boundary.
 Rows carry identifiers and decisions, never payloads or tokens. `subject` is the
 OIDC `sub`, not an email; resolve it through the IdP if a human-readable identity is
 needed. Export rows to the customer's SIEM if the contract requires it.
+
+## Call ledger and sequence policy
+
+A route opts in with a `sequence` object inside its tool policy, and a request opts in
+with a well-formed `X-Run-Id`. Both are required: without a run id the feature is off,
+with no ledger row and no policy evaluation.
+
+```bash
+api-gateway admin route put mcp \
+  --prefix /mcp --upstream corp-mcp --method POST \
+  --tool-policy '{
+    "mode":"allow_list",
+    "roles":{"support":["search","read"]},
+    "sequence":{
+      "window":"run",
+      "max_calls":40,
+      "max_distinct_tools":8,
+      "max_units":50000,
+      "deny_after":[{"tool":"export_*","then":["outbound_*"]}],
+      "unit_cost_micros":{"search":100,"*":1}
+    }
+  }'
+```
+
+`max_calls` and `max_units` count allowed calls; v1 units are calls. `max_distinct_tools`
+and `deny_after` use the run's actual tool membership. A denial writes a ledger row with
+its rule and never reaches the upstream. A partially denied JSON-RPC batch forwards only
+the allowed calls and returns per-item errors for the rest. A ledger write failure denies
+the call: evidence is not optional on an opted-in route.
+
+Read one run's ledger:
+
+```bash
+curl -s "$ADMIN/v1/runs/$RUN_ID/ledger?tenant=acme&limit=100" \
+  -H "Authorization: Bearer $AUDITOR_TOKEN"
+```
+
+`tenant` is required. A run under another tenant is `404`, never `403`. The listing is
+oldest-first and keyset-paged by `seq`; pass the previous page's `next_cursor` back as
+`cursor`.
+
+Verify a run or every run in a tenant:
+
+```bash
+api-gateway admin ledger verify --tenant acme --run "$RUN_ID"
+api-gateway admin ledger verify --tenant acme
+```
+
+Both exit non-zero at the first break and print the tenant, run, and `seq` that failed.
+A tenant walk checks runs in `run_id` order and stops at the first broken run, so the
+reported break is deterministic. The check covers: the first row links to genesis, every `seq` increments by one, every
+`prev_hash` matches the preceding `chain_hash`, every recomputed `chain_hash` matches its
+row, and the final row matches `run_state.last_seq`/`last_hash`. A deleted middle row, a
+deleted tail, an edit, a reorder, or a `seq` gap is a break.
+
+If it reports a break:
+
+1. Stop treating that run's ledger as evidence. Do not "repair" the chain by recomputing
+   hashes in place; that destroys the only signal you have.
+2. Preserve the database state before any retention job runs: take a snapshot or export
+   the affected `(tenant_id, run_id)` rows from `call_ledger`, `run_state`, and
+   `run_tools`.
+3. Compare the first break with the audit rows for the same request ids and with the
+   upstream's own logs. The chain is unkeyed and lives beside the rows it covers; a
+   database writer can recompute a suffix, so the break is evidence of an inconsistency,
+   not proof of who caused it.
+4. If the break is a missing tail, check whether the run was pruned as a whole. Whole-run
+   retention removes `run_state` too; a surviving `run_state` with missing rows is not
+   retention.
+5. Rotate or restrict database credentials before restoring from a trusted backup, and
+   export the ledger to an append-only sink if the incident scope includes database write
+   access.
+
+Ledger retention follows `DATA_AUDIT_RETENTION_DAYS` and deletes whole runs, not rows. A
+run older than the window disappears with its `run_state` and `run_tools`, so every
+retained chain starts at `seq = 1`. Reusing the same `X-Run-Id` after retention starts a
+new chain; that is deliberate, not a continuation.
 
 ## Roll back below this release
 
@@ -290,6 +371,9 @@ timeout logs `drain timed out; exiting with connections still open` and exits 0.
     allow egress from the gateway to the IdP's `OAUTH_JWKS_URI` and
     `OAUTH_TOKEN_ENDPOINT` on 443; a default-deny NetworkPolicy will otherwise block
     every OAuth request.
-11. `DATA_AUDIT_ENABLED` is true and the data-audit tables are in the backup set.
+11. `DATA_AUDIT_ENABLED` is true and the data-audit tables are in the backup set. If any
+    route uses a `sequence` policy, include `call_ledger`, `run_state`, and `run_tools`
+    in the backup set too, and schedule `admin ledger verify` at least as often as the
+    retention window.
 12. Tool policies are `off` or an explicit allow-list; a route left in `off` mode
     is a deliberate decision, not an oversight.

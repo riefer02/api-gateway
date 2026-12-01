@@ -38,6 +38,7 @@ themselves and the host OS.
 | Cross-tenant route access | Optional `routes.tenant_id`; a tenant route is invisible to other tenants and never falls through to a shorter prefix | A shared route with broad scopes is reachable by every tenant by design |
 | Browser origin abuse / DNS rebinding | `Origin` is validated against an exact allow-list when CORS is configured; preflight is answered before auth; upstream CORS headers are stripped | With CORS unset, browser clients are not origin-checked; an MCP deployment should configure the allow-list |
 | Audit tampering or gaps | Control-plane rows are hash-chained and `admin audit verify` walks the chain; clearing a row's chain marker, editing it, reordering it, or placing a row outside the chain after it started breaks verification. Credential mutations write their audit intent to `audit_outbox` in the same transaction, so a crash cannot leave an active key with no event. Per-call audit is route-gated with status-derived decisions, a bounded queue and explicit drop/write-failure metrics; identifiers only | The chain is unkeyed and starts at the oldest retained row, so a writer who can recompute the suffix, clear a marker *and* rewrite what follows, or remove the oldest rows is not detected; export to an append-only sink for that threat. Data-plane audit still drops under sustained overload by design. |
+| Call-ledger tampering or gaps | Opted-in routes write a synchronous, per-run `call_ledger` row in the same transaction that claims `seq`; `admin ledger verify` walks one run or a tenant and names the first break. Editing a row, deleting a middle row, deleting the tail, or a `seq` gap is detected. A ledger write failure denies the call instead of leaving no evidence. `x-run-id` is namespaced by the authenticated tenant, so a caller cannot read or extend another tenant's chain | The chain is unkeyed and lives in the same database. A writer with database write access can recompute the suffix, and whole-run retention is indistinguishable from deleting a run. The ledger has no approval workflow and no external anchor in v1; export it to an append-only sink if the threat includes a database writer. |
 | Secret leakage to logs | No secret is logged; upstream errors logged by kind, not `Display`; request ids sanitized; tool arguments are not audited | URL paths and tool arguments may still contain caller-chosen secrets if callers put them there |
 | Resource exhaustion | Body limits, whole-request deadline, header-read timeout, connection cap, per-IP and per-tenant rate limits, cached readiness probe | In-process limits are per replica |
 | Amplification via retries | Idempotent, body-less retries only, gated by a token-bucket retry budget | Retried requests still reach the upstream twice |
@@ -74,7 +75,13 @@ themselves and the host OS.
   encryption/KMS, rotation, and a documented residual risk.
 - Record-level authorization remains in the MCP server or data API; the gateway must
   not become the only authorization layer.
-- Audit integrity has a known ceiling: the control-plane chain is unkeyed and anchored at
+- Audit integrity has a known ceiling. The control-plane chain is unkeyed and anchored at
   the oldest retained row, so it detects edits and reordering but not a writer who
-  recomputes the suffix or prunes the head. The data-plane audit is unhashed by design.
-  Ship both to an append-only sink if the threat includes database write access.
+  recomputes the suffix or prunes the head. The per-call data-plane audit is unhashed by
+  design and may drop. The call ledger is unkeyed too, and whole-run retention is a
+  deliberate way to remove a run, so it detects quiet edits and missing rows but not a
+  database writer who recomputes the chain. Ship the audit and the ledger to an
+  append-only sink if the threat includes database write access.
+- Approval for high-risk tools is deferred. A policy that needs it returns a denial with
+  the reserved rule `sequence_approval_required` only after the workflow and wire contract
+  exist; v1 has no approval decision.

@@ -113,6 +113,7 @@ The gateway validates tokens and enforces policy; it never issues tokens.
 | Tool policy | `src/mcp/`, `routes.tool_policy` | Role → tools; `*` role/tool supported. `tools/call` denied as a JSON-RPC error; `tools/list`/`server/discover` responses are filtered; policy mode requests JSON and an unparseable or non-JSON response fails closed rather than streaming unfiltered. API keys act as the `service` role. Batch requests are enforced on every call; the audit row records the first method/tool. |
 | Upstream token exchange | `src/auth/exchange.rs` | RFC 8693, per-`(subject, audience, scope)` cache, short TTL, `basic` or `client_secret_post`, no inbound-token passthrough. |
 | Per-call audit | `src/audit.rs`, `data_audit_events` | Tenant, subject, assistant, method, tool, decision, status, latency, request id, token id, and a bounded `detail` holding configured token claims and the caller's run id. Bounded queue, drop metric, batched insert, retention. |
+| Per-run call ledger | `src/ledger.rs`, `call_ledger` | Opt-in with a `sequence` policy and `X-Run-Id`. Synchronous, gap-free `seq` per `(tenant_id, run_id)`, per-run SHA-256 chain, integer units/cost, whole-run retention. A ledger write failure denies the call. `admin ledger verify` walks one run or a tenant. |
 | Per-route timing | `routing.rs`, migration | `request_timeout_ms`, `max_response_bytes` (`0` = unlimited); streamed bodies have an idle timeout; global values are defaults and `MAX_REQUEST_TIMEOUT_SECS` is the hard cap. |
 | CORS and Origin validation | `src/app.rs` | Exact origins only, when configured; preflight before auth; a present unlisted `Origin` is refused; upstream `Access-Control-*` headers are stripped. Add vendor origins if the assistant sends one. Browser clients that use tools annotated with `x-mcp-header` also need those specific `Mcp-Param-*` names in the CORS allow-list; ChatGPT/Claude server-side calls do not. |
 | Protocol headers | `src/proxy.rs` | `Mcp-Method`, `Mcp-Name`, `MCP-Protocol-Version`, and `Mcp-Param-*` pass through; `Mcp-Session-Id` and `Last-Event-ID` are legacy passthroughs. Hop-by-hop and credentials are stripped. |
@@ -130,6 +131,11 @@ Measured guarantees worth keeping in tests:
   through to a shared route.
 - A tool call is never retried (it carries a body).
 - A response over the route cap is refused or truncated explicitly.
+- A partially denied batch never forwards the denied calls; the client gets a per-item
+  JSON-RPC error for each.
+- A ledger write failure denies the call before dispatch.
+- Editing a ledger row, deleting a middle row, or deleting the tail makes
+  `admin ledger verify` exit non-zero at the first break.
 
 ---
 
@@ -169,6 +175,65 @@ CREATE TABLE data_audit_events (
 `detail` holds identifiers or hashes only. No payloads, tokens, or verifier
 material. The table has no foreign keys: an audit row must outlive the route it
 describes.
+
+The call ledger is separate because the audit writer may drop and a chain over
+droppable rows is not evidence:
+
+```sql
+-- run sequence head and counters
+CREATE TABLE run_state (
+    tenant_id TEXT, run_id TEXT,
+    last_seq BIGINT, last_hash BYTEA,
+    units BIGINT, calls BIGINT, distinct_tools BIGINT,
+    cumulative_cost_micros BIGINT,
+    PRIMARY KEY (tenant_id, run_id)
+);
+
+-- membership, not just a count, for max_distinct_tools and deny_after
+CREATE TABLE run_tools (
+    tenant_id TEXT, run_id TEXT, tool_name TEXT, first_seq BIGINT,
+    PRIMARY KEY (tenant_id, run_id, tool_name)
+);
+
+-- synchronous, per-run, append-only
+CREATE TABLE call_ledger (
+    id BIGSERIAL PRIMARY KEY,
+    occurred_at TIMESTAMPTZ, tenant_id TEXT, run_id TEXT,
+    seq BIGINT, prev_hash BYTEA, chain_hash BYTEA,
+    subject TEXT, assistant TEXT, auth_method TEXT, mcp_method TEXT,
+    route_id TEXT, tool_name TEXT, decision TEXT, rule TEXT,
+    units BIGINT, unit_kind TEXT, cumulative_units BIGINT,
+    cost_micros BIGINT, cumulative_cost_micros BIGINT,
+    request_bytes BIGINT, response_bytes BIGINT,
+    request_id TEXT, token_id TEXT, detail JSONB,
+    UNIQUE (tenant_id, run_id, seq)
+);
+```
+
+`seq` is gap-free inside a run. `chain_hash = sha256(prev_hash ||
+canonical_encoding(row))`, and the first row links to a 32-byte zero genesis.
+Retention deletes whole runs, so a retained chain always starts at `seq = 1`.
+The audit's `detail.run_id` and the ledger's `run_id` are the same caller value,
+namespaced by the authenticated tenant.
+
+A sequence policy is optional and independent of the tool allow-list:
+
+```json
+{
+  "mode": "allow_list",
+  "roles": {"support": ["search", "read", "export_data"]},
+  "sequence": {
+    "window": "run",
+    "max_calls": 40,
+    "max_distinct_tools": 8,
+    "max_units": 50000,
+    "deny_after": [{"tool": "export_*", "then": ["outbound_*"]}],
+    "unit_cost_micros": {"search": 100, "*": 1}
+  }
+}
+```
+
+With no `sequence` block, or no `X-Run-Id`, the route behaves exactly as before.
 
 ---
 
@@ -238,12 +303,16 @@ Deliberately out of scope for a single-organization pilot, in rough priority:
    redaction are a separate product.
 6. **Virtual MCP aggregation.** One endpoint fronting many MCP servers with a
    namespaced tool catalog. Only if aggregation is the value.
-7. **Human approval for high-risk tools.** The policy model can grow an `approval`
-   decision; the workflow is a product feature.
+7. **Human approval for high-risk tools.** Deferred: v1 has no `approval` decision,
+   wire contract, or workflow. The reserved rule name is
+   `sequence_approval_required`; until the workflow exists, an approval-shaped policy
+   is not configurable.
 8. **Shared multi-tenant deployment.** Requires tenant-scoped admin roles,
    per-tenant upstream allowlists, and partitioned audit access.
 9. **Distributed limits and quotas.** Not worth Redis until a second replica is
-   required for availability.
+   required for availability. The per-run `run_state` is deliberately narrow: it
+   coordinates one sequential run, not a cluster-wide rate limit. Rate limits and
+   breakers remain per replica (ADR 0005).
 10. **Enterprise-managed auth (ID-JAG).** Depends on the customer's IdP; the
     gateway's token validation already fits once the AS issues the token.
 
@@ -261,7 +330,7 @@ Add these to [`docs/threat-model.md`](threat-model.md):
 | Prompt injection | Tool output is untrusted input. | Tool allow-lists, approvals for writes, output caps, DLP. The gateway cannot solve this; say so. |
 | Tool poisoning | A compromised upstream changes tool descriptions. | Schema pinning, review, allow-lists. |
 | Cross-tenant route access | Global route table. | Tenant-bound routes; no fallback to a shorter prefix. |
-| Audit tampering | Append-only by convention. | Export to an append-only sink; hash-chain if required. |
+| Audit tampering | Append-only by convention; the data-plane audit may drop. | The synchronous per-run ledger is hash-chained and verifiable; the audit stays unhashed. Export both to an append-only sink if the threat includes database write access. |
 | Credential leakage in logs | Tool arguments and query strings can hold secrets. | No payload audit by default; redaction; identifiers only. |
 | Malicious MCP server | Third-party code with data access. | Allowlist images/versions, least privilege, egress policy. |
 

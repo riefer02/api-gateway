@@ -16,8 +16,8 @@ request id → CORS/Origin → metrics → trace → panic guard → deadline �
   │
   ▼
 reject unsafe path → IP limit → authenticate → tenant limit → user limit
-  → resolve route → authorize scopes → MCP policy → upstream auth
-  → breakers → bulkhead → proxy → audit
+  → resolve route → authorize scopes → MCP policy → run sequence/ledger
+  → upstream auth → breakers → bulkhead → proxy → audit
   │
   ▼
 allowlisted upstream
@@ -67,6 +67,11 @@ Rules that are checked by `scripts/check-architecture.sh`:
   control plane owns its own tables; credentials have exactly one owner (ADR 0006).
 - **Metric names live in `src/metric_names.rs`.** A literal elsewhere is an unowned
   series that no alert watches.
+- **`ledger` owns the synchronous call ledger.** It may read the route snapshot and the
+  principal, but it must not import `state`; the pipeline passes the pool and the
+  identifiers it needs. The audit writer remains the only writer to `data_audit_events`.
+- **`canonical` is a leaf.** It sorts JSON keys for the control-plane chain and the call
+  ledger; both hash through it so the two encodings cannot drift.
 
 `config` is a leaf and a hub at once: it may only depend on `net` (for egress parsing),
 and everyone may depend on it. That is what lets a new setting be added in one file.
@@ -80,6 +85,7 @@ and everyone may depend on it. That is what lets a new setting be added in one f
 | Tenants, clients | `src/admin/accounts.rs` | `AdminService` | Status changes are audited and clear every replica's credential cache; deletes are `RESTRICT`ed and reported as 409 |
 | Control-plane audit | `src/admin/audit.rs` | append-only hash chain | Drained from the durable outbox; never edited; verified by a command (ADR 0003) |
 | Data-plane audit | `src/audit.rs` | bounded queue, batch writer | Off the request path; may drop (ADR 0003) |
+| Call ledger | `src/ledger.rs` | synchronous writer on opted-in routes | Per-run chain; `call_ledger`, `run_state`, `run_tools`; fail closed; see ADR 0007 |
 | Configuration | `src/config.rs` | env at boot | Validated once; no module reads the environment |
 | Errors | `src/error.rs` | `AppError` | The only way to produce an HTTP failure |
 | Metrics | `src/metric_names.rs` | constants | `deploy/alerts.yml` is checked against them |
@@ -105,6 +111,8 @@ state across a module boundary.
 | MCP tool schemas | `mcp::schema::SchemaCache` | TTL + fields per tool |
 | Audit queue | `audit::ChannelAudit` | mpsc capacity; drops and counts |
 | Audit outbox | `audit_outbox` (Postgres) | drained in bounded batches; commits with the credential mutation |
+| Run sequence state | `ledger` (`run_state`) | one row per run; contended only by that run; retained whole |
+| Run tool membership | `ledger` (`run_tools`) | bounded by `max_distinct_tools` or the hard 4096-tool ceiling |
 | Readiness | `state::Readiness` | TTL + grace; OAuth replicas also require a cached JWKS |
 
 Per-replica enforcement is deliberate and measured; see ADR 0005 before making a limit
@@ -154,8 +162,16 @@ here.
   opens.
 - **Control-plane writes serialise** on one advisory lock so the audit chain has a single
   writer (ADR 0003). Fine at operator speed; it is not a bulk-import path.
+- **The call ledger is synchronous and opt-in.** An opted-in route pays one Postgres
+  transaction per request (or per call in a batch) before dispatch. That is the price of
+  evidence; routes without a `sequence` block do not pay it. See the measured p50/p99 in
+  ADR 0007.
 - **Audit verification is O(rows) and manual.** It pages, so memory is bounded, but a
   multi-million-row chain is a scheduled maintenance job, not a request-time check.
+  `admin ledger verify` is the same shape for one run or a tenant.
+- **Ledger retention deletes whole runs.** A run older than the data-audit retention
+  window disappears as a unit, so every retained chain starts at `seq = 1`. The cost is
+  explicit: deleting a whole run is indistinguishable from retention.
 - **The JWKS and exchange caches are per replica.** An IdP outage is absorbed per replica
   and a cold replica re-fetches on first use.
 
@@ -186,3 +202,4 @@ make them wrong:
 - 0004 egress policy
 - 0005 replica-local enforcement
 - 0006 credential store ownership and atomic rotation
+- 0007 synchronous per-run call ledger (supersedes the data-plane paragraph of 0003)
