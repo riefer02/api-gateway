@@ -627,9 +627,12 @@ components:
       required: true
       description: |
         Entity id. An id that is blank or only whitespace is a 400: it cannot be
-        addressed in a URL or named in the audit log.
+        addressed in a URL or named in the audit log. Ids are 1-128 characters
+        and may not contain control characters.
       schema:
         type: string
+        minLength: 1
+        maxLength: 128
         pattern: '\S'
     KeyId:
       name: key_id

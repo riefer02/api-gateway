@@ -208,6 +208,16 @@ pub(crate) struct CompletionAudit {
     sent: u64,
 }
 
+/// How a response body ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Completion {
+    Complete,
+    /// The body stream yielded an error after the status line.
+    StreamError,
+    /// The client stopped reading, or the connection was cancelled.
+    Incomplete,
+}
+
 impl CompletionAudit {
     pub(crate) fn new(
         inner: BodyDataStream,
@@ -226,22 +236,28 @@ impl CompletionAudit {
         }
     }
 
-    fn finish(&mut self, stream_error: bool, incomplete: bool) {
+    fn finish(&mut self, completion: Completion) {
         let Some(mut event) = self.event.take() else {
             return;
         };
 
-        if stream_error {
-            event.decision = "deny";
+        match completion {
+            Completion::Complete => {}
+            Completion::StreamError => {
+                event.decision = "deny";
 
-            if let Some(detail) = event.detail.as_object_mut() {
-                detail.insert("stream_error".to_owned(), serde_json::Value::Bool(true));
+                if let Some(detail) = event.detail.as_object_mut() {
+                    detail.insert("stream_error".to_owned(), serde_json::Value::Bool(true));
+                }
             }
-        } else if incomplete && let Some(detail) = event.detail.as_object_mut() {
-            // A client that stops reading is not an upstream failure. Mark the
-            // body incomplete without turning a normal SSE disconnect into a
-            // denial.
-            detail.insert("incomplete".to_owned(), serde_json::Value::Bool(true));
+            Completion::Incomplete => {
+                if let Some(detail) = event.detail.as_object_mut() {
+                    // A client that stops reading is not an upstream failure.
+                    // Mark the body incomplete without turning a normal SSE
+                    // disconnect into a denial.
+                    detail.insert("incomplete".to_owned(), serde_json::Value::Bool(true));
+                }
+            }
         }
 
         event.occurred_at = time::OffsetDateTime::now_utc();
@@ -267,11 +283,11 @@ impl Stream for CompletionAudit {
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(Some(Err(error))) => {
-                this.finish(true, false);
+                this.finish(Completion::StreamError);
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(None) => {
-                this.finish(false, false);
+                this.finish(Completion::Complete);
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -290,9 +306,9 @@ impl Drop for CompletionAudit {
             .is_some_and(|expected| self.sent >= expected);
 
         if delivered_everything {
-            self.finish(false, false);
+            self.finish(Completion::Complete);
         } else {
-            self.finish(false, true);
+            self.finish(Completion::Incomplete);
         }
     }
 }

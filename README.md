@@ -299,7 +299,8 @@ Each row carries the tenant, OIDC subject, assistant client, MCP method, tool, d
 status, latency, request id, and token id. Payloads, tokens, and verifier material never
 appear. Writes go through a bounded queue and a batched insert; a full queue increments
 `gateway_data_audit_dropped_total` rather than slowing the request. The audit row is per
-request (a batch names its first tool); the opt-in call ledger below is per `tools/call`.
+request (a batch names its first tool) and is recorded when the response body completes;
+the opt-in call ledger below is per `tools/call`.
 
 ### Per-run call ledger
 
@@ -356,7 +357,8 @@ what it does and does not detect.
   `TRUSTED_PROXIES`. Only then is `X-Forwarded-For`/`X-Real-IP` believed, walking the chain
   right to left and skipping trusted hops. The resolved address drives the per-IP limiter,
   the audit trail, and the `X-Forwarded-For` sent upstream — a spoofed header from an
-  untrusted peer changes nothing.
+  untrusted peer changes nothing. Inbound `traceparent` is accepted as the span parent
+  only from a trusted proxy; a direct caller cannot choose the trace it appears in.
 
 ## Edge cases handled
 

@@ -36,23 +36,22 @@ pub(crate) async fn dispatch(State(state): State<AppState>, request: Request) ->
     };
 
     let status = response.status().as_u16();
-    let expected_bytes = if method == axum::http::Method::HEAD {
-        // A HEAD response advertises the GET length but carries no body; a
-        // body that is never polled must not look incomplete.
-        None
-    } else {
-        response
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-    };
+    let bodyless = method == axum::http::Method::HEAD
+        || status == 204
+        || status == 304
+        || (100..200).contains(&status);
+    let expected_bytes = response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
 
-    if response
-        .body()
-        .size_hint()
-        .exact()
-        .is_some()
+    if bodyless
+        || response
+            .body()
+            .size_hint()
+            .exact()
+            .is_some()
     {
         if let Some(event) = audit.finish(status, started.elapsed()) {
             state.audit.record(event);

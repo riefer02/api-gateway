@@ -104,17 +104,17 @@ tables, and the audit writer remains the only writer to `data_audit_events`.
 | State | Owner | Bound |
 |---|---|---|
 | Route table snapshot | `routing::RouteTableHandle` (arc-swap) | replaced wholesale on version change |
-| Compiled upstream clients | `routing::Upstream` (Arc) | one per (upstream, timeout, audience, scope) |
-| Credential cache | `auth::cache::CachedApiKeyStore` | TTL + entry cap, sharded; tombstoned locally |
+| Compiled upstream clients | `routing::Upstream` (Arc) | one per (upstream, timeout, audience, scope); reused across table swaps |
+| Credential cache | `auth::cache::CachedApiKeyStore` | TTL + entry cap, sharded; tombstoned locally; also caches account status for OAuth |
 | Breakers | `limits::BreakerRegistry` | `MAX_TRACKED_UPSTREAMS`, cleared at the cap |
 | Bulkheads | `limits::BulkheadRegistry` | same cap; permits per upstream |
-| Retry budget | `retry::RetryPolicy` | token bucket |
+| Retry budget | `retry::RetryPolicy` | one token bucket per upstream, `MAX_TRACKED_UPSTREAMS` |
 | JWKS | `auth::oauth::JwksCache` | TTL + single-flight refresh |
 | Exchange tokens | `auth::exchange::TokenExchange` | TTL + (tenant, user, audience) key |
 | MCP tool schemas | `mcp::schema::SchemaCache` | TTL + fields per tool |
 | Audit queue | `audit::ChannelAudit` | mpsc capacity; drops and counts |
 | Audit outbox | `audit_outbox` (Postgres) | drained in bounded batches; commits with the credential mutation |
-| Run sequence state | `ledger` (`run_state`) | one row per run; contended only by that run; retained whole |
+| Run sequence state | `ledger` (`run_state`) | one row per run; an in-process lock serialises its writers; retained whole |
 | Run tool membership | `ledger` (`run_tools`) | bounded by `max_distinct_tools` or the hard 4096-tool ceiling |
 | Readiness | `state::Readiness` | TTL + grace; OAuth replicas also require a cached JWKS |
 

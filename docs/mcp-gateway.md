@@ -112,7 +112,7 @@ The gateway validates tokens and enforces policy; it never issues tokens.
 | Tenant-bound routes | `src/routing.rs`, migration | `routes.tenant_id`; a tenant route is invisible to other tenants and no shorter prefix is used as a fallback. |
 | Tool policy | `src/mcp/`, `routes.tool_policy` | Role → tools; `*` role/tool supported. `tools/call` denied as a JSON-RPC error; `tools/list`/`server/discover` responses are filtered; policy mode requests JSON and an unparseable or non-JSON response fails closed rather than streaming unfiltered. API keys act as the `service` role. Batch requests are enforced on every call; the audit row records the first method/tool. |
 | Upstream token exchange | `src/auth/exchange.rs` | RFC 8693, per-`(subject, audience, scope)` cache, short TTL, `basic` or `client_secret_post`, no inbound-token passthrough. |
-| Per-call audit | `src/audit.rs`, `data_audit_events` | Tenant, subject, assistant, method, tool, decision, status, latency, request id, token id, and a bounded `detail` holding configured token claims and the caller's run id. Bounded queue, drop metric, batched insert, retention. |
+| Per-call audit | `src/audit.rs`, `data_audit_events` | Tenant, subject, assistant, method, tool, decision, status, latency, request id, token id, and a bounded `detail` holding configured token claims, the caller's run id, the sequence rule, and stream completion flags. Recorded when the response body completes, so a stream error is a `deny` with `stream_error`. Bounded queue, drop metric, batched insert, retention. |
 | Per-run call ledger | `src/ledger.rs`, `call_ledger` | Opt-in with a `sequence` policy and `X-Run-Id`. Synchronous, gap-free `seq` per `(tenant_id, run_id)`, per-run SHA-256 chain, integer units/cost, whole-run retention. A ledger write failure denies the call. `admin ledger verify` walks one run or a tenant. |
 | Per-route timing | `routing.rs`, migration | `request_timeout_ms`, `max_response_bytes` (`0` = unlimited); streamed bodies have an idle timeout; global values are defaults and `MAX_REQUEST_TIMEOUT_SECS` is the hard cap. |
 | CORS and Origin validation | `src/app.rs` | Exact origins only, when configured; preflight before auth; a present unlisted `Origin` is refused; upstream `Access-Control-*` headers are stripped. Add vendor origins if the assistant sends one. Browser clients that use tools annotated with `x-mcp-header` also need those specific `Mcp-Param-*` names in the CORS allow-list; ChatGPT/Claude server-side calls do not. |
@@ -173,7 +173,7 @@ CREATE TABLE data_audit_events (
     latency_ms INTEGER,
     request_id TEXT,
     token_id TEXT,
-    detail JSONB NOT NULL DEFAULT '{}' -- reserved; the writer currently leaves it empty
+    detail JSONB NOT NULL DEFAULT '{}' -- claims, run id, sequence rule, stream flags
 );
 ```
 

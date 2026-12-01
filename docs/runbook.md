@@ -274,10 +274,11 @@ calls; v1 units are calls, so there is no separate unit limit. Rows written befo
 release may carry the legacy `rule=max_units`; the migration folded the effective limit
 (the smaller of `max_calls` and `max_units`) into `max_calls`.
 `max_distinct_tools` and `deny_after` use the run's actual tool membership. A denial
-writes a ledger row with its rule and never reaches the upstream. A partially denied
-JSON-RPC batch forwards only
-the allowed calls and returns per-item errors for the rest. A ledger write failure denies
-the call: evidence is not optional on an opted-in route.
+writes a ledger row with its rule and never reaches the upstream. A JSON-RPC batch that
+the **sequence policy** partially denies forwards only the allowed calls and returns
+per-item errors for the rest. A batch that fails the **allowlist** or argument validation
+is rejected whole and answers every request id; nothing executes. A ledger write failure
+denies the call: evidence is not optional on an opted-in route.
 
 Read one run's ledger:
 
