@@ -67,6 +67,11 @@ api-gateway admin tenant suspend acme
 Reactivate with `client activate` / `tenant activate`. Both actions require the
 `tenants:write` admin scope, and `tenant list` / `client list` require `accounts:read`.
 
+Suspension applies to **every** auth method. API keys carry the account status in
+the credential row; OAuth has no such row, so the gateway checks the account
+status through the same cache and revokes it over the same channel. A tenant
+that is suspended therefore stops OAuth traffic too, not only API-key traffic.
+
 During a rolling upgrade, replicas still running the previous build do not understand the
 `tenant:`/`client:` invalidation payloads; finish the rollout before relying on immediate
 suspension across the fleet. Until then, those replicas fall back to
@@ -91,7 +96,8 @@ Symptoms: OAuth requests return `503 service_unavailable`, logs mention
 - An unknown `kid` triggers one refresh per cooldown (`10 s`). A rotation inside that
   window is delayed, not rejected forever.
 - A valid token is never downgraded to `401` because the key set is unreachable when
-  a matching cached key exists.
+  a matching cached key exists. A stale key set is served while a single background
+  refresh runs; a request does not wait on the issuer.
 - Alert on `gateway_auth_failures_total{reason="oauth_unavailable"}`.
 
 ## Token exchange failure
@@ -115,6 +121,12 @@ api-gateway admin route put billing-v1 \
 
 A replica that fails to load a new table keeps serving the last good snapshot and logs
 `route table refresh failed`.
+
+When editing an upstream over HTTP, omit the fields you do not mean to change.
+`PUT /v1/upstreams/{id}` preserves the stored `timeout_ms`, `audience`, and
+`exchange_scope`; an explicit `null` clears the audience or scope and stops token
+exchange for that upstream. The CLI `upstream put` is a full definition and applies
+its flag defaults.
 
 ## Circuit breaker stuck open
 
@@ -197,7 +209,9 @@ Watch `gateway_data_audit_dropped_total` and
 `gateway_data_audit_write_failures_total`: a non-zero rate means the queue or the
 database cannot keep up, and the audit trail has gaps. The ledger does not drop; a
 ledger write failure is a denial and is visible as `gateway_sequence_denials_total`
-with `rule="ledger_write_failed"`.
+with `rule="ledger_write_failed"`. Writers for one run are serialized in-process,
+so a burst of parallel calls with the same `x-run-id` queues instead of exhausting
+the optimistic retry budget; the database CAS remains the cross-replica guard.
 
 ## Roll back a tool policy
 
@@ -342,6 +356,12 @@ first. Rolling back below this release also drops `call_ledger`, `run_state`, an
 The sequence policy shape is forward-only too. An older admin binary writes `window` with
 every sequence policy, and this release rejects that field. Finish the rollout before
 changing a sequence policy; a policy written by the old binary would fail route compile.
+
+The audit chain tolerates one rolling-upgrade shape. A replica from before the `chained`
+marker writes a valid `row_hash` but leaves `chained=false`; the verifier treats it as a
+legacy hashed row, verifies its contents, and continues. A row with **no hash** after the
+chain has started is still a break — that is the shape a blanked hash produces. Finish the
+rollout so new rows carry the marker, and run `admin audit verify` afterwards.
 
 ## Database outage
 

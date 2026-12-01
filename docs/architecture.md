@@ -17,7 +17,7 @@ request id → CORS/Origin → metrics → trace → panic guard → deadline �
   ▼
 reject unsafe path → IP limit → authenticate → tenant limit → user limit
   → resolve route → authorize scopes → MCP policy → run sequence/ledger
-  → upstream auth → breakers → bulkhead → proxy → audit
+  → upstream auth → breakers → bulkhead → proxy → audit at body completion
   │
   ▼
 allowlisted upstream
@@ -82,7 +82,7 @@ and everyone may depend on it. That is what lets a new setting be added in one f
 |---|---|---|---|
 | Credentials | `src/auth/store/` | `ApiKeyStore` impls | Rotation is one transaction; audit intent commits through `audit_outbox`; see ADR 0006 |
 | Routes, upstreams | `src/admin/routes.rs` → `src/routing.rs` | admin (write), compiler (read) | The compiler re-validates every row at boot; the write path applies the same validators |
-| Tenants, clients | `src/admin/accounts.rs` | `AdminService` | Status changes are audited and clear every replica's credential cache; deletes are `RESTRICT`ed and reported as 409 |
+| Tenants, clients | `src/admin/accounts.rs` | `AdminService` | Status changes are audited, clear every replica's credential cache, and apply to OAuth as well as API keys; deletes are `RESTRICT`ed and reported as 409 |
 | Control-plane audit | `src/admin/audit.rs` | append-only hash chain | Drained from the durable outbox; never edited; verified by a command (ADR 0003) |
 | Data-plane audit | `src/audit.rs` | bounded queue, batch writer | Off the request path; may drop (ADR 0003) |
 | Call ledger | `src/ledger.rs` | synchronous writer on opted-in routes | Per-run chain; `call_ledger`, `run_state`, `run_tools`; fail closed; see ADR 0007 |
@@ -171,6 +171,10 @@ here.
   opens.
 - **Control-plane writes serialise** on one advisory lock so the audit chain has a single
   writer (ADR 0003). Fine at operator speed; it is not a bulk-import path.
+- **Route resolution is indexed by path segment.** A table swap reuses an upstream client
+  when its configuration is unchanged, so a route edit does not drain every pool.
+- **Data-plane audit is recorded when the response body completes.** A stream that fails
+  after its headers is a `deny` with `stream_error` in the detail, not an allowed success.
 - **The call ledger is synchronous and opt-in.** An opted-in route pays one Postgres
   transaction per request (or per call in a batch) before dispatch. That is the price of
   evidence; routes without a `sequence` block do not pay it. See the measured p50/p99 in

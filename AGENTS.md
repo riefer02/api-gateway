@@ -31,6 +31,9 @@ Delete anything a linter, test, or type already enforces. No repo tours.
 - `unwrap`/`expect` are allowed only in bootstrap and tests.
 - All environment access lives in `src/config.rs`. A new setting needs a validation
   rule and a test in the same change.
+- Account status applies to every auth method. OAuth has no credential row, so it uses
+  the cached `ApiKeyStore::account_status` lookup; never read the credential tables on
+  the request path for this.
 - Caller identity comes from `ConnectInfo` inserted in `run_server`. Forwarding headers are
   believed only when the peer is in `TRUSTED_PROXIES` (`src/net.rs`); never read them
   directly.
@@ -46,10 +49,11 @@ Delete anything a linter, test, or type already enforces. No repo tours.
   chain. The `detail` payload holds identifiers only — never tokens or verifier material.
 - Limits and breakers are in-process state (`src/limits.rs`). They are per replica and
   deliberately not shared; do not add cross-request locks outside those structures.
-  The per-run ledger is the narrow sequential-protocol exception (ADR 0007): it contends
-  only with its own run. The JWKS and token-exchange caches are the other exception:
-  their locks are short, and the JWKS refresh mutex is a single-flight fetch, never held
-  across a proxied request.
+  The per-run ledger is the narrow sequential-protocol exception (ADR 0007): writers for
+  one run are serialized in-process by a bounded lock map, and the database CAS remains
+  the cross-replica guard. The JWKS and token-exchange caches are the other exception:
+  their locks are short; the JWKS refresh is a single-flight background fetch, and a
+  cached key is served while it runs.
 - Anything personal — local deploy config, credentials, scratch notes — lives in
   `.local/`, which is gitignored. Never reference a personal path from tracked files.
 - Tracked docs stay product-neutral: no customer, employer, prospect, or internal project

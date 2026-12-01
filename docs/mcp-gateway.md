@@ -132,7 +132,11 @@ Measured guarantees worth keeping in tests:
 - A tool call is never retried (it carries a body).
 - A response over the route cap is refused or truncated explicitly.
 - A partially denied batch never forwards the denied calls; the client gets a per-item
-  JSON-RPC error for each.
+  JSON-RPC error for each. An allowlist or invalid-arguments rejection rejects the whole
+  batch (nothing executes) and answers every request id, so a client cannot wait forever
+  for a call that was dropped.
+- A body on a non-POST method is refused on an enforcing route, including an HTTP/2 body
+  that carries neither `Content-Length` nor `Transfer-Encoding`.
 - A ledger write failure denies the call before dispatch.
 - Editing a ledger row, deleting a middle row, deleting the tail, editing the derived
   `run_state` counters, or editing `run_tools` membership makes `admin ledger verify`

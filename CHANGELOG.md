@@ -5,6 +5,56 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Security
+
+- **Account suspension applies to OAuth, not only API keys.** `tenant suspend` and
+  `client suspend` now reject OAuth callers whose tenant/client row is suspended. The
+  status is read through the cached credential store and invalidated over the existing
+  revocation channel, so the request path stays in memory after the first lookup.
+- **A body on a non-POST method cannot bypass an MCP tool policy.** On an enforcing route
+  the gateway now buffers any non-POST body and refuses it, instead of trusting
+  `Content-Length`/`Transfer-Encoding` and forwarding an HTTP/2 DATA-frame body unparsed.
+- **Admin write bodies reject unknown fields, and an upstream PUT preserves omitted
+  security fields.** A typo is a 400 rather than a silently ignored policy or scope.
+  `PUT /v1/upstreams/{id}` keeps the stored `timeout_ms`, `audience`, and
+  `exchange_scope` when they are omitted; `null` clears the audience/scope. Previously a
+  base-URL-only update disabled token exchange and reset a long timeout to 10 s.
+- **Filtered and merged responses are no longer shared-cacheable.** A per-caller
+  `tools/list` or partially denied batch is sent with `Cache-Control: private, no-store`,
+  `Vary: Authorization`, and without the upstream's `ETag`/`Last-Modified`/`Content-MD5`.
+- **A caller-supplied `traceparent` is honoured only from a trusted proxy**, matching the
+  rule the outbound proxy already applied to trace headers.
+
+### Fixed
+
+- **A batch denial answers every request id.** An allowlist or argument rejection used to
+  execute none of the batch's calls but return an error for only the one that tripped the
+  policy; clients waited forever for the rest. Every id in the rejected batch now gets a
+  response.
+- **The data-plane audit is recorded when the response body completes.** A stream that
+  fails after its headers is now a `deny` with `stream_error` in the detail and a full
+  latency, instead of an allowed `200`.
+- **A rolling deploy no longer produces a false audit-chain break.** A pre-marker replica's
+  valid, hashed row is verified as a legacy row; the writer links to the last row with a
+  hash, not the last row with the marker. A row with no hash after the chain starts is
+  still a break.
+- **Writers for one run are serialized in-process.** A burst of parallel calls with the
+  same `x-run-id` queues on a bounded per-run lock instead of exhausting the eight
+  optimistic attempts and being denied as `ledger_write_failed`. The database CAS remains
+  the cross-replica boundary.
+- **A stale JWKS is served while a single background refresh runs.** A JWKS latency event
+  no longer blocks every OAuth request behind the refresh mutex for the fetch timeout.
+- **Retry budgets are per upstream.** One failing upstream can no longer spend the tokens
+  that would have retried a transient failure on a healthy one.
+- **Route resolution is indexed by path segment and upstream clients survive a table
+  swap.** Both remove cliffs that scaled with route count and reload frequency.
+- **`/ready` does not queue behind a hung database ping, and rate-limit eviction drops the
+  least recently used bucket** instead of an arbitrary key.
+- **`expires_in_days` is bounded to 1–3650** so a hostile expiry cannot panic the admin
+  handler, and entity ids are bounded to 128 characters without control characters.
+- **`admin ledger verify --tenant` pages run ids** instead of loading every run into
+  memory, and `run_state.updated_at` is indexed for retention.
+
 ### Added
 
 - **Tenant and client lifecycle endpoints.** `GET /v1/tenants`, `GET /v1/tenants/{id}`,

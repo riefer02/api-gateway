@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -58,6 +58,9 @@ pub(crate) struct UpstreamPolicy {
 pub(crate) struct RouteTable {
     version: i64,
     routes: Vec<CompiledRoute>,
+    /// Prefix to indices into `routes`, so resolution walks the path's segment
+    /// boundaries instead of every configured route.
+    by_prefix: HashMap<String, Vec<usize>>,
     upstream_policy: UpstreamPolicy,
 }
 
@@ -95,27 +98,27 @@ impl RouteTable {
         path: &str,
         tenant: Option<&str>,
     ) -> RouteMatch<'_> {
-        let Some(prefix) = self
-            .routes
-            .iter()
-            .find(|route| path_is_within(path, &route.path_prefix))
-            .map(|route| route.path_prefix.as_str())
+        let Some(indices) = candidate_prefixes(path)
+            .into_iter()
+            .find_map(|prefix| self.by_prefix.get(prefix))
         else {
             return RouteMatch::NotFound;
         };
 
+        let prefix = self.routes[indices[0]]
+            .path_prefix
+            .as_str();
         let mut allowed: Vec<Method> = Vec::new();
         let tenant_owns_prefix = tenant.is_some_and(|tenant| {
-            self.routes.iter().any(|route| {
+            indices.iter().any(|index| {
+                let route = &self.routes[*index];
                 route.path_prefix == prefix && route.tenant_id.as_deref() == Some(tenant)
             })
         });
 
-        for route in self
-            .routes
-            .iter()
-            .filter(|route| route.path_prefix == prefix)
-        {
+        for index in indices {
+            let route = &self.routes[*index];
+
             if !route.matches_tenant(tenant) {
                 continue;
             }
@@ -151,17 +154,38 @@ impl RouteTable {
         RouteMatch::MethodNotAllowed(allowed)
     }
 
+    #[cfg(test)]
     fn compile(
         version: i64,
         rows: Vec<RouteRow>,
         routing: &crate::config::RoutingConfig,
         token_exchange_enabled: bool,
     ) -> Result<Self, Vec<String>> {
+        let mut upstreams: HashMap<UpstreamKey, Arc<Upstream>> = HashMap::new();
+
+        Self::compile_into(
+            version,
+            rows,
+            routing,
+            token_exchange_enabled,
+            &mut upstreams,
+        )
+    }
+
+    /// Reuses the clients from `upstreams` when their configuration is
+    /// unchanged. A route-table swap should not drain every connection pool;
+    /// the cache is bounded and reset like the other per-upstream registries.
+    fn compile_into(
+        version: i64,
+        rows: Vec<RouteRow>,
+        routing: &crate::config::RoutingConfig,
+        token_exchange_enabled: bool,
+        upstreams: &mut HashMap<UpstreamKey, Arc<Upstream>>,
+    ) -> Result<Self, Vec<String>> {
         let mut problems = Vec::new();
         let mut routes = Vec::with_capacity(rows.len());
         let mut route_ids = HashSet::new();
         let mut claims = HashSet::new();
-        let mut upstreams: HashMap<UpstreamKey, Arc<Upstream>> = HashMap::new();
 
         for row in rows {
             if !route_ids.insert(row.id.clone()) {
@@ -188,7 +212,7 @@ impl RouteTable {
                 &row,
                 routing,
                 token_exchange_enabled,
-                &mut upstreams,
+                &mut *upstreams,
                 &mut problems,
             );
 
@@ -260,6 +284,7 @@ impl RouteTable {
 
         Ok(Self {
             version,
+            by_prefix: build_prefix_index(&routes),
             routes,
             upstream_policy: UpstreamPolicy {
                 pool_max_idle_per_host: routing.pool_max_idle_per_host,
@@ -275,6 +300,7 @@ impl RouteTable {
 
         Self {
             version,
+            by_prefix: build_prefix_index(&routes),
             routes,
             // Tests drive wiremock on loopback, so the fixture relaxes the
             // egress policy the way `.env.example` does for development.
@@ -287,6 +313,11 @@ impl RouteTable {
 }
 
 type UpstreamKey = (String, String, u64, Option<String>, Option<String>);
+
+/// Bound on the client cache carried across table compiles. Same reasoning as
+/// the breaker and bulkhead registries: the control plane can create
+/// upstreams indefinitely, and a pool is safe to drop once no table uses it.
+const MAX_CACHED_UPSTREAMS: usize = 4_096;
 
 fn sort_routes(routes: &mut [CompiledRoute]) {
     routes.sort_by(|left, right| {
@@ -304,6 +335,49 @@ fn sort_routes(routes: &mut [CompiledRoute]) {
                     .cmp(&left.tenant_id.is_some()),
             )
     });
+}
+
+fn build_prefix_index(routes: &[CompiledRoute]) -> HashMap<String, Vec<usize>> {
+    let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+
+    for (position, route) in routes.iter().enumerate() {
+        index
+            .entry(route.path_prefix.clone())
+            .or_default()
+            .push(position);
+    }
+
+    index
+}
+
+/// Every prefix of `path` that ends on a segment boundary, longest first.
+/// A route prefix can only match on one of these, so looking them up is
+/// equivalent to scanning every route and costs segments rather than routes.
+fn candidate_prefixes(path: &str) -> Vec<&str> {
+    let mut prefixes = Vec::new();
+    let mut end = path.len();
+
+    loop {
+        let candidate = &path[..end];
+
+        if prefixes.last().copied() != Some(candidate) {
+            prefixes.push(candidate);
+        }
+
+        match path[..end].rfind('/') {
+            Some(0) => {
+                if candidate != "/" {
+                    prefixes.push("/");
+                }
+
+                break;
+            }
+            Some(index) => end = index,
+            None => break,
+        }
+    }
+
+    prefixes
 }
 
 impl CompiledRoute {
@@ -348,19 +422,6 @@ fn translate_path(path: &str, prefix: &str, rewrite: Option<&str>) -> String {
         Some(rewrite) => format!("{rewrite}{remainder}"),
         None if remainder.is_empty() => "/".to_owned(),
         None => remainder.to_owned(),
-    }
-}
-
-/// Prefix matching respects segment boundaries: `/api` matches `/api` and
-/// `/api/v1`, never `/apix`.
-fn path_is_within(path: &str, prefix: &str) -> bool {
-    if prefix == "/" {
-        return path.starts_with('/');
-    }
-
-    match path.strip_prefix(prefix) {
-        Some(remainder) => remainder.is_empty() || remainder.starts_with('/'),
-        None => false,
     }
 }
 
@@ -647,6 +708,10 @@ fn compile_upstream(
         return Some(Arc::clone(upstream));
     }
 
+    if cache.len() >= MAX_CACHED_UPSTREAMS {
+        cache.clear();
+    }
+
     let client = match reqwest::Client::builder()
         .connect_timeout(timeout)
         // A redirect could leave the allowlisted host, so the gateway never
@@ -831,6 +896,9 @@ pub(crate) struct RouteSource {
     pool: PgPool,
     routing: crate::config::RoutingConfig,
     token_exchange_enabled: bool,
+    /// Clients survive a table swap when their configuration is unchanged, so
+    /// a route edit does not discard every pooled connection.
+    upstreams: Mutex<HashMap<UpstreamKey, Arc<Upstream>>>,
 }
 
 impl RouteSource {
@@ -843,6 +911,7 @@ impl RouteSource {
             pool,
             routing,
             token_exchange_enabled,
+            upstreams: Mutex::new(HashMap::new()),
         }
     }
 
@@ -897,8 +966,24 @@ impl RouteSource {
 
         transaction.commit().await?;
 
-        let table = RouteTable::compile(version, rows, &self.routing, self.token_exchange_enabled)
-            .map_err(RouteTableError::Invalid)?;
+        // Compilation is synchronous, so the cache lock is never held across an
+        // await. The clients it returns are Arc-shared with any old snapshot
+        // that is still serving requests.
+        let table = {
+            let mut upstreams = self
+                .upstreams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            RouteTable::compile_into(
+                version,
+                rows,
+                &self.routing,
+                self.token_exchange_enabled,
+                &mut upstreams,
+            )
+            .map_err(RouteTableError::Invalid)?
+        };
 
         // The effective upstream policy is worth one line: it is the setting
         // nobody can read back from a reqwest client at runtime.
@@ -1205,6 +1290,20 @@ mod tests {
             table.resolve(&HttpMethod::GET, "/apix", None),
             RouteMatch::NotFound
         ));
+    }
+
+    #[test]
+    fn candidate_prefixes_are_segment_boundaries_longest_first() {
+        assert_eq!(
+            candidate_prefixes("/api/v1/people"),
+            vec!["/api/v1/people", "/api/v1", "/api", "/"]
+        );
+        assert_eq!(candidate_prefixes("/api"), vec!["/api", "/"]);
+        assert_eq!(candidate_prefixes("/"), vec!["/"]);
+        assert_eq!(
+            candidate_prefixes("/api/people/"),
+            vec!["/api/people/", "/api/people", "/api", "/"]
+        );
     }
 
     #[test]

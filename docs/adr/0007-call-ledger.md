@@ -94,6 +94,11 @@ tens of milliseconds). Exhaustion is a failure, not an overshoot: the call is
 denied and the audit row records `ledger_write_failed`. Different runs touch
 different rows and never block each other.
 
+Within one replica, a bounded map of per-run async mutexes serializes writers
+before they start the transaction, so the optimistic CAS is exercised only
+across replicas. The map is cleared at its cap; a guard already handed out keeps
+its own allocation, and the database CAS remains the correctness boundary.
+
 Rejected alternatives:
 
 | Alternative | Why not |
