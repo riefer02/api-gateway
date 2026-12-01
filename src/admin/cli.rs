@@ -83,8 +83,26 @@ pub(crate) enum AdminCommand {
         #[command(subcommand)]
         command: AuditCommand,
     },
+    /// Inspect the synchronous per-run call ledger
+    Ledger {
+        #[command(subcommand)]
+        command: LedgerCommand,
+    },
     /// Apply pending migrations (explicit; the other admin commands do not)
     Migrate,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum LedgerCommand {
+    /// Walk one run or a tenant and report the first break
+    Verify {
+        /// Tenant the run belongs to. Required: run ids are tenant-scoped.
+        #[arg(long)]
+        tenant: String,
+        /// Verify only this run; omit to verify every run in the tenant.
+        #[arg(long)]
+        run: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -446,6 +464,7 @@ async fn dispatch(
         }
         AdminCommand::Route { command } => run_route_command(&service, &actor, command).await?,
         AdminCommand::Audit { command } => run_audit_command(&service, command).await?,
+        AdminCommand::Ledger { command } => run_ledger_command(&service, command).await?,
         AdminCommand::Migrate => {}
     }
 
@@ -585,6 +604,60 @@ async fn run_audit_command(
                 println!("\nmore: --cursor {cursor}");
             }
         }
+    }
+
+    Ok(())
+}
+
+async fn run_ledger_command(
+    service: &AdminService,
+    command: LedgerCommand,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match command {
+        LedgerCommand::Verify { tenant, run } => match run {
+            Some(run_id) => {
+                let report = service
+                    .verify_run_ledger(&tenant, &run_id)
+                    .await?;
+
+                if let Some(broken) = report.broken {
+                    return Err(format!(
+                        "ledger chain broken at tenant `{}` run `{}` seq {}: {}",
+                        broken.tenant_id, broken.run_id, broken.seq, broken.reason
+                    )
+                    .into());
+                }
+
+                println!(
+                    "chain intact: {} rows, seq {}..{}",
+                    report.verified,
+                    report.first_seq.unwrap_or(0),
+                    report.last_seq.unwrap_or(0)
+                );
+            }
+            None => {
+                let report = service
+                    .verify_tenant_ledger(&tenant)
+                    .await?;
+
+                if let Some(broken) = report.broken {
+                    return Err(format!(
+                        "ledger chain broken at tenant `{}` run `{}` seq {}: {}",
+                        broken.tenant_id, broken.run_id, broken.seq, broken.reason
+                    )
+                    .into());
+                }
+
+                if report.runs == 0 {
+                    println!("no runs for tenant `{tenant}`");
+                } else {
+                    println!(
+                        "chain intact: {} runs, {} rows",
+                        report.runs, report.verified
+                    );
+                }
+            }
+        },
     }
 
     Ok(())

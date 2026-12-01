@@ -73,6 +73,7 @@ pub(crate) fn router(
         .route("/v1/routes/{id}", put(put_route).delete(delete_route))
         .route("/v1/audit", get(list_audit))
         .route("/v1/data-audit", get(list_data_audit))
+        .route("/v1/runs/{run_id}/ledger", get(list_run_ledger))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             enforce_admin_deadline,
@@ -1159,6 +1160,106 @@ async fn list_data_audit(
     }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunLedgerQuery {
+    /// Required: a run id is only unique inside a tenant.
+    tenant: String,
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+struct LedgerView {
+    occurred_at: String,
+    tenant_id: String,
+    run_id: String,
+    seq: i64,
+    prev_hash: String,
+    chain_hash: String,
+    subject: Option<String>,
+    assistant: Option<String>,
+    auth_method: String,
+    mcp_method: String,
+    route_id: String,
+    tool_name: String,
+    decision: String,
+    rule: Option<String>,
+    units: i64,
+    unit_kind: String,
+    cumulative_units: i64,
+    cost_micros: i64,
+    cumulative_cost_micros: i64,
+    request_bytes: Option<i64>,
+    response_bytes: Option<i64>,
+    request_id: Option<String>,
+    token_id: Option<String>,
+    detail: serde_json::Value,
+}
+
+impl From<crate::ledger::LedgerEntry> for LedgerView {
+    fn from(entry: crate::ledger::LedgerEntry) -> Self {
+        Self {
+            occurred_at: entry.occurred_at.to_string(),
+            tenant_id: entry.tenant_id,
+            run_id: entry.run_id,
+            seq: entry.seq,
+            prev_hash: hex::encode(entry.prev_hash),
+            chain_hash: hex::encode(entry.chain_hash),
+            subject: entry.subject,
+            assistant: entry.assistant,
+            auth_method: entry.auth_method,
+            mcp_method: entry.mcp_method,
+            route_id: entry.route_id,
+            tool_name: entry.tool_name,
+            decision: entry.decision,
+            rule: entry.rule,
+            units: entry.units,
+            unit_kind: entry.unit_kind,
+            cumulative_units: entry.cumulative_units,
+            cost_micros: entry.cost_micros,
+            cumulative_cost_micros: entry.cumulative_cost_micros,
+            request_bytes: entry.request_bytes,
+            response_bytes: entry.response_bytes,
+            request_id: entry.request_id,
+            token_id: entry.token_id,
+            detail: entry.detail,
+        }
+    }
+}
+
+async fn list_run_ledger(
+    State(state): State<AdminState>,
+    Extension(actor): Extension<Actor>,
+    Path(run_id): Path<String>,
+    ApiQuery(query): ApiQuery<RunLedgerQuery>,
+) -> Result<Json<ListResponse<LedgerView>>, AppError> {
+    actor.require(AdminScope::AuditRead)?;
+
+    if run_id.trim().is_empty() {
+        return Err(AppError::bad_request("run id must not be blank"));
+    }
+
+    if query.tenant.trim().is_empty() {
+        return Err(AppError::bad_request("tenant must not be blank"));
+    }
+
+    let page = PageRequest::new(query.limit, query.cursor)?;
+    let entries = state
+        .service
+        .list_run_ledger(page, &query.tenant, &run_id)
+        .await?;
+
+    Ok(Json(ListResponse {
+        items: entries
+            .items
+            .into_iter()
+            .map(LedgerView::from)
+            .collect(),
+        next_cursor: entries.next_cursor,
+    }))
+}
+
 #[cfg(test)]
 mod scope_tests {
     use super::*;
@@ -1167,6 +1268,15 @@ mod scope_tests {
     use tower::ServiceExt;
 
     fn scoped_router(accounts: &[(&str, &str, &[&str])]) -> Router {
+        router_with_pool(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://test:test@127.0.0.1:5432/test")
+                .expect("lazy pool"),
+            accounts,
+        )
+    }
+
+    fn router_with_pool(pool: sqlx::PgPool, accounts: &[(&str, &str, &[&str])]) -> Router {
         let accounts = accounts
             .iter()
             .map(|(name, token, scopes)| AdminToken {
@@ -1181,9 +1291,7 @@ mod scope_tests {
 
         router(
             Arc::new(AdminService::new(
-                sqlx::postgres::PgPoolOptions::new()
-                    .connect_lazy("postgres://test:test@127.0.0.1:5432/test")
-                    .expect("lazy pool"),
+                pool,
                 Arc::new(crate::auth::KeyVerifier::new(SecretString::new("pepper"))),
                 crate::routing::test_routing(),
                 Arc::new(crate::auth::store::InMemoryApiKeyStore::default()),
@@ -1253,6 +1361,174 @@ mod scope_tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn the_ledger_requires_a_tenant_and_the_audit_scope() {
+        let auditor = scoped_router(&[("auditor", "auditor-token-0123", &["audit:read"])]);
+
+        let missing_tenant = auditor
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/runs/run-1/ledger")
+                    .header("authorization", "Bearer auditor-token-0123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_tenant.status(), StatusCode::BAD_REQUEST);
+
+        let blank_tenant = auditor
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/runs/run-1/ledger?tenant=")
+                    .header("authorization", "Bearer auditor-token-0123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blank_tenant.status(), StatusCode::BAD_REQUEST);
+
+        let forbidden = scoped_router(&[("operator", "operator-token-0123", &["keys:write"])])
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/runs/run-1/ledger?tenant=acme")
+                    .header("authorization", "Bearer operator-token-0123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        let reaches_service = auditor
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/runs/run-1/ledger?tenant=acme")
+                    .header("authorization", "Bearer auditor-token-0123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reaches_service.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the scope check passed; the lazy test pool is the only failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_ledger_endpoint_returns_rows_and_a_seq_cursor() {
+        let Some(pool) = crate::testing::pg_pool().await else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+
+        let tenant = crate::testing::unique("ledger-http");
+        let run_id = crate::testing::unique("run");
+        let context = crate::ledger::LedgerContext {
+            tenant_id: tenant.clone(),
+            run_id: run_id.clone(),
+            subject: Some("user-1".to_owned()),
+            assistant: Some("client-1".to_owned()),
+            auth_method: "oauth".to_owned(),
+            route_id: "mcp".to_owned(),
+            request_id: Some("req-1".to_owned()),
+            token_id: None,
+            detail: serde_json::json!({}),
+            request_bytes: Some(12),
+        };
+        let calls: Vec<crate::ledger::LedgerCall> = ["a", "b"]
+            .iter()
+            .map(|tool| crate::ledger::LedgerCall {
+                tool_name: (*tool).to_owned(),
+                cost_micros: 0,
+            })
+            .collect();
+
+        crate::ledger::record_calls(
+            &pool,
+            &crate::mcp::SequencePolicy::default(),
+            &context,
+            &calls,
+        )
+        .await
+        .expect("ledger rows");
+
+        let app = router_with_pool(
+            pool.clone(),
+            &[("auditor", "auditor-token-0123", &["audit:read"])],
+        );
+
+        let uri = format!("/v1/runs/{run_id}/ledger?tenant={tenant}&limit=1");
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header("authorization", "Bearer auditor-token-0123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let first_body = axum::body::to_bytes(first.into_body(), 16_384)
+            .await
+            .unwrap();
+        let first_body: serde_json::Value = serde_json::from_slice(&first_body).unwrap();
+        assert_eq!(
+            first_body["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(first_body["items"][0]["seq"], 1);
+        assert_eq!(
+            first_body["items"][0]["prev_hash"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+        let cursor = first_body["next_cursor"]
+            .as_str()
+            .expect("next cursor");
+
+        let second = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("{uri}&cursor={cursor}"))
+                    .header("authorization", "Bearer auditor-token-0123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+
+        let second_body = axum::body::to_bytes(second.into_body(), 16_384)
+            .await
+            .unwrap();
+        let second_body: serde_json::Value = serde_json::from_slice(&second_body).unwrap();
+        assert_eq!(
+            second_body["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(second_body["items"][0]["seq"], 2);
+        assert!(second_body["next_cursor"].is_null());
+
+        crate::ledger::delete_run_for_test(&pool, &tenant, &run_id).await;
     }
 
     #[tokio::test]

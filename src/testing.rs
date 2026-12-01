@@ -53,10 +53,15 @@ pub(crate) fn lazy_pool() -> sqlx::PgPool {
 /// A database for the tests that need one. Skips when `DATABASE_URL` is unset,
 /// and fails with a hint when it is set but unusable — never a silent skip.
 pub(crate) async fn pg_pool() -> Option<sqlx::PgPool> {
+    pg_pool_with_max(2).await
+}
+
+/// A pool sized for a test that deliberately runs writers concurrently.
+pub(crate) async fn pg_pool_with_max(max_connections: u32) -> Option<sqlx::PgPool> {
     let url = std::env::var("DATABASE_URL").ok()?;
 
     let pool = PgPoolOptions::new()
-        .max_connections(2)
+        .max_connections(max_connections)
         .connect(&url)
         .await
         .unwrap_or_else(|error| {

@@ -14,8 +14,9 @@ use crate::{
     audit::AuditDraft,
     auth,
     error::AppError,
+    ledger::{self, LedgerCall, LedgerContext, LedgerDecision},
     limits::{Decision, RateLimiter},
-    mcp::{self, ToolFilter},
+    mcp::{self, BatchDenials, ToolFilter},
     net::{ClientIp, TrustedProxies},
     proxy::{self, ForwardOptions},
     routing,
@@ -52,7 +53,8 @@ pub(crate) async fn dispatch(State(state): State<AppState>, request: Request) ->
 
 /// The request pipeline, in one readable place:
 /// reject malformed paths -> IP limit -> authenticate -> tenant/user limits ->
-/// resolve route -> authorize -> MCP policy -> upstream auth -> proxy.
+/// resolve route -> authorize -> MCP policy -> run sequence/ledger ->
+/// upstream auth -> proxy.
 ///
 /// Authentication comes before resolution so an unauthenticated caller cannot
 /// probe which prefixes exist by comparing 401 with 404.
@@ -152,11 +154,20 @@ async fn handle(
         });
     }
 
-    let (mut request, filter_tools) =
-        match apply_tool_policy(state, request, route, &identity, audit, rate_headers).await? {
-            PolicyOutcome::Forward(request, filter) => (request, filter),
-            PolicyOutcome::Deny(response) => return Ok(response),
-        };
+    let (mut request, filter_tools, batch_denials) = match apply_tool_policy(
+        state,
+        request,
+        route,
+        &identity,
+        audit,
+        rate_headers,
+        run_id.as_deref(),
+    )
+    .await?
+    {
+        PolicyOutcome::Forward(request, filter, denials) => (request, filter, denials),
+        PolicyOutcome::Deny(response) => return Ok(response),
+    };
 
     let upstream_authorization = upstream_authorization(state, route, &identity).await?;
     let timeout = route.effective_timeout(state.default_request_timeout, state.max_request_timeout);
@@ -165,7 +176,7 @@ async fn handle(
         .unwrap_or(state.max_response_bytes);
     let response_cap = buffered_cap(
         requested_cap,
-        filter_tools.is_some(),
+        filter_tools.is_some() || batch_denials.is_some(),
         state.mcp_filter_max_bytes,
     );
 
@@ -208,6 +219,7 @@ async fn handle(
             ForwardOptions {
                 upstream_authorization,
                 filter_tools,
+                batch_denials,
                 response_cap,
                 stream_idle_timeout: state.stream_idle_timeout,
             },
@@ -279,10 +291,11 @@ impl futures_core::Stream for PermitStream {
 /// policy. Returns the rebuilt request and, for `tools/list`, the set used to
 /// filter the response.
 enum PolicyOutcome {
-    Forward(Request, Option<ToolFilter>),
+    Forward(Request, Option<ToolFilter>, Option<BatchDenials>),
     Deny(Response),
 }
 
+#[allow(clippy::too_many_arguments)] // The pipeline keeps its steps explicit.
 async fn apply_tool_policy(
     state: &AppState,
     request: Request,
@@ -290,10 +303,11 @@ async fn apply_tool_policy(
     identity: &auth::Principal,
     audit: &mut AuditDraft,
     rate_headers: &mut HeaderMap,
+    run_id: Option<&str>,
 ) -> Result<PolicyOutcome, AppError> {
     if !route.tool_policy.is_enforcing() {
         let request = limit_undeclared_body(request, state.body_limit).await?;
-        return Ok(PolicyOutcome::Forward(request, None));
+        return Ok(PolicyOutcome::Forward(request, None, None));
     }
 
     // Only POST carries JSON-RPC messages. A legacy GET is the server-to-client
@@ -316,7 +330,7 @@ async fn apply_tool_policy(
         }
 
         let request = limit_undeclared_body(request, state.body_limit).await?;
-        return Ok(PolicyOutcome::Forward(request, None));
+        return Ok(PolicyOutcome::Forward(request, None, None));
     }
 
     // Built once per request and shared into the response path; the set is
@@ -404,8 +418,12 @@ async fn apply_tool_policy(
                     }),
             });
 
-            // Per-tool quota. Only calls the policy already allowed reach
-            // here, so a caller cannot mint buckets by inventing names.
+            let named_tools = !allowed.is_all();
+            let ledger_active = route.tool_policy.sequence.is_some() && run_id.is_some();
+
+            // Per-tool quota runs before the ledger, as it did before sequence
+            // policy existed: a request shed here never reaches a dispatch and
+            // must not appear as a call the run touched.
             if let Some(limiter) = state.limits.tool.as_ref() {
                 for call in &evaluated.calls {
                     // A wildcard grant has no bounded set of tool names, so
@@ -421,21 +439,152 @@ async fn apply_tool_policy(
                 }
             }
 
-            let named_tools = !allowed.is_all();
+            // The ledger decision is per call, in request order. A route with
+            // no sequence block, or a request with no run id, skips the write
+            // entirely and behaves exactly as before.
+            let decisions = match (route.tool_policy.sequence.as_ref(), run_id) {
+                (Some(policy), Some(run_id)) if !evaluated.calls.is_empty() => {
+                    let calls: Vec<LedgerCall> = evaluated
+                        .calls
+                        .iter()
+                        .map(|call| LedgerCall {
+                            tool_name: call.name.clone(),
+                            cost_micros: policy.cost_for(&call.name),
+                        })
+                        .collect();
+                    let context = LedgerContext {
+                        tenant_id: identity.tenant_id.as_str().to_owned(),
+                        run_id: run_id.to_owned(),
+                        subject: identity.subject.clone(),
+                        assistant: Some(identity.client_id.as_str().to_owned()),
+                        auth_method: identity.auth_method.as_str().to_owned(),
+                        route_id: route.id.clone(),
+                        request_id: crate::request_context::current(),
+                        token_id: identity.token_id.clone(),
+                        detail: audit.detail(),
+                        request_bytes: Some(i64::try_from(bytes.len()).unwrap_or(i64::MAX)),
+                    };
 
-            for call in &evaluated.calls {
-                count_tool_call(identity, &call.name, "allow", named_tools);
+                    match ledger::record_calls(&state.db, policy, &context, &calls).await {
+                        Ok(decisions) => decisions,
+                        Err(error) => {
+                            tracing::warn!(%error, "call ledger write failed; denying request");
+                            audit.mcp(
+                                Some("tools/call"),
+                                evaluated
+                                    .calls
+                                    .first()
+                                    .map(|call| call.name.as_str()),
+                            );
+                            audit.deny();
+                            audit.rule("ledger_write_failed");
+
+                            for call in &evaluated.calls {
+                                count_sequence_denial(identity, "ledger_write_failed");
+                                count_tool_call(identity, &call.name, "deny", false);
+                            }
+
+                            let denials: Vec<serde_json::Value> = evaluated
+                                .calls
+                                .iter()
+                                .map(|call| {
+                                    mcp::rpc_error_value(
+                                        -32000,
+                                        call.id.clone(),
+                                        "run ledger unavailable; call not executed",
+                                    )
+                                })
+                                .collect();
+
+                            return Ok(PolicyOutcome::Deny(denial_response(
+                                evaluated.batch,
+                                denials,
+                            )));
+                        }
+                    }
+                }
+                _ => Vec::new(),
+            };
+
+            let mut allowed_calls: Vec<&mcp::ToolCall> = Vec::with_capacity(evaluated.calls.len());
+            let mut denied_calls: Vec<(&mcp::ToolCall, crate::mcp::SequenceRule)> = Vec::new();
+            let mut remove = std::collections::HashSet::new();
+            let mut denials = Vec::new();
+
+            for (index, call) in evaluated.calls.iter().enumerate() {
+                match decisions
+                    .get(index)
+                    .copied()
+                    .unwrap_or(LedgerDecision::Allow)
+                {
+                    LedgerDecision::Allow => allowed_calls.push(call),
+                    LedgerDecision::Deny(rule) => {
+                        remove.insert(evaluated.call_indices[index]);
+                        denied_calls.push((call, rule));
+                        denials.push(mcp::rpc_error_value(
+                            -32000,
+                            call.id.clone(),
+                            &format!(
+                                "tool `{}` denied by run policy `{}`",
+                                call.name,
+                                rule.as_str()
+                            ),
+                        ));
+                    }
+                }
             }
 
-            if let Ok(length) = HeaderValue::from_str(&bytes.len().to_string()) {
+            if let Some((call, rule)) = denied_calls.first() {
+                audit.mcp(Some("tools/call"), Some(&call.name));
+                audit.deny();
+                audit.rule(rule.as_str());
+            }
+
+            for (call, rule) in &denied_calls {
+                count_tool_call(identity, &call.name, "deny", false);
+                count_sequence_denial(identity, rule.as_str());
+            }
+
+            for call in &allowed_calls {
+                count_tool_call(identity, &call.name, "allow", named_tools);
+
+                if ledger_active {
+                    count_run_call(identity, &call.name, named_tools);
+                }
+            }
+
+            let body = if denied_calls.is_empty() {
+                bytes.to_vec()
+            } else {
+                // Remove denied calls before forwarding. Sending the full
+                // batch would execute them, which is the opposite of a deny.
+                match mcp::without_calls(&bytes, &remove) {
+                    Some(body) => body,
+                    None => {
+                        return Ok(PolicyOutcome::Deny(denial_response(
+                            evaluated.batch,
+                            denials,
+                        )));
+                    }
+                }
+            };
+
+            if let Ok(length) = HeaderValue::from_str(&body.len().to_string()) {
                 parts
                     .headers
                     .insert(header::CONTENT_LENGTH, length);
             }
 
+            let batch_denials = if denials.is_empty() {
+                None
+            } else {
+                Some(BatchDenials { responses: denials })
+            };
+
             Ok(PolicyOutcome::Forward(
-                Request::from_parts(parts, Body::from(bytes)),
+                Request::from_parts(parts, Body::from(body)),
                 filter,
+                batch_denials,
             ))
         }
         Err(mcp::McpError::InvalidArguments { tool, id, reason }) => {
@@ -564,6 +713,27 @@ fn header_mismatch(message: &str) -> PolicyOutcome {
         .into_response();
 
     PolicyOutcome::Deny(response)
+}
+
+/// A denial response for one call or a whole batch. HTTP 200 is deliberate:
+/// MCP clients treat a non-2xx response as a transport failure, not a tool
+/// error they can render.
+fn denial_response(batch: bool, denials: Vec<serde_json::Value>) -> Response {
+    let body = if batch || denials.len() > 1 {
+        serde_json::Value::Array(denials)
+    } else {
+        denials
+            .into_iter()
+            .next()
+            .unwrap_or(serde_json::Value::Null)
+    };
+
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        Body::from(serde_json::to_vec(&body).unwrap_or_default()),
+    )
+        .into_response()
 }
 
 /// Exchanges the caller's token for one addressed to this upstream. A route
@@ -724,6 +894,33 @@ fn tool_metric_label<'a>(tool: &'a str, decision: &str, bounded: bool) -> &'a st
     } else {
         tool
     }
+}
+
+fn count_sequence_denial(identity: &auth::Principal, rule: &str) {
+    metrics::counter!(
+        crate::metric_names::SEQUENCE_DENIALS_TOTAL,
+        "tenant" => identity.tenant_id.as_str().to_owned(),
+        "rule" => rule.to_owned(),
+    )
+    .increment(1);
+}
+
+fn count_run_call(identity: &auth::Principal, tool: &str, bounded: bool) {
+    let tool = tool_metric_label(tool, "allow", bounded);
+
+    metrics::counter!(
+        crate::metric_names::RUN_CALLS_TOTAL,
+        "tenant" => identity.tenant_id.as_str().to_owned(),
+    )
+    .increment(1);
+
+    metrics::counter!(
+        crate::metric_names::RUN_UNITS_TOTAL,
+        "tenant" => identity.tenant_id.as_str().to_owned(),
+        "tool" => tool.to_owned(),
+        "unit_kind" => "call",
+    )
+    .increment(1);
 }
 
 /// The response cap actually applied. A filtered `tools/list` has to be held

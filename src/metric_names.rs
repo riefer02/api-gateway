@@ -27,6 +27,11 @@ pub(crate) const MCP_INVALID_PARAMS_TOTAL: &str = "gateway_mcp_invalid_params_to
 pub(crate) const MCP_SCHEMA_SKIPPED_TOTAL: &str = "gateway_mcp_schema_skipped_total";
 pub(crate) const MCP_TOOL_CALLS_TOTAL: &str = "gateway_mcp_tool_calls_total";
 
+pub(crate) const LEDGER_CHAIN_BREAKS_TOTAL: &str = "gateway_ledger_chain_breaks_total";
+pub(crate) const RUN_UNITS_TOTAL: &str = "gateway_run_units_total";
+pub(crate) const SEQUENCE_DENIALS_TOTAL: &str = "gateway_sequence_denials_total";
+pub(crate) const RUN_CALLS_TOTAL: &str = "gateway_run_calls_total";
+
 pub(crate) const DATA_AUDIT_DROPPED_TOTAL: &str = "gateway_data_audit_dropped_total";
 pub(crate) const DATA_AUDIT_WRITE_FAILURES_TOTAL: &str = "gateway_data_audit_write_failures_total";
 pub(crate) const DATA_AUDIT_SHUTDOWN_TIMEOUTS_TOTAL: &str =
@@ -61,6 +66,10 @@ pub(crate) const ALL: &[&str] = &[
     MCP_INVALID_PARAMS_TOTAL,
     MCP_SCHEMA_SKIPPED_TOTAL,
     MCP_TOOL_CALLS_TOTAL,
+    LEDGER_CHAIN_BREAKS_TOTAL,
+    RUN_UNITS_TOTAL,
+    SEQUENCE_DENIALS_TOTAL,
+    RUN_CALLS_TOTAL,
     DATA_AUDIT_DROPPED_TOTAL,
     DATA_AUDIT_WRITE_FAILURES_TOTAL,
     DATA_AUDIT_SHUTDOWN_TIMEOUTS_TOTAL,

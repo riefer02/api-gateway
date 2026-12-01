@@ -2,6 +2,110 @@ use super::*;
 use crate::testing::{pg_pool, unique};
 
 #[tokio::test]
+async fn the_ledger_listing_and_verification_are_tenant_scoped_and_paginated() {
+    let Some(pool) = pg_pool().await else {
+        eprintln!("skipping: DATABASE_URL is not set");
+        return;
+    };
+
+    let store: Arc<dyn ApiKeyStore> = Arc::new(auth::store::InMemoryApiKeyStore::default());
+    let service = AdminService::new(
+        pool.clone(),
+        Arc::new(KeyVerifier::new(crate::config::SecretString::new("pepper"))),
+        crate::routing::test_routing(),
+        store,
+        std::time::Duration::from_secs(300),
+        false,
+    );
+
+    let tenant = unique("ledger-admin");
+    let run_id = unique("run");
+    let context = crate::ledger::LedgerContext {
+        tenant_id: tenant.clone(),
+        run_id: run_id.clone(),
+        subject: Some("user-1".to_owned()),
+        assistant: Some("client-1".to_owned()),
+        auth_method: "oauth".to_owned(),
+        route_id: "mcp".to_owned(),
+        request_id: Some("req-1".to_owned()),
+        token_id: None,
+        detail: serde_json::json!({}),
+        request_bytes: Some(12),
+    };
+    let calls: Vec<crate::ledger::LedgerCall> = ["a", "b", "c"]
+        .iter()
+        .map(|tool| crate::ledger::LedgerCall {
+            tool_name: (*tool).to_owned(),
+            cost_micros: 0,
+        })
+        .collect();
+
+    crate::ledger::record_calls(
+        &pool,
+        &crate::mcp::SequencePolicy::default(),
+        &context,
+        &calls,
+    )
+    .await
+    .expect("ledger rows");
+
+    let first = service
+        .list_run_ledger(
+            PageRequest::new(Some(2), None).expect("page"),
+            &tenant,
+            &run_id,
+        )
+        .await
+        .expect("first page");
+    assert_eq!(first.items.len(), 2);
+    let cursor = first.next_cursor.expect("next cursor");
+
+    let second = service
+        .list_run_ledger(
+            PageRequest::new(Some(2), Some(cursor)).expect("page"),
+            &tenant,
+            &run_id,
+        )
+        .await
+        .expect("second page");
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.items[0].seq, 3);
+    assert!(second.next_cursor.is_none());
+
+    let report = service
+        .verify_run_ledger(&tenant, &run_id)
+        .await
+        .expect("verify");
+    assert_eq!(report.verified, 3);
+    assert_eq!(report.broken, None);
+
+    let other_tenant = service
+        .list_run_ledger(
+            PageRequest::new(Some(10), None).expect("page"),
+            &unique("other-tenant"),
+            &run_id,
+        )
+        .await;
+    assert!(
+        matches!(other_tenant, Err(AdminError::NotFound { .. })),
+        "a run under another tenant must not be confirmed"
+    );
+
+    sqlx::query("DELETE FROM call_ledger WHERE tenant_id = $1 AND run_id = $2")
+        .bind(&tenant)
+        .bind(&run_id)
+        .execute(&pool)
+        .await
+        .ok();
+    sqlx::query("DELETE FROM run_state WHERE tenant_id = $1 AND run_id = $2")
+        .bind(&tenant)
+        .bind(&run_id)
+        .execute(&pool)
+        .await
+        .ok();
+}
+
+#[tokio::test]
 async fn deleting_a_referenced_tenant_is_a_conflict() {
     let Some(pool) = pg_pool().await else {
         eprintln!("skipping: DATABASE_URL is not set");
@@ -300,6 +404,7 @@ async fn a_route_round_trips_tenant_policy_deadline_and_cap() {
     let policy = ToolPolicy {
         mode: crate::mcp::ToolMode::AllowList,
         roles: std::collections::HashMap::from([("support".to_owned(), vec!["search".to_owned()])]),
+        sequence: None,
     };
 
     service
@@ -455,6 +560,7 @@ async fn a_partial_route_update_preserves_security_fields() {
     let policy = ToolPolicy {
         mode: crate::mcp::ToolMode::AllowList,
         roles: std::collections::HashMap::from([("support".to_owned(), vec!["search".to_owned()])]),
+        sequence: None,
     };
 
     service

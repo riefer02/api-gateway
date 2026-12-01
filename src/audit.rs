@@ -45,6 +45,10 @@ pub(crate) struct AuditDraft {
     token_id: Option<String>,
     asserted: std::collections::BTreeMap<String, String>,
     run_id: Option<String>,
+    /// The first sequence rule that denied a call in this request. Absent for
+    /// routes without a sequence policy, which keeps their audit rows
+    /// byte-identical to the previous release.
+    sequence_rule: Option<String>,
 }
 
 impl AuditDraft {
@@ -87,18 +91,15 @@ impl AuditDraft {
         self.run_id = run_id.map(str::to_owned);
     }
 
-    pub(crate) fn finish(self, status: u16, latency: Duration) -> Option<DataAuditEvent> {
-        let tenant_id = self.tenant_id?;
-        let auth_method = self.auth_method?;
-        // Only requests that reached a route are per-call audit; unauthenticated
-        // probes and authenticated 404s would otherwise be an unbounded write
-        // amplifier. The status also drives the fallback decision: a 429, 502,
-        // or 408 is not an "allow".
-        let route_id = self.route_id?;
-        let decision = self
-            .decision
-            .unwrap_or(if status < 400 { "allow" } else { "deny" });
+    /// Records the rule behind a sequence denial. The ledger has the per-call
+    /// rule; this is the request-level summary an operator sees first.
+    pub(crate) fn rule(&mut self, rule: &str) {
+        self.sequence_rule = Some(rule.to_owned());
+    }
 
+    /// The `detail` value as it will be written. Exposed so the ledger can
+    /// carry the same identifiers without duplicating the assembly.
+    pub(crate) fn detail(&self) -> serde_json::Value {
         let mut detail = serde_json::Map::new();
 
         if !self.asserted.is_empty() {
@@ -115,6 +116,29 @@ impl AuditDraft {
             );
         }
 
+        if let Some(rule) = &self.sequence_rule {
+            detail.insert(
+                "sequence_rule".to_owned(),
+                serde_json::Value::String(rule.clone()),
+            );
+        }
+
+        serde_json::Value::Object(detail)
+    }
+
+    pub(crate) fn finish(self, status: u16, latency: Duration) -> Option<DataAuditEvent> {
+        let detail = self.detail();
+        let tenant_id = self.tenant_id?;
+        let auth_method = self.auth_method?;
+        // Only requests that reached a route are per-call audit; unauthenticated
+        // probes and authenticated 404s would otherwise be an unbounded write
+        // amplifier. The status also drives the fallback decision: a 429, 502,
+        // or 408 is not an "allow".
+        let route_id = self.route_id?;
+        let decision = self
+            .decision
+            .unwrap_or(if status < 400 { "allow" } else { "deny" });
+
         Some(DataAuditEvent {
             occurred_at: time::OffsetDateTime::now_utc(),
             tenant_id,
@@ -129,7 +153,7 @@ impl AuditDraft {
             latency_ms: u64::try_from(latency.as_millis()).unwrap_or(u64::MAX),
             request_id: crate::request_context::current(),
             token_id: self.token_id,
-            detail: serde_json::Value::Object(detail),
+            detail,
         })
     }
 }
@@ -427,6 +451,24 @@ mod tests {
 
         assert_eq!(event.detail["claims"]["project_id"], "proj-42");
         assert_eq!(event.detail["run_id"], "run-1");
+    }
+
+    #[test]
+    fn a_sequence_rule_joins_the_detail_for_an_opted_in_route() {
+        let mut draft = AuditDraft::default();
+        draft.identity("acme", None, None, "api_key", None);
+        draft.route("mcp");
+        draft.mcp(Some("tools/call"), Some("search"));
+        draft.run_id(Some("run-1"));
+        draft.deny();
+        draft.rule("max_calls");
+
+        let event = draft
+            .finish(200, Duration::from_millis(5))
+            .expect("event");
+
+        assert_eq!(event.detail["run_id"], "run-1");
+        assert_eq!(event.detail["sequence_rule"], "max_calls");
     }
 
     #[test]

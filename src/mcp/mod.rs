@@ -21,6 +21,12 @@ const MAX_TOOLS_PER_ROLE: usize = 1_024;
 const MAX_NAME_LEN: usize = 256;
 const MAX_BATCH: usize = 64;
 const MAX_TOTAL_TOOLS: usize = 4_096;
+const MAX_SEQUENCE_RULES: usize = 64;
+const MAX_SEQUENCE_THEN: usize = 64;
+const MAX_UNIT_COSTS: usize = 256;
+/// Hard ceiling on a run's distinct-tool set. It also bounds a `*` grant,
+/// which has no bounded set of tool names of its own.
+pub(crate) const MAX_DISTINCT_TOOLS: u64 = 4_096;
 
 /// Stored on the route as JSONB, validated on write and again at compile time.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +38,151 @@ pub(crate) struct ToolPolicy {
     /// tool name allows every tool for that role.
     #[serde(default)]
     pub(crate) roles: HashMap<String, Vec<String>>,
+    /// Optional per-run sequence policy. Honoured only for `allow_list`
+    /// routes; omitted means the route behaves exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sequence: Option<SequencePolicy>,
+}
+
+/// A run-level policy evaluated before dispatch. `window` is deliberately a
+/// one-variant enum: the run is the only scope with a defined sequence.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SequencePolicy {
+    #[serde(default)]
+    pub(crate) window: SequenceWindow,
+    #[serde(default)]
+    pub(crate) max_calls: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_distinct_tools: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_units: Option<u64>,
+    /// Ordered rules: once a tool matching `tool` has been called in the run,
+    /// later tools matching one of `then` are denied.
+    #[serde(default)]
+    pub(crate) deny_after: Vec<DenyAfter>,
+    /// Optional integer cost per tool, in micros. `*` is the default for tools
+    /// without an exact entry. Never used to infer payload content.
+    #[serde(default)]
+    pub(crate) unit_cost_micros: HashMap<String, u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SequenceWindow {
+    #[default]
+    Run,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DenyAfter {
+    pub(crate) tool: String,
+    pub(crate) then: Vec<String>,
+}
+
+/// The fixed vocabulary a sequence denial may use. The names are wire and
+/// database values; do not rename one without a migration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SequenceRule {
+    MaxCalls,
+    MaxDistinctTools,
+    MaxUnits,
+    DenyAfter,
+    /// Reserved for the deferred approval workflow. No v1 code emits it; the
+    /// name is fixed here so it cannot drift when the workflow is added.
+    #[allow(dead_code)]
+    ApprovalRequired,
+}
+
+impl SequenceRule {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::MaxCalls => "max_calls",
+            Self::MaxDistinctTools => "max_distinct_tools",
+            Self::MaxUnits => "max_units",
+            Self::DenyAfter => "deny_after",
+            Self::ApprovalRequired => "sequence_approval_required",
+        }
+    }
+}
+
+impl SequencePolicy {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        for (name, value) in [
+            ("max_calls", self.max_calls),
+            ("max_distinct_tools", self.max_distinct_tools),
+            ("max_units", self.max_units),
+        ] {
+            if value.is_some_and(|value| value > i64::MAX as u64) {
+                return Err(format!("{name} must fit in a signed 64-bit integer"));
+            }
+        }
+
+        if self
+            .max_distinct_tools
+            .is_some_and(|max| max > MAX_DISTINCT_TOOLS)
+        {
+            return Err(format!(
+                "max_distinct_tools must not exceed {MAX_DISTINCT_TOOLS}"
+            ));
+        }
+
+        if self.deny_after.len() > MAX_SEQUENCE_RULES {
+            return Err(format!(
+                "sequence policy may name at most {MAX_SEQUENCE_RULES} deny_after rules"
+            ));
+        }
+
+        for rule in &self.deny_after {
+            validate_tool_pattern("deny_after.tool", &rule.tool)?;
+
+            if rule.then.is_empty() {
+                return Err("deny_after.then must name at least one tool pattern".to_owned());
+            }
+
+            if rule.then.len() > MAX_SEQUENCE_THEN {
+                return Err(format!(
+                    "deny_after.then may name at most {MAX_SEQUENCE_THEN} patterns"
+                ));
+            }
+
+            for pattern in &rule.then {
+                validate_tool_pattern("deny_after.then", pattern)?;
+            }
+        }
+
+        if self.unit_cost_micros.len() > MAX_UNIT_COSTS {
+            return Err(format!(
+                "unit_cost_micros may name at most {MAX_UNIT_COSTS} tools"
+            ));
+        }
+
+        for (tool, cost) in &self.unit_cost_micros {
+            validate_name("unit_cost_micros tool", tool)?;
+
+            if tool != "*" && tool.contains('*') {
+                return Err("unit_cost_micros keys must be exact tool names or `*`".to_owned());
+            }
+
+            if *cost > i64::MAX as u64 {
+                return Err(
+                    "unit_cost_micros values must fit in a signed 64-bit integer".to_owned(),
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The integer cost recorded for one call. Exact names win, then `*`.
+    pub(crate) fn cost_for(&self, tool: &str) -> u64 {
+        self.unit_cost_micros
+            .get(tool)
+            .copied()
+            .or_else(|| self.unit_cost_micros.get("*").copied())
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +235,14 @@ impl ToolPolicy {
             return Err("an allow-list policy must grant at least one role".to_owned());
         }
 
+        if let Some(sequence) = &self.sequence {
+            if !self.is_enforcing() {
+                return Err("a sequence policy requires mode `allow_list`".to_owned());
+            }
+
+            sequence.validate()?;
+        }
+
         Ok(())
     }
 
@@ -127,6 +286,36 @@ fn validate_name(kind: &str, value: &str) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// A tool pattern is an exact name or a single trailing `*` prefix. Keeping
+/// the syntax this small makes matching deterministic and reviewable.
+fn validate_tool_pattern(kind: &str, pattern: &str) -> Result<(), String> {
+    validate_name(kind, pattern)?;
+
+    let stars = pattern
+        .chars()
+        .filter(|character| *character == '*')
+        .count();
+
+    if stars > 1 || (stars == 1 && !pattern.ends_with('*')) {
+        return Err(format!(
+            "{kind} may contain at most one `*`, and only as the final character"
+        ));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn tool_pattern_matches(pattern: &str, tool: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+
+    match pattern.strip_suffix('*') {
+        Some(prefix) => tool.starts_with(prefix),
+        None => pattern == tool,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -230,6 +419,13 @@ pub(crate) trait CallValidator {
     fn validate(&self, tool: &str, arguments: Option<&Value>) -> Result<(), String>;
 }
 
+/// Per-call errors for a batch that was partially denied. The allowed calls
+/// were forwarded; these responses are merged with the upstream response.
+#[derive(Clone, Debug)]
+pub(crate) struct BatchDenials {
+    pub(crate) responses: Vec<Value>,
+}
+
 /// A request the gateway understood well enough to audit and authorize.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EvaluatedRequest {
@@ -241,6 +437,9 @@ pub(crate) struct EvaluatedRequest {
     pub(crate) protocol_version: Option<String>,
     /// Every `tools/call` in the request, in order. Batches may hold several.
     pub(crate) calls: Vec<ToolCall>,
+    /// The message index in the original object or array for each call, so a
+    /// partially denied batch can be rebuilt without executing denied calls.
+    pub(crate) call_indices: Vec<usize>,
 }
 
 /// Parses the request, enforces the tool policy, and returns the method and tool
@@ -257,8 +456,9 @@ pub(crate) fn evaluate(
     let mut wants_tools_list = false;
     let mut protocol_version = None;
     let mut calls = Vec::new();
+    let mut call_indices = Vec::new();
 
-    for message in messages {
+    for (index, message) in messages.into_iter().enumerate() {
         if message.jsonrpc != "2.0" {
             return Err(McpError::Malformed("jsonrpc must be `2.0`"));
         }
@@ -317,6 +517,7 @@ pub(crate) fn evaluate(
                 name: tool.to_owned(),
                 id: message.id.clone(),
             });
+            call_indices.push(index);
 
             // Prefer a tool call for audit attribution: a batch may also carry
             // initialize/notifications that would otherwise hide the call.
@@ -336,6 +537,7 @@ pub(crate) fn evaluate(
         batch,
         protocol_version,
         calls,
+        call_indices,
     })
 }
 
@@ -368,17 +570,72 @@ fn parse(body: &[u8]) -> Result<Vec<RpcMessage>, McpError> {
 }
 
 /// A JSON-RPC error body. Server errors use the reserved implementation band.
-pub(crate) fn rpc_error_body(code: i64, id: Option<Value>, message: &str) -> Vec<u8> {
-    let body = json!({
+pub(crate) fn rpc_error_value(code: i64, id: Option<Value>, message: &str) -> Value {
+    json!({
         "jsonrpc": "2.0",
         "id": id.unwrap_or(Value::Null),
         "error": {
             "code": code,
             "message": message,
         }
-    });
+    })
+}
 
-    serde_json::to_vec(&body).unwrap_or_default()
+pub(crate) fn rpc_error_body(code: i64, id: Option<Value>, message: &str) -> Vec<u8> {
+    serde_json::to_vec(&rpc_error_value(code, id, message)).unwrap_or_default()
+}
+
+/// Removes the `tools/call` messages at the given message indices. Returns
+/// `None` when the request would be left empty, which is how a fully denied
+/// batch becomes a response without an upstream call.
+pub(crate) fn without_calls(body: &[u8], remove: &HashSet<usize>) -> Option<Vec<u8>> {
+    if remove.is_empty() {
+        return Some(body.to_vec());
+    }
+
+    let value: Value = serde_json::from_slice(body).ok()?;
+
+    match value {
+        Value::Array(messages) => {
+            let mut kept = Vec::with_capacity(messages.len());
+
+            for (index, message) in messages.into_iter().enumerate() {
+                if !remove.contains(&index) {
+                    kept.push(message);
+                }
+            }
+
+            if kept.is_empty() {
+                return None;
+            }
+
+            serde_json::to_vec(&Value::Array(kept)).ok()
+        }
+        Value::Object(_) => {
+            if remove.contains(&0) {
+                None
+            } else {
+                Some(body.to_vec())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Appends per-call denials to an upstream JSON-RPC response. JSON-RPC batch
+/// responses are unordered by id, so appending is legal; the client matches
+/// each error to its request id.
+pub(crate) fn merge_batch_denials(body: &[u8], denials: &[Value]) -> Option<Vec<u8>> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let mut responses = match value {
+        Value::Array(responses) => responses,
+        Value::Object(_) => vec![value],
+        _ => return None,
+    };
+
+    responses.extend(denials.iter().cloned());
+
+    serde_json::to_vec(&Value::Array(responses)).ok()
 }
 
 /// A denial the model can render. HTTP 200 is deliberate: a non-2xx response
@@ -588,6 +845,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            sequence: None,
         }
     }
 
@@ -828,6 +1086,7 @@ mod tests {
         let empty = ToolPolicy {
             mode: ToolMode::AllowList,
             roles: HashMap::new(),
+            sequence: None,
         };
         assert!(empty.validate().is_err());
 
@@ -843,5 +1102,151 @@ mod tests {
         assert_eq!(value["jsonrpc"], "2.0");
         assert_eq!(value["id"], 7);
         assert_eq!(value["error"]["code"], -32000);
+    }
+
+    #[test]
+    fn a_sequence_policy_is_optional_and_absent_from_the_old_json_shape() {
+        let policy = policy(ToolMode::AllowList, &[("support", &["search"])]);
+        let value = serde_json::to_value(&policy).expect("json");
+
+        assert!(
+            value.get("sequence").is_none(),
+            "a route without a sequence block must serialize exactly as before"
+        );
+
+        let parsed: ToolPolicy =
+            serde_json::from_value(json!({"mode":"allow_list","roles":{"support":["search"]}}))
+                .expect("old policy shape");
+        assert!(parsed.sequence.is_none());
+    }
+
+    #[test]
+    fn a_sequence_policy_requires_allow_list() {
+        let mut policy = policy(ToolMode::Off, &[]);
+        policy.sequence = Some(SequencePolicy::default());
+
+        assert!(policy.validate().is_err());
+
+        policy.mode = ToolMode::AllowList;
+        policy
+            .roles
+            .insert("support".to_owned(), vec!["search".to_owned()]);
+        assert!(policy.validate().is_ok());
+    }
+
+    #[test]
+    fn sequence_patterns_are_exact_or_a_trailing_star() {
+        assert!(tool_pattern_matches("export_*", "export_data"));
+        assert!(tool_pattern_matches("export_*", "export_"));
+        assert!(!tool_pattern_matches("export_*", "pre_export_data"));
+        assert!(tool_pattern_matches("search", "search"));
+        assert!(!tool_pattern_matches("search", "search_all"));
+        assert!(tool_pattern_matches("*", "anything"));
+
+        let mut policy = SequencePolicy::default();
+        policy.deny_after.push(DenyAfter {
+            tool: "ex*port".to_owned(),
+            then: vec!["outbound".to_owned()],
+        });
+        assert!(policy.validate().is_err());
+
+        policy.deny_after[0].tool = "export_*".to_owned();
+        assert!(policy.validate().is_ok());
+    }
+
+    #[test]
+    fn sequence_costs_and_limits_are_bounded() {
+        let mut policy = SequencePolicy {
+            max_calls: Some(i64::MAX as u64 + 1),
+            ..SequencePolicy::default()
+        };
+        assert!(policy.validate().is_err());
+
+        policy.max_calls = Some(40);
+        policy
+            .unit_cost_micros
+            .insert("search".to_owned(), 250);
+        policy
+            .unit_cost_micros
+            .insert("*".to_owned(), 1);
+        policy.validate().expect("valid policy");
+
+        assert_eq!(policy.cost_for("search"), 250);
+        assert_eq!(policy.cost_for("other"), 1);
+    }
+
+    #[test]
+    fn the_distinct_tool_ceiling_and_cost_keys_are_bounded() {
+        let mut policy = SequencePolicy {
+            max_distinct_tools: Some(MAX_DISTINCT_TOOLS + 1),
+            ..SequencePolicy::default()
+        };
+        assert!(policy.validate().is_err());
+
+        policy.max_distinct_tools = Some(MAX_DISTINCT_TOOLS);
+        policy
+            .unit_cost_micros
+            .insert("export_*".to_owned(), 1);
+        assert!(policy.validate().is_err());
+
+        policy.unit_cost_micros.clear();
+        policy
+            .unit_cost_micros
+            .insert("export_data".to_owned(), 1);
+        assert!(policy.validate().is_ok());
+    }
+
+    #[test]
+    fn a_batch_can_be_rebuilt_without_denied_calls() {
+        let body = json!([
+            {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"a"}},
+            {"jsonrpc":"2.0","id":2,"method":"tools/list"},
+            {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"b"}}
+        ])
+        .to_string()
+        .into_bytes();
+
+        let rebuilt = without_calls(&body, &HashSet::from([2])).expect("rebuilt");
+        let value: Value = serde_json::from_slice(&rebuilt).unwrap();
+        let messages = value.as_array().unwrap();
+
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["id"], 1);
+        assert_eq!(messages[1]["id"], 2);
+        assert_eq!(
+            without_calls(&body, &HashSet::from([0, 2])).map(|body| body.len()),
+            Some(
+                serde_json::to_vec(&json!([{"jsonrpc":"2.0","id":2,"method":"tools/list"}]))
+                    .unwrap()
+                    .len()
+            )
+        );
+        assert!(without_calls(&body, &HashSet::from([0, 1, 2])).is_none());
+    }
+
+    #[test]
+    fn batch_denials_are_appended_to_the_upstream_response() {
+        let upstream = json!([
+            {"jsonrpc":"2.0","id":1,"result":{"ok":true}}
+        ])
+        .to_string()
+        .into_bytes();
+        let denials = vec![rpc_error_value(-32000, Some(json!(3)), "denied")];
+
+        let merged = merge_batch_denials(&upstream, &denials).expect("merged");
+        let value: Value = serde_json::from_slice(&merged).unwrap();
+        let responses = value.as_array().unwrap();
+
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[1]["id"], 3);
+        assert_eq!(responses[1]["error"]["code"], -32000);
+    }
+
+    #[test]
+    fn the_reserved_approval_rule_name_is_stable() {
+        assert_eq!(
+            SequenceRule::ApprovalRequired.as_str(),
+            "sequence_approval_required"
+        );
     }
 }

@@ -30,7 +30,7 @@ check() {
 check "these modules must not import state (it closes a cycle)" \
     "crate::state" \
     src/auth.rs src/proxy.rs src/net.rs src/routing.rs src/limits.rs \
-    src/retry.rs src/mcp src/error.rs
+    src/retry.rs src/mcp src/error.rs src/ledger.rs
 
 # Credential and route storage each have exactly one owner: the store trait and
 # the routing compiler. SQL anywhere else means a second write path that can

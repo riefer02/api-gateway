@@ -248,10 +248,62 @@ fn app_with_policy_and_config(
     (crate::app::build_app(config, state), token)
 }
 
+/// A route with the caller-supplied pool and a recording audit sink. The
+/// sequence tests need a real database and need to assert what was audited.
+fn app_with_policy_and_pool(
+    upstream_uri: &str,
+    policy: crate::mcp::ToolPolicy,
+    config: &crate::config::Config,
+    pool: sqlx::PgPool,
+) -> (
+    axum::Router,
+    String,
+    std::sync::Arc<testing::RecordingAudit>,
+) {
+    let (mut state, token) =
+        testing::state(config, upstream_uri, std::time::Duration::from_secs(2));
+
+    state.db = pool;
+    state.routes = crate::routing::RouteTableHandle::new(crate::routing::RouteTable::for_tests(
+        1,
+        vec![testing::route(
+            upstream_uri,
+            std::time::Duration::from_secs(2),
+            policy,
+            None,
+            None,
+        )],
+    ));
+
+    let recorder = std::sync::Arc::new(testing::RecordingAudit::default());
+    state.audit = recorder.clone();
+
+    (crate::app::build_app(config, state), token, recorder)
+}
+
+fn unreachable_pool() -> sqlx::PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(50))
+        .connect_lazy("postgres://test:test@127.0.0.1:1/test")
+        .expect("lazy pool")
+}
+
+fn sequence_policy(max_calls: Option<u64>) -> crate::mcp::ToolPolicy {
+    crate::mcp::ToolPolicy {
+        mode: crate::mcp::ToolMode::AllowList,
+        roles: std::collections::HashMap::from([("service".to_owned(), vec!["search".to_owned()])]),
+        sequence: Some(crate::mcp::SequencePolicy {
+            max_calls,
+            ..crate::mcp::SequencePolicy::default()
+        }),
+    }
+}
+
 fn service_policy() -> crate::mcp::ToolPolicy {
     crate::mcp::ToolPolicy {
         mode: crate::mcp::ToolMode::AllowList,
         roles: std::collections::HashMap::from([("service".to_owned(), vec!["search".to_owned()])]),
+        sequence: None,
     }
 }
 
@@ -537,6 +589,7 @@ async fn a_denied_tool_is_a_json_rpc_error_and_an_audit_event() {
     let policy = crate::mcp::ToolPolicy {
         mode: crate::mcp::ToolMode::AllowList,
         roles: std::collections::HashMap::from([("service".to_owned(), vec!["search".to_owned()])]),
+        sequence: None,
     };
 
     state.routes = crate::routing::RouteTableHandle::new(crate::routing::RouteTable::for_tests(
@@ -626,6 +679,7 @@ async fn tools_list_is_filtered_by_policy() {
     let policy = crate::mcp::ToolPolicy {
         mode: crate::mcp::ToolMode::AllowList,
         roles: std::collections::HashMap::from([("service".to_owned(), vec!["search".to_owned()])]),
+        sequence: None,
     };
 
     state.routes = crate::routing::RouteTableHandle::new(crate::routing::RouteTable::for_tests(
@@ -695,6 +749,7 @@ async fn an_unfilterable_tools_list_fails_closed() {
     let policy = crate::mcp::ToolPolicy {
         mode: crate::mcp::ToolMode::AllowList,
         roles: std::collections::HashMap::from([("service".to_owned(), vec!["search".to_owned()])]),
+        sequence: None,
     };
 
     state.routes = crate::routing::RouteTableHandle::new(crate::routing::RouteTable::for_tests(
@@ -749,6 +804,7 @@ async fn a_mcp_method_header_must_agree_with_the_body() {
     let policy = crate::mcp::ToolPolicy {
         mode: crate::mcp::ToolMode::AllowList,
         roles: std::collections::HashMap::from([("service".to_owned(), vec!["search".to_owned()])]),
+        sequence: None,
     };
 
     state.routes = crate::routing::RouteTableHandle::new(crate::routing::RouteTable::for_tests(
@@ -1548,4 +1604,389 @@ async fn proxied_routes_require_authentication() {
         !body.contains("tenant"),
         "error bodies must not leak credential internals"
     );
+}
+
+#[tokio::test]
+async fn a_route_without_a_sequence_block_is_byte_identical_and_never_touches_postgres() {
+    let upstream = wiremock::MockServer::start().await;
+
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "result": {"ok": true}
+            })),
+        )
+        .mount(&upstream)
+        .await;
+
+    let config = testing::config();
+    let (app, token, recorder) = app_with_policy_and_pool(
+        &upstream.uri(),
+        service_policy(),
+        &config,
+        testing::lazy_pool(),
+    );
+
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {"name": "search", "arguments": {}}
+    })
+    .to_string();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/swapi")
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-run-id", "run-unchanged")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response_body = to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let response_body: serde_json::Value = serde_json::from_slice(&response_body).unwrap();
+    assert_eq!(response_body["result"]["ok"], true);
+
+    let events = recorder.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].decision, "allow");
+    assert_eq!(events[0].tool_name.as_deref(), Some("search"));
+    assert_eq!(
+        events[0].detail,
+        serde_json::json!({"run_id": "run-unchanged"}),
+        "no sequence block must not add a ledger rule or any other audit field"
+    );
+}
+
+#[tokio::test]
+async fn a_sequence_block_without_a_run_id_is_inert() {
+    let upstream = wiremock::MockServer::start().await;
+
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "result": {"ok": true}
+            })),
+        )
+        .mount(&upstream)
+        .await;
+
+    let config = testing::config();
+    let (app, token, recorder) = app_with_policy_and_pool(
+        &upstream.uri(),
+        sequence_policy(Some(1)),
+        &config,
+        testing::lazy_pool(),
+    );
+
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {"name": "search", "arguments": {}}
+    })
+    .to_string();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/swapi")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "without x-run-id the feature is off, not a denial"
+    );
+
+    let events = recorder.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].detail, serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn a_ledger_write_failure_denies_the_call_before_dispatch() {
+    let upstream = wiremock::MockServer::start().await;
+
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&upstream)
+        .await;
+
+    let config = testing::config();
+    let (app, token, recorder) = app_with_policy_and_pool(
+        &upstream.uri(),
+        sequence_policy(Some(10)),
+        &config,
+        unreachable_pool(),
+    );
+
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {"name": "search", "arguments": {}}
+    })
+    .to_string();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/swapi")
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-run-id", "run-unavailable")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let response_body = to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let response_body: serde_json::Value = serde_json::from_slice(&response_body).unwrap();
+    assert_eq!(response_body["error"]["code"], -32000);
+    assert!(
+        response_body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("ledger unavailable"))
+    );
+
+    assert_eq!(
+        upstream
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .len(),
+        0,
+        "a call without evidence must not reach the upstream"
+    );
+
+    let events = recorder.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].decision, "deny");
+    assert_eq!(events[0].detail["sequence_rule"], "ledger_write_failed");
+}
+
+#[tokio::test]
+async fn a_sequence_denial_writes_a_ledger_row_and_never_reaches_the_upstream() {
+    let Some(pool) = testing::pg_pool().await else {
+        eprintln!("skipping: DATABASE_URL is not set");
+        return;
+    };
+
+    let upstream = wiremock::MockServer::start().await;
+
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "result": {"ok": true}
+            })),
+        )
+        .mount(&upstream)
+        .await;
+
+    let config = testing::config();
+    let (app, token, recorder) = app_with_policy_and_pool(
+        &upstream.uri(),
+        sequence_policy(Some(1)),
+        &config,
+        pool.clone(),
+    );
+
+    let run_id = testing::unique("route-run");
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {"name": "search", "arguments": {}}
+    })
+    .to_string();
+
+    let request = || {
+        Request::builder()
+            .method("POST")
+            .uri("/swapi")
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-run-id", run_id.clone())
+            .header("content-type", "application/json")
+            .body(Body::from(body.clone()))
+            .unwrap()
+    };
+
+    let first = app
+        .clone()
+        .oneshot(request())
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_body = to_bytes(first.into_body(), 4096)
+        .await
+        .unwrap();
+    let first_body: serde_json::Value = serde_json::from_slice(&first_body).unwrap();
+    assert_eq!(first_body["result"]["ok"], true);
+
+    let second = app.oneshot(request()).await.unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    let second_body = to_bytes(second.into_body(), 4096)
+        .await
+        .unwrap();
+    let second_body: serde_json::Value = serde_json::from_slice(&second_body).unwrap();
+    assert_eq!(second_body["error"]["code"], -32000);
+
+    assert_eq!(
+        upstream
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .len(),
+        1,
+        "the denied call was not forwarded"
+    );
+
+    let rows = crate::ledger::list_run(&pool, "tenant-in-memory", &run_id, None, 10)
+        .await
+        .expect("ledger rows");
+
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].seq, 1);
+    assert_eq!(rows[0].decision, "allow");
+    assert_eq!(rows[0].rule, None);
+    assert_eq!(rows[1].seq, 2);
+    assert_eq!(rows[1].decision, "deny");
+    assert_eq!(rows[1].rule.as_deref(), Some("max_calls"));
+
+    let report = crate::ledger::verify_run(&pool, "tenant-in-memory", &run_id)
+        .await
+        .expect("verify");
+    assert_eq!(report.broken, None);
+
+    let events = recorder.events();
+    let denied = events.last().expect("denial audited");
+    assert_eq!(denied.decision, "deny");
+    assert_eq!(denied.detail["sequence_rule"], "max_calls");
+
+    crate::ledger::delete_run_for_test(&pool, "tenant-in-memory", &run_id).await;
+}
+
+#[tokio::test]
+async fn a_partially_denied_batch_forwards_only_the_allowed_calls() {
+    let Some(pool) = testing::pg_pool().await else {
+        eprintln!("skipping: DATABASE_URL is not set");
+        return;
+    };
+
+    let upstream = wiremock::MockServer::start().await;
+
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"jsonrpc": "2.0", "id": 1, "result": {"ok": 1}},
+                {"jsonrpc": "2.0", "id": 2, "result": {"ok": 2}}
+            ])),
+        )
+        .mount(&upstream)
+        .await;
+
+    let config = testing::config();
+    let (app, token, recorder) = app_with_policy_and_pool(
+        &upstream.uri(),
+        sequence_policy(Some(2)),
+        &config,
+        pool.clone(),
+    );
+
+    let run_id = testing::unique("batch-run");
+    let body = serde_json::json!([
+        {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search"}},
+        {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search"}},
+        {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search"}}
+    ])
+    .to_string();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/swapi")
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-run-id", run_id.clone())
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response_body = to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let response_body: serde_json::Value = serde_json::from_slice(&response_body).unwrap();
+    let responses = response_body
+        .as_array()
+        .expect("batch response");
+
+    assert_eq!(responses.len(), 3);
+    let error = responses
+        .iter()
+        .find(|response| response.get("error").is_some())
+        .expect("per-call denial");
+    assert_eq!(error["id"], 3);
+    assert_eq!(error["error"]["code"], -32000);
+
+    let forwarded = upstream
+        .received_requests()
+        .await
+        .expect("recorded requests");
+    assert_eq!(forwarded.len(), 1);
+    let forwarded_body: serde_json::Value =
+        serde_json::from_slice(&forwarded[0].body).expect("forwarded batch");
+    assert_eq!(
+        forwarded_body
+            .as_array()
+            .expect("batch")
+            .len(),
+        2,
+        "the denied call was removed before forwarding"
+    );
+
+    let rows = crate::ledger::list_run(&pool, "tenant-in-memory", &run_id, None, 10)
+        .await
+        .expect("ledger rows");
+    assert_eq!(rows.len(), 3);
+
+    let events = recorder.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].decision, "deny");
+    assert_eq!(events[0].detail["sequence_rule"], "max_calls");
+
+    crate::ledger::delete_run_for_test(&pool, "tenant-in-memory", &run_id).await;
 }

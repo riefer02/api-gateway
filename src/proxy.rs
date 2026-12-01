@@ -30,6 +30,9 @@ pub(crate) struct ForwardOptions {
     /// Present when the request was `tools/list` and the route enforces a tool
     /// policy; the response is buffered and filtered.
     pub(crate) filter_tools: Option<ToolFilter>,
+    /// Present when a batch was partially denied; the denied calls never
+    /// reached the upstream, and their errors are merged into the response.
+    pub(crate) batch_denials: Option<mcp::BatchDenials>,
     pub(crate) response_cap: u64,
     pub(crate) stream_idle_timeout: Duration,
 }
@@ -356,27 +359,52 @@ async fn into_gateway_response(
     upstream: reqwest::Response,
     options: ForwardOptions,
 ) -> Result<Response, AppError> {
+    let ForwardOptions {
+        filter_tools,
+        batch_denials,
+        response_cap,
+        stream_idle_timeout,
+        ..
+    } = options;
+
     let status = upstream.status();
     let mut headers = inbound_headers(upstream.headers());
 
     if upstream
         .content_length()
-        .is_some_and(|length| length > options.response_cap)
+        .is_some_and(|length| length > response_cap)
     {
         return Err(AppError::ResponseTooLarge);
     }
 
-    if let Some(allowed) = options.filter_tools
-        && status.is_success()
-    {
+    let needs_buffering = batch_denials.is_some() || filter_tools.is_some();
+
+    if needs_buffering && status.is_success() {
         let content_type = headers.get(header::CONTENT_TYPE);
 
         if is_json(content_type) {
-            let body =
-                read_bounded(upstream, options.response_cap, options.stream_idle_timeout).await?;
+            let body = read_bounded(upstream, response_cap, stream_idle_timeout).await?;
+
+            // A partially denied batch was forwarded with only its allowed
+            // calls; append the local errors before any tool-list filtering.
+            let body = match batch_denials {
+                Some(denials) => mcp::merge_batch_denials(&body, &denials.responses)
+                    .ok_or(AppError::BadGateway)?,
+                None => body,
+            };
+
             // Fail closed: a response we cannot parse is not passed through
             // unfiltered, because that would disclose tools outside policy.
-            let body = mcp::filter_tool_list(&body, &allowed).ok_or(AppError::BadGateway)?;
+            let body = match filter_tools {
+                Some(allowed) => {
+                    mcp::filter_tool_list(&body, &allowed).ok_or(AppError::BadGateway)?
+                }
+                None => body,
+            };
+
+            if body.len() as u64 > response_cap {
+                return Err(AppError::ResponseTooLarge);
+            }
 
             headers.remove(header::CONTENT_LENGTH);
             headers.remove(header::TRANSFER_ENCODING);
@@ -388,14 +416,15 @@ async fn into_gateway_response(
             return Ok((status, headers, Body::from(body)).into_response());
         }
 
-        // Policy mode requires a JSON response it can filter. Streaming the
-        // list unfiltered would disclose tools outside policy.
+        // Policy mode requires a JSON response it can parse. Streaming a
+        // partially denied batch unfiltered would hide the local errors and
+        // could disclose tools outside policy.
         return Err(AppError::BadGateway);
     }
 
     let body = Body::from_stream(IdleTimeoutStream::new(
-        CappedStream::new(upstream.bytes_stream(), options.response_cap),
-        options.stream_idle_timeout,
+        CappedStream::new(upstream.bytes_stream(), response_cap),
+        stream_idle_timeout,
     ));
 
     Ok((status, headers, body).into_response())

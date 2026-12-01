@@ -20,6 +20,7 @@ pub(crate) mod audit_read;
 pub(crate) mod cli;
 pub(crate) mod http;
 pub(crate) mod keys;
+pub(crate) mod ledger;
 pub(crate) mod routes;
 
 #[derive(Debug, Error)]
@@ -278,6 +279,7 @@ pub(crate) enum CursorKind {
     Keys,
     Audit,
     DataAudit,
+    Ledger,
 }
 
 impl CursorKind {
@@ -290,6 +292,7 @@ impl CursorKind {
             Self::Keys => "keys",
             Self::Audit => "audit",
             Self::DataAudit => "data-audit",
+            Self::Ledger => "ledger",
         }
     }
 }

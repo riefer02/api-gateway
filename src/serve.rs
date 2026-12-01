@@ -123,6 +123,15 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
             config.data_audit.retention,
         ))
     });
+    // The ledger follows the data-audit retention window. It is a separate
+    // table with a separate writer, but a second knob would only invite the
+    // two windows to disagree in an incident review.
+    let ledger_retention_task = (!config.data_audit.retention.is_zero()).then(|| {
+        tokio::spawn(crate::ledger::run_retention(
+            pool.clone(),
+            config.data_audit.retention,
+        ))
+    });
 
     let mut revocation_task = None;
 
@@ -263,6 +272,9 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
     outbox_task.abort();
     audit_task.abort();
     if let Some(task) = data_retention_task {
+        task.abort();
+    }
+    if let Some(task) = ledger_retention_task {
         task.abort();
     }
     if let Some(task) = data_audit_task {
