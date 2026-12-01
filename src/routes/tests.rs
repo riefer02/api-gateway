@@ -1896,6 +1896,76 @@ async fn a_sequence_denial_writes_a_ledger_row_and_never_reaches_the_upstream() 
 }
 
 #[tokio::test]
+async fn an_empty_sequence_object_opts_in_with_defaults() {
+    let Some(pool) = testing::pg_pool().await else {
+        eprintln!("skipping: DATABASE_URL is not set");
+        return;
+    };
+
+    let upstream = wiremock::MockServer::start().await;
+
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "result": {"ok": true}
+            })),
+        )
+        .mount(&upstream)
+        .await;
+
+    let policy = crate::mcp::ToolPolicy {
+        mode: crate::mcp::ToolMode::AllowList,
+        roles: std::collections::HashMap::from([("service".to_owned(), vec!["search".to_owned()])]),
+        sequence: Some(crate::mcp::SequencePolicy::default()),
+    };
+
+    let config = testing::config();
+    let (app, token, recorder) =
+        app_with_policy_and_pool(&upstream.uri(), policy, &config, pool.clone());
+
+    let run_id = testing::unique("defaults-run");
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {"name": "search", "arguments": {}}
+    })
+    .to_string();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/swapi")
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-run-id", run_id.clone())
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let rows = crate::ledger::list_run(&pool, "tenant-in-memory", &run_id, None, 10)
+        .await
+        .expect("ledger rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].seq, 1);
+    assert_eq!(rows[0].decision, "allow");
+    assert_eq!(rows[0].rule, None);
+
+    let events = recorder.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].decision, "allow");
+
+    crate::ledger::delete_run_for_test(&pool, "tenant-in-memory", &run_id).await;
+}
+
+#[tokio::test]
 async fn a_partially_denied_batch_forwards_only_the_allowed_calls() {
     let Some(pool) = testing::pg_pool().await else {
         eprintln!("skipping: DATABASE_URL is not set");

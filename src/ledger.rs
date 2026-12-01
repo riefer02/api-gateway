@@ -170,6 +170,10 @@ pub(crate) struct LedgerReport {
 pub(crate) struct TenantLedgerReport {
     pub(crate) runs: usize,
     pub(crate) verified: usize,
+    /// Runs that disappeared between listing and verification. Whole-run
+    /// retention is the usual reason; deleting a whole run is indistinguishable
+    /// from retention by design.
+    pub(crate) skipped: usize,
     pub(crate) broken: Option<LedgerBreak>,
 }
 
@@ -640,12 +644,41 @@ pub(crate) async fn verify_run(
     tenant_id: &str,
     run_id: &str,
 ) -> Result<LedgerReport, LedgerError> {
+    // The head and the rows must come from one snapshot. A writer committing
+    // between the two reads would otherwise look like a missing tail.
+    let mut transaction = pool
+        .begin()
+        .await
+        .map_err(LedgerError::Store)?;
+
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *transaction)
+        .await
+        .map_err(LedgerError::Store)?;
+
+    let report = verify_run_in(&mut transaction, tenant_id, run_id).await?;
+
+    transaction
+        .rollback()
+        .await
+        .map_err(LedgerError::Store)?;
+
+    Ok(report)
+}
+
+async fn verify_run_in(
+    transaction: &mut sqlx::Transaction<'_, Postgres>,
+    tenant_id: &str,
+    run_id: &str,
+) -> Result<LedgerReport, LedgerError> {
     let head = sqlx::query(
-        "SELECT last_seq, last_hash FROM run_state WHERE tenant_id = $1 AND run_id = $2",
+        "SELECT last_seq, last_hash, calls, units, distinct_tools, cumulative_cost_micros
+         FROM run_state
+         WHERE tenant_id = $1 AND run_id = $2",
     )
     .bind(tenant_id)
     .bind(run_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut **transaction)
     .await
     .map_err(LedgerError::Store)?
     .ok_or_else(|| LedgerError::NotFound(run_id.to_owned()))?;
@@ -658,6 +691,18 @@ pub(crate) async fn verify_run(
             .map_err(LedgerError::Store)?,
     )
     .map_err(LedgerError::Store)?;
+    let head_calls: i64 = head
+        .try_get("calls")
+        .map_err(LedgerError::Store)?;
+    let head_units: i64 = head
+        .try_get("units")
+        .map_err(LedgerError::Store)?;
+    let head_distinct: i64 = head
+        .try_get("distinct_tools")
+        .map_err(LedgerError::Store)?;
+    let head_cost: i64 = head
+        .try_get("cumulative_cost_micros")
+        .map_err(LedgerError::Store)?;
 
     let mut report = LedgerReport {
         verified: 0,
@@ -668,6 +713,11 @@ pub(crate) async fn verify_run(
     let mut expected_seq = 1_i64;
     let mut expected_hash = GENESIS_HASH;
     let mut cursor = 0_i64;
+    let mut allowed_calls = 0_u64;
+    let mut allowed_units = 0_u64;
+    let mut distinct_tools = HashSet::new();
+    let mut last_cumulative_units = 0_i64;
+    let mut last_cumulative_cost = 0_i64;
 
     loop {
         let rows = sqlx::query(
@@ -684,7 +734,7 @@ pub(crate) async fn verify_run(
         .bind(run_id)
         .bind(cursor)
         .bind(VERIFY_PAGE)
-        .fetch_all(pool)
+        .fetch_all(&mut **transaction)
         .await
         .map_err(LedgerError::Store)?;
 
@@ -726,6 +776,15 @@ pub(crate) async fn verify_run(
                 ));
             }
 
+            if entry.decision == "allow" {
+                allowed_calls = allowed_calls.saturating_add(1);
+                allowed_units =
+                    allowed_units.saturating_add(u64::try_from(entry.units).unwrap_or(0));
+                distinct_tools.insert(entry.tool_name.clone());
+            }
+
+            last_cumulative_units = entry.cumulative_units;
+            last_cumulative_cost = entry.cumulative_cost_micros;
             report
                 .first_seq
                 .get_or_insert(entry.seq);
@@ -766,6 +825,26 @@ pub(crate) async fn verify_run(
             run_id,
             head_seq,
             "the chain head does not match run_state".to_owned(),
+            report,
+        ));
+    }
+
+    // The counters are derived from the rows, so a quiet edit to run_state is
+    // a break too. It would otherwise let a writer widen a future budget while
+    // leaving every chain hash intact.
+    let counters_match = allowed_calls == u64::try_from(head_calls).unwrap_or(u64::MAX)
+        && allowed_units == u64::try_from(head_units).unwrap_or(u64::MAX)
+        && u64::try_from(distinct_tools.len()).unwrap_or(u64::MAX)
+            == u64::try_from(head_distinct).unwrap_or(u64::MAX)
+        && last_cumulative_units == head_units
+        && last_cumulative_cost == head_cost;
+
+    if !counters_match {
+        return Ok(broken_at(
+            tenant_id,
+            run_id,
+            head_seq,
+            "run_state counters do not match the ledger".to_owned(),
             report,
         ));
     }
@@ -924,16 +1003,24 @@ pub(crate) async fn verify_tenant(
     let mut report = TenantLedgerReport {
         runs: runs.len(),
         verified: 0,
+        skipped: 0,
         broken: None,
     };
 
     for run_id in runs {
-        let run = verify_run(pool, tenant_id, &run_id).await?;
-        report.verified += run.verified;
+        match verify_run(pool, tenant_id, &run_id).await {
+            Ok(run) => {
+                report.verified += run.verified;
 
-        if let Some(broken) = run.broken {
-            report.broken = Some(broken);
-            break;
+                if let Some(broken) = run.broken {
+                    report.broken = Some(broken);
+                    break;
+                }
+            }
+            // Whole-run retention can delete a run between the listing and the
+            // walk. That is not a break; the deletion is the retention unit.
+            Err(LedgerError::NotFound(_)) => report.skipped += 1,
+            Err(error) => return Err(error),
         }
     }
 
@@ -1187,7 +1274,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hash_covers_every_field() {
+    fn the_hash_covers_identity_tool_and_detail() {
         let row = LedgerRow {
             occurred_at: OffsetDateTime::UNIX_EPOCH,
             tenant_id: "acme".to_owned(),
@@ -1416,6 +1503,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn editing_run_state_counters_breaks_verification() {
+        let Some(pool) = crate::testing::pg_pool().await else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+
+        let tenant = crate::testing::unique("ledger-counters");
+        let run_id = crate::testing::unique("run");
+        let policy = SequencePolicy::default();
+        record_calls(
+            &pool,
+            &policy,
+            &context(&tenant, &run_id),
+            &[call("search"), call("read"), call("write")],
+        )
+        .await
+        .expect("record");
+
+        // Keep the schema checks satisfied while making the counters lie.
+        sqlx::query(
+            "UPDATE run_state
+             SET calls = 1, units = 1, distinct_tools = 1
+             WHERE tenant_id = $1 AND run_id = $2",
+        )
+        .bind(&tenant)
+        .bind(&run_id)
+        .execute(&pool)
+        .await
+        .expect("tamper counters");
+
+        let report = verify_run(&pool, &tenant, &run_id)
+            .await
+            .expect("verify");
+        let broken = report.broken.expect("break");
+
+        assert_eq!(broken.seq, 3, "the reported point is the run head");
+        assert!(broken.reason.contains("counters"));
+
+        cleanup(&pool, &tenant).await;
+    }
+
+    #[tokio::test]
     async fn a_denied_call_still_writes_a_row_with_its_rule() {
         let Some(pool) = crate::testing::pg_pool().await else {
             eprintln!("skipping: DATABASE_URL is not set");
@@ -1464,6 +1593,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn costs_and_distinct_tools_accumulate_and_denials_do_not() {
+        let Some(pool) = crate::testing::pg_pool().await else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+
+        let tenant = crate::testing::unique("ledger-cost");
+        let run_id = crate::testing::unique("run");
+        let policy = SequencePolicy {
+            max_calls: Some(2),
+            unit_cost_micros: std::collections::HashMap::from([
+                ("search".to_owned(), 250),
+                ("read".to_owned(), 5),
+                ("*".to_owned(), 1),
+            ]),
+            ..SequencePolicy::default()
+        };
+        let calls = [
+            LedgerCall {
+                tool_name: "search".to_owned(),
+                cost_micros: policy.cost_for("search"),
+            },
+            LedgerCall {
+                tool_name: "read".to_owned(),
+                cost_micros: policy.cost_for("read"),
+            },
+            LedgerCall {
+                tool_name: "write".to_owned(),
+                cost_micros: policy.cost_for("write"),
+            },
+        ];
+
+        let decisions = record_calls(&pool, &policy, &context(&tenant, &run_id), &calls)
+            .await
+            .expect("record");
+
+        assert_eq!(decisions[0], LedgerDecision::Allow);
+        assert_eq!(decisions[1], LedgerDecision::Allow);
+        assert_eq!(decisions[2], LedgerDecision::Deny(SequenceRule::MaxCalls));
+
+        let rows = list_run(&pool, &tenant, &run_id, None, 10)
+            .await
+            .expect("rows");
+
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            (rows[0].cost_micros, rows[0].cumulative_cost_micros),
+            (250, 250)
+        );
+        assert_eq!(
+            (rows[1].cost_micros, rows[1].cumulative_cost_micros),
+            (5, 255)
+        );
+        assert_eq!(rows[2].cost_micros, 0, "a denial consumes no cost");
+        assert_eq!(rows[2].cumulative_cost_micros, 255);
+        assert_eq!(rows[2].rule.as_deref(), Some("max_calls"));
+
+        let counters: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT calls, units, distinct_tools, cumulative_cost_micros
+             FROM run_state WHERE tenant_id = $1 AND run_id = $2",
+        )
+        .bind(&tenant)
+        .bind(&run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("counters");
+
+        assert_eq!(counters, (2, 2, 2, 255));
+
+        let tools: Vec<String> = sqlx::query_scalar(
+            "SELECT tool_name FROM run_tools
+             WHERE tenant_id = $1 AND run_id = $2 ORDER BY tool_name",
+        )
+        .bind(&tenant)
+        .bind(&run_id)
+        .fetch_all(&pool)
+        .await
+        .expect("tools");
+
+        assert_eq!(tools, vec!["read".to_owned(), "search".to_owned()]);
+        assert_eq!(
+            verify_run(&pool, &tenant, &run_id)
+                .await
+                .expect("verify")
+                .broken,
+            None
+        );
+
+        cleanup(&pool, &tenant).await;
+    }
+
+    #[tokio::test]
+    async fn deny_after_uses_the_persisted_tool_set() {
+        let Some(pool) = crate::testing::pg_pool().await else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+
+        let tenant = crate::testing::unique("ledger-after");
+        let run_id = crate::testing::unique("run");
+        let policy = SequencePolicy {
+            deny_after: vec![crate::mcp::DenyAfter {
+                tool: "export_*".to_owned(),
+                then: vec!["outbound_*".to_owned()],
+            }],
+            ..SequencePolicy::default()
+        };
+
+        let decisions = record_calls(
+            &pool,
+            &policy,
+            &context(&tenant, &run_id),
+            &[
+                call("export_data"),
+                call("outbound_write"),
+                call("read_data"),
+            ],
+        )
+        .await
+        .expect("record");
+
+        assert_eq!(decisions[0], LedgerDecision::Allow);
+        assert_eq!(decisions[1], LedgerDecision::Deny(SequenceRule::DenyAfter));
+        assert_eq!(decisions[2], LedgerDecision::Allow);
+
+        let rows = list_run(&pool, &tenant, &run_id, None, 10)
+            .await
+            .expect("rows");
+        assert_eq!(rows[1].rule.as_deref(), Some("deny_after"));
+
+        let tools: Vec<String> = sqlx::query_scalar(
+            "SELECT tool_name FROM run_tools
+             WHERE tenant_id = $1 AND run_id = $2 ORDER BY tool_name",
+        )
+        .bind(&tenant)
+        .bind(&run_id)
+        .fetch_all(&pool)
+        .await
+        .expect("tools");
+
+        assert_eq!(
+            tools,
+            vec!["export_data".to_owned(), "read_data".to_owned()],
+            "the denied tool must not enter the membership set"
+        );
+
+        cleanup(&pool, &tenant).await;
+    }
+
+    #[tokio::test]
     async fn a_batch_of_sixty_four_calls_is_gap_free() {
         let Some(pool) = crate::testing::pg_pool().await else {
             eprintln!("skipping: DATABASE_URL is not set");
@@ -1495,6 +1774,27 @@ mod tests {
         assert_eq!(report.first_seq, Some(1));
         assert_eq!(report.last_seq, Some(64));
         assert_eq!(report.broken, None);
+
+        let counters: (i64, i64, i64) = sqlx::query_as(
+            "SELECT calls, units, distinct_tools FROM run_state
+             WHERE tenant_id = $1 AND run_id = $2",
+        )
+        .bind(&tenant)
+        .bind(&run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("counters");
+        assert_eq!(counters, (64, 64, 64));
+
+        let tools: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM run_tools WHERE tenant_id = $1 AND run_id = $2",
+        )
+        .bind(&tenant)
+        .bind(&run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("tools");
+        assert_eq!(tools, 64);
 
         cleanup(&pool, &tenant).await;
     }
