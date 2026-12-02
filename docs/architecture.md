@@ -51,7 +51,7 @@ the gateway gate never builds the runtime. Its seams are `domain` (the pure job 
 `engine` (`Connector`), `worker`, `api`, and `evidence`. See
 [ADR 0010](adr/0010-runtime-substrate.md),
 [ADR 0011](adr/0011-independent-cargo-workspaces.md), and
-[ADR 0012](adr/0012-per-action-approvals.md) for per-action approvals. The cross-service
+[ADR 0012](adr/0012-action-bound-approvals.md) for action-bound approvals. The cross-service
 identity, event, metric, and lifecycle map is [telemetry.md](telemetry.md).
 
 ## Module map and dependency direction

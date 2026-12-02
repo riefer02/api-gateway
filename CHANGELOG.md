@@ -16,12 +16,12 @@ versions follow [Semantic Versioning](https://semver.org).
   Empty identifiers, control characters, invalid issuers, and missing fixture
   keys are rejected before a token is minted; an HTTP-level test covers the
   form endpoint.
-- **Per-action approvals are specified in ADR 0012.** An approval is bound to a
-  job and step and to a hash of the exact action, recorded in append-only
-  request/decision/consumption rows, and exported as evidence. The ADR also
-  defines manifest approval (one hash over an enumerated plan) and leaves the
-  per-action vs. manifest choice open, with per-action recommended:
-  [`docs/adr/0012-per-action-approvals.md`](docs/adr/0012-per-action-approvals.md).
+- **Action-bound approvals are specified in ADR 0012.** The primitive is an
+  immutable action intent with a payload hash and risk class; an approval
+  request covers one item (single action) or many (manifest), using the same
+  decision, consumption, and evidence rows. Records are append-only, the
+  database is the system of record, and the dashboard is a read model:
+  [`docs/adr/0012-action-bound-approvals.md`](docs/adr/0012-action-bound-approvals.md).
 - **The IdP refresh question is documented.** A provider survey (Keycloak,
   Auth0, Okta, Entra ID, Google, RFC 8693) shows refresh-on-exchange is opt-in,
   provider-specific, or absent, and Entra does not use the RFC 8693 grant at all.
