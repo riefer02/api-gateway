@@ -65,14 +65,14 @@ clippy-runtime:
     cd runtime && cargo clippy --all-targets --all-features --locked -- -D warnings
 
 test-runtime:
-    cd runtime && cargo test --all-targets --locked
+    cd runtime && cargo test --all-targets --all-features --locked
 
 # The runtime Postgres test is gated on RUNTIME_DATABASE_URL, so this explicit
 # recipe is how you prove the database path locally.
 test-db-runtime:
     @set -a; if [ -f .env ]; then . ./.env; fi; set +a; \
     : "${RUNTIME_DATABASE_URL:?RUNTIME_DATABASE_URL is not set: point it at the runtime database}"; \
-    cd runtime && cargo test --all-targets --locked
+    cd runtime && cargo test --all-targets --all-features --locked
 
 # Apply, reverse, and re-apply every runtime migration in a throwaway schema.
 test-migrations-runtime:
@@ -93,6 +93,11 @@ check-all: check check-runtime schema-check
 
 run:
     cargo run -- serve
+
+# Development-only identity provider: discovery, JWKS, user tokens, and RFC 8693
+# exchange. Loopback bind; fixed key; never deploy.
+mock-idp:
+    cd runtime && cargo run --features mock-idp --bin mock-idp
 
 # Local Postgres from compose.yml
 db-up:

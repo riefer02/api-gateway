@@ -19,12 +19,16 @@ src/
 ├── auth.rs     # TokenValidator port + JwtValidator/StaticValidator
 ├── auth/jwks.rs # JWKS cache, signature/issuer/audience validation
 ├── engine.rs   # Connector port + Unconfigured/Echo adapters
-├── evidence.rs # EvidenceSink port + tracing adapter
+├── evidence.rs # EvidenceSink port + raw stdout adapter
 ├── worker.rs   # claim, execute, transition, emit
 ├── api.rs      # HTTP adapter; uses contract, not domain rows
 ├── config.rs   # every setting, validated and tested
+├── bin/mock_idp.rs # development-only IdP; feature-gated, never in the image
 └── main.rs     # composition only
 ```
+
+`fixtures/` holds the public development key used by the mock IdP and the JWKS
+tests.
 
 `domain` does no I/O and does not know about HTTP or SQL. `contract` is the
 runtime's projection of `schemas/`; a test checks the evidence envelope's
@@ -37,8 +41,9 @@ just db-up            # gateway Postgres from compose.yml
 just db-up-runtime    # creates the separate api_runtime database
 export RUNTIME_DATABASE_URL=postgres://api_gateway:...@127.0.0.1:5432/api_runtime
 export RUNTIME_AUDIENCE=runtime
-export RUNTIME_ISSUER=https://issuer.example
-export RUNTIME_JWKS_URL=https://issuer.example/.well-known/jwks.json
+# Either a real IdP, or the local one: `just mock-idp` in another terminal.
+export RUNTIME_ISSUER=http://127.0.0.1:8099
+export RUNTIME_JWKS_URL=http://127.0.0.1:8099/jwks
 cd runtime && cargo run
 ```
 
@@ -75,6 +80,52 @@ this database.
 
 A claim carries a fencing token. A worker that resumes after its lease expired
 gets `LeaseLost` and cannot overwrite the live attempt's terminal state.
+
+## Mock identity provider (development only)
+
+`just mock-idp` starts a loopback-only IdP with a fixed development key. It
+serves discovery, a JWKS, a `password` grant for local users, and the RFC 8693
+token-exchange grant the gateway uses.
+
+```bash
+just mock-idp
+# issuer: http://127.0.0.1:8099
+# jwks:   http://127.0.0.1:8099/jwks
+# token:  http://127.0.0.1:8099/token
+```
+
+Get a user token:
+
+```bash
+curl -s -X POST http://127.0.0.1:8099/token \
+  -d grant_type=password -d username=user-1 \
+  -d audience=http://127.0.0.1:8080/mcp
+```
+
+Exchange it for a runtime/data audience:
+
+```bash
+curl -s -X POST http://127.0.0.1:8099/token \
+  -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+  -d subject_token="$USER_TOKEN" \
+  -d subject_token_type=urn:ietf:params:oauth:token-type:access_token \
+  -d audience=runtime -d scope=data:read
+```
+
+The exchanged token keeps the user as `sub`, sets `act.sub=api-runtime`, and
+carries `tenant`, `customer_id`, and `parent_request_id`. Point the runtime at it
+with `RUNTIME_ISSUER=http://127.0.0.1:8099` and
+`RUNTIME_JWKS_URL=http://127.0.0.1:8099/jwks`; point the gateway at it with the
+commented `OAUTH_*` block in `.env.example`.
+
+Configuration: `MOCK_IDP_BIND`, `MOCK_IDP_ISSUER`, `MOCK_IDP_GATEWAY_AUDIENCE`,
+`MOCK_IDP_RUNTIME_AUDIENCE`, `MOCK_IDP_TENANT`, `MOCK_IDP_CUSTOMER`,
+`MOCK_IDP_SCOPE`, `MOCK_IDP_TOKEN_TTL_SECS`, and `MOCK_IDP_ALLOW_REMOTE`. The
+key lives in [`fixtures/`](fixtures/) and is public by design.
+
+Not implemented here: refresh tokens and job-bound claims (`job_id`, `run_id`).
+Those belong to the job-scoped token contract that lands with the first
+connector.
 
 ## Telemetry and lifecycle
 

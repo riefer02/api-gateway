@@ -7,6 +7,12 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- **A development-only mock IdP.** `just mock-idp` serves discovery, a JWKS, a
+  local user token, and RFC 8693 exchange; the exchanged token keeps the user as
+  `sub`, sets `act.sub=api-runtime`, and carries tenant/customer/parent claims.
+  It is a feature-gated binary with a fixed public fixture key, loopback-only by
+  default, and refuses to start with `APP_ENV=production`. The runtime tests now
+  run with `--all-features` so the mock's token tests are part of the gate.
 - **CI validates the contracts and runtime down migrations.** A `schemas` job
   checks the evidence JSON Schema, the checked-in example, and both OpenAPI
   documents with real validators; a `runtime-migrations` job applies every

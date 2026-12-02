@@ -421,37 +421,6 @@ mod tests {
     const ISSUER: &str = "https://issuer.test";
     const AUDIENCE: &str = "runtime";
 
-    const TEST_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
-MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCmqeyy1U6aPHgP
-mK/K4tu6w++auknAy+AvgvWXYFIU+8PJPoxANGhVIU0NJ//vFWHpqfgCdrCRzhul
-bkrUvfLbeapby13RDGBkqqlew3TTD0POB6ju4SuyEoMLr378816BGThKCLrurX9s
-oobo/meB2Z7Yv4hKFTLXodsyJ86MiEQZOgZC8OhRrWTKlpeMpeOMhwOAXxIsg5nA
-dEojcEsfRmSTnxnq4k6D2UMtYKiksmakr3iXdISV9QOGTIEftopQIwsSkCMFhiP/
-oG+PzUNelpiSVSQRVDKIED6Ls75mNCskK6QC7MtDG0FpvioLEvUQGsogqC17fY4x
-gY5X9v+lAgMBAAECggEAEYdgC+5lDidw+zb0ZPLXkxJGMkWzOcdXmgz8i+zHWp9L
-gsWE1ms3U/N6LqQ321X/jntgHdDiQPDmtc9eqHcdQq8jrJ7m4Z9FyMtYSqK6Yp5s
-ORBTg2MEXP4XG/9bwaVObxE6Jd3lh0fmgIRW4HeCvG9T285yj6l2HPl62+YVknBw
-0dWYQ9m5WfI/aSVXQUNCZ4eSV8rFdFD3JfZhO4zYU6I9CNOG2g/2WRI/1TLXepl2
-tKqAoo/UaJZyRH+/mIi/+bAfg18L9xssIZrclk4iW49U/GQQrXGrrzbGJBbW80tX
-IhJQW0pmn/D+p5w7AL2DHBnNFROinhCQJ+2GOe2sewKBgQDm91dGRGzQgddi9CMj
-+POG+OS2pYoFDQ1yO1KWYmN5yYypfBr0c2TCfKbqDRzCemDBieYTdISjqXhmHZI1
-bMeQU3qrjkphfhQivZ7yVPOnUvmC1rXHnYTTnFcJZsxEbJzJEyaeqCz7e+2im8y/
-rYcokWiOBB3uD/lpB4qD/eJ2fwKBgQC4ul+cbbBZqTZ9aab+PddBCGcyVFs5Cz3l
-DfEr5gOOTEPHvehM2bbQZTzf7X0Di5Wn0suf6hOzhe4Tq9B7vDr9SdyqPIcyUufY
-+0dymgTyJ0thnsmeJYSwlv1zmzuot4bqBunOXvlCDSbZ4MI7J8RLWtdBsXakmb4c
-0F7Q+n3f2wKBgC8de6843B24rvBfrx9ydHMvKLDdmgcnv3tzAIju7y3z4H7ecz00
-oPRPq1kJbbl6b2xrrgR/+2LLemUSWTYOx7L4ZIjEkQXMS10+40K5865Jbd6z4Acl
-aegk91hSoQ7APUeDYZhx5CM1B6fpMl5TjsPGzdZSnqxmk9FKGYaNbvoPAoGAXztl
-swUxVufPOZRQDN3grJwiZ2XpqVzMSduIK3Nm/eL/Rmf27DeI8aJfYanTOxKo0l3v
-r79C7NfsxqNa1Y9SceW0JucRY7Yt5ESWrtQMHLJ5QBhWJHt/DnKoswKiHPaQTPHH
-cyavJYgWMViXiVuU7KwmMK3GVlEUG1Kort+UKOUCgYBCu6Qn1z00i49TpE7TIn7m
-ercd4hPv3SmnBFyYV4oZRj7+BHGzfT7lkXcJTYQ0IMYTaJx6GfkORE9eawjkP3z3
-ey3KM2ka3++m2mN1U9N1N5Fvhvp3m4rvGashBEc/jIgiXG/XY3z9X+67UhLx6pHO
-IBtZQ7lereVwJCPn4Be5FQ==
------END PRIVATE KEY-----"#;
-
-    const TEST_N: &str = "pqnsstVOmjx4D5ivyuLbusPvmrpJwMvgL4L1l2BSFPvDyT6MQDRoVSFNDSf_7xVh6an4Anawkc4bpW5K1L3y23mqW8td0QxgZKqpXsN00w9Dzgeo7uErshKDC69-_PNegRk4Sgi67q1_bKKG6P5ngdme2L-IShUy16HbMifOjIhEGToGQvDoUa1kypaXjKXjjIcDgF8SLIOZwHRKI3BLH0Zkk58Z6uJOg9lDLWCopLJmpK94l3SElfUDhkyBH7aKUCMLEpAjBYYj_6Bvj81DXpaYklUkEVQyiBA-i7O-ZjQrJCukAuzLQxtBab4qCxL1EBrKIKgte32OMYGOV_b_pQ";
-
     struct StaticJwks(JwkSet);
 
     #[async_trait]
@@ -465,26 +434,21 @@ IBtZQ7lereVwJCPn4Be5FQ==
         }
     }
 
-    fn jwks() -> JwkSet {
-        JwkSet {
-            keys: vec![jwk("test-key")],
-        }
-    }
+    /// The checked-in development key. The mock IdP signs with the same
+    /// fixture, so a token it mints validates here without a second key.
+    const FIXTURE_JWKS: &str = include_str!("../../fixtures/mock-idp-jwks.json");
 
-    fn jwk(kid: &str) -> Jwk {
-        serde_json::from_value(json!({
-            "kty": "RSA",
-            "kid": kid,
-            "alg": "RS256",
-            "use": "sig",
-            "n": TEST_N,
-            "e": "AQAB",
-        }))
-        .expect("test jwk")
+    fn jwks() -> JwkSet {
+        let mut set: JwkSet = serde_json::from_str(FIXTURE_JWKS).expect("fixture jwks");
+        for key in &mut set.keys {
+            key.common.key_id = Some("test-key".to_owned());
+        }
+        set
     }
 
     fn encoding() -> EncodingKey {
-        EncodingKey::from_rsa_pem(TEST_KEY.as_bytes()).expect("test key")
+        EncodingKey::from_rsa_pem(include_bytes!("../../fixtures/mock-idp-key.pem"))
+            .expect("fixture key")
     }
 
     fn config() -> JwtConfig {

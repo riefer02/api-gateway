@@ -824,6 +824,7 @@ direction.
 | `just test-db` | Gateway tests with Postgres enforced; loads `.env` and fails when `DATABASE_URL` is missing |
 | `just test-db-runtime` | Runtime tests against `RUNTIME_DATABASE_URL`; the explicit database run the fast gate skips |
 | `just test-migrations-runtime` | Applies, reverses, and re-applies every runtime migration in a throwaway schema |
+| `just mock-idp` | Development-only IdP: discovery, JWKS, user tokens, and RFC 8693 exchange |
 | `just evidence-demo` | Joins the gateway/runtime example from `schemas/evidence-event.v1.example.jsonl` |
 | `just deny` | Licenses, advisories, duplicates, wildcards |
 | `just bench` | Measures gateway overhead against a local stub upstream |

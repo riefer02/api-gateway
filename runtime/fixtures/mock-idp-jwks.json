@@ -1,0 +1,12 @@
+{
+  "keys": [
+    {
+      "kty": "RSA",
+      "kid": "mock-idp",
+      "alg": "RS256",
+      "use": "sig",
+      "n": "pqnsstVOmjx4D5ivyuLbusPvmrpJwMvgL4L1l2BSFPvDyT6MQDRoVSFNDSf_7xVh6an4Anawkc4bpW5K1L3y23mqW8td0QxgZKqpXsN00w9Dzgeo7uErshKDC69-_PNegRk4Sgi67q1_bKKG6P5ngdme2L-IShUy16HbMifOjIhEGToGQvDoUa1kypaXjKXjjIcDgF8SLIOZwHRKI3BLH0Zkk58Z6uJOg9lDLWCopLJmpK94l3SElfUDhkyBH7aKUCMLEpAjBYYj_6Bvj81DXpaYklUkEVQyiBA-i7O-ZjQrJCukAuzLQxtBab4qCxL1EBrKIKgte32OMYGOV_b_pQ",
+      "e": "AQAB"
+    }
+  ]
+}

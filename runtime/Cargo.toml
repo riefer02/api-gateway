@@ -34,6 +34,16 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 uuid = { version = "1.29.2", features = ["v4", "serde"] }
 
+[features]
+# Development-only identity provider. It is a separate bin and never part of
+# the runtime image; `cargo build --bin api-runtime` does not build it.
+mock-idp = []
+
+[[bin]]
+name = "mock-idp"
+path = "src/bin/mock_idp.rs"
+required-features = ["mock-idp"]
+
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5.3", features = ["util"] }
