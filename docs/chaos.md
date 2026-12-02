@@ -32,12 +32,12 @@ just alerts-check
 
 ## Learnings applied
 
-- **Recovery is lease-bound.** A killed worker is recovered when its lease
-  expires, then the lease sweep requeues it. The chaos stack shortens the lease
-  to 30 seconds so this is testable. The production default is 600 seconds; tune
-  `RUNTIME_JOB_LEASE_MS` to the recovery SLO, and keep it above
-  `RUNTIME_JOB_TIMEOUT_MS`. Lease renewal is not implemented yet; that is the
-  next improvement for long jobs that need a short recovery bound.
+- **Recovery is lease-bound, but execution is renewed.** A live worker renews
+  its lease while the connector runs, so the lease can be much shorter than the
+  job timeout. The chaos stack uses a 30-second lease to make crash recovery
+  testable. Tune `RUNTIME_JOB_LEASE_MS` to the recovery SLO; the default is 60
+  seconds. The smoke suite also runs a connector longer than its lease and
+  asserts no duplicate effect.
 - **Transient errors must not be terminal.** The fault upstream caught the
   original gap: connector 5xx/network failures were being failed permanently.
   They now requeue with jittered backoff and a durable `retry_at` gate.

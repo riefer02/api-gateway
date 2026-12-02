@@ -299,6 +299,16 @@ def main() -> int:
         assert status == 403, (status, value)
         assert "requester" in str(value), value
 
+    def long_job_renews_lease() -> None:
+        reset()
+        chaos("slow", delay_ms=10000)
+        job_id = create_job(user, "report.generate", {"tool": "get", "id": "long-1"})
+        job = wait_job(user, job_id, {"succeeded", "failed"}, timeout=40)
+        after = stats()["stats"]
+        assert job["state"] == "succeeded", job
+        assert len(after["effects"]) == 1, after
+        assert after["idempotency_replays"] == 0, after
+
     def write_side_effect_idempotency() -> None:
         reset()
         chaos("slow", delay_ms=12000)
@@ -474,6 +484,7 @@ def main() -> int:
     results.append(scenario("permanent 4xx failure", permanent_failure))
     results.append(scenario("oversized response", oversized_response))
     results.append(scenario("self-approval rejected", self_approval_rejected))
+    results.append(scenario("long job renews its lease", long_job_renews_lease))
     results.append(scenario("write-side idempotency after restart", write_side_effect_idempotency))
     results.append(scenario("multi-replica duplicate work", multi_replica_no_duplicate_work))
     results.append(scenario("approval expiry", approval_expiry))

@@ -76,6 +76,16 @@ pub trait JobStore: Send + Sync {
         next: Transition,
     ) -> Result<Job, StoreError>;
 
+    /// Extend the current claim's lease while the worker is still alive.
+    /// Fails with `LeaseLost` if another worker owns the job.
+    async fn renew_claimed(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        expires_at: OffsetDateTime,
+        claim: &Claim,
+    ) -> Result<(), StoreError>;
+
     /// Return a claimed job to the queue with a durable backoff after a
     /// transient connector failure. Fails with `LeaseLost` if the claim moved.
     async fn retry_claimed(

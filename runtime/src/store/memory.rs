@@ -22,11 +22,19 @@ struct StoredJob {
 #[derive(Clone, Default)]
 pub struct InMemoryJobStore {
     jobs: Arc<Mutex<HashMap<Uuid, StoredJob>>>,
+    #[cfg(test)]
+    renewals: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl InMemoryJobStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn renewal_count(&self) -> usize {
+        self.renewals
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -222,6 +230,31 @@ impl JobStore for InMemoryJobStore {
             .await
     }
 
+    async fn renew_claimed(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        expires_at: OffsetDateTime,
+        claim: &Claim,
+    ) -> Result<(), StoreError> {
+        let mut jobs = self.jobs.lock().await;
+        let stored = jobs
+            .get_mut(&id)
+            .filter(|stored| stored.job.tenant_id == tenant_id)
+            .ok_or(StoreError::NotFound)?;
+        if stored.job.state != JobState::Running
+            || stored.claimed_by.as_deref() != Some(claim.worker_id.as_str())
+            || stored.job.lease_id != claim.lease_id
+        {
+            return Err(StoreError::LeaseLost);
+        }
+        stored.lease_expires_at = Some(expires_at);
+        #[cfg(test)]
+        self.renewals
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     async fn retry_claimed(
         &self,
         tenant_id: &str,
@@ -410,6 +443,39 @@ mod tests {
         assert!(matches!(
             store.cancel("other", job.id).await,
             Err(StoreError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_claim_lease_can_be_renewed_only_by_its_owner() {
+        let store = InMemoryJobStore::new();
+        let job = store
+            .create(new_job("acme"))
+            .await
+            .expect("create");
+        let claimed = claim(&store).await;
+        let claim = Claim {
+            worker_id: "worker-1".to_owned(),
+            lease_id: claimed.lease_id,
+        };
+        let extended = OffsetDateTime::now_utc() + time::Duration::seconds(120);
+        store
+            .renew_claimed("acme", job.id, extended, &claim)
+            .await
+            .expect("renew");
+        let stored = store.jobs.lock().await;
+        assert_eq!(stored[&job.id].lease_expires_at, Some(extended));
+        drop(stored);
+
+        let stale = Claim {
+            worker_id: "worker-2".to_owned(),
+            lease_id: claim.lease_id,
+        };
+        assert!(matches!(
+            store
+                .renew_claimed("acme", job.id, extended, &stale)
+                .await,
+            Err(StoreError::LeaseLost)
         ));
     }
 

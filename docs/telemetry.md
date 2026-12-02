@@ -52,9 +52,10 @@ durable identity; it does not reuse the gateway's `run_id`.
   through the store.
 - **Token time has leeway.** OAuth validation uses `OAUTH_CLOCK_SKEW_SECS`
   (default 30, maximum 300) and validates `nbf`.
-- **Lease vs timeout.** The runtime validates `job_timeout < job_lease`, so a
-  hung connector fails before another worker can claim the job. A process that
-  dies is recovered by the lease sweep after the lease expires.
+- **Lease vs timeout.** The worker renews its lease while a connector runs, so
+  the lease can be shorter than the job timeout. A live worker keeps the claim; a
+  dead worker is recovered when the renewed lease expires and the sweep runs.
+  The lease is the crash-recovery upper bound, not the execution bound.
 - **Replica skew is a real assumption.** Replicas are expected to be NTP-synced.
   The database clock is authoritative for DB-owned timestamps; the replica clock
   is authoritative for app-generated rows. Do not compare an app-generated
@@ -134,10 +135,10 @@ queued ──claim──► running ──terminal──► succeeded | failed |
 `awaiting_approval` is in the transition table; the decision API moves it to queued and
 denial to failed. The worker consumes the approved action before execution.
 A claim is a lease: `claimed_by`, `lease_expires_at`, an `attempts` counter, and a
-`lease_id` fencing token. The execution timeout is validated below the lease, so
-a hung connector fails before another worker can claim the job. A worker that
-resumes after its lease lapsed gets `LeaseLost` and cannot overwrite the live
-attempt. A job above `RUNTIME_MAX_ATTEMPTS` fails instead of retrying forever.
+`lease_id` fencing token. The worker renews the lease during execution, so a long
+job stays claimed while a live worker is working; a hung connector is bounded by
+the job timeout. A worker that resumes after its lease lapsed gets `LeaseLost` and
+cannot overwrite the live attempt. A job above `RUNTIME_MAX_ATTEMPTS` fails instead of retrying forever.
 
 A supervisor restarts a worker that exits without a shutdown; connector panics
 are caught per job, so the worker normally survives. The worker touches a

@@ -28,7 +28,8 @@ x-runtime-env: &runtime-env
   # Short enough that a killed worker returns from its lease during a local
   # chaos run, still above the job timeout.
   RUNTIME_JOB_TIMEOUT_MS: "20000"
-  RUNTIME_JOB_LEASE_MS: "30000"
+  RUNTIME_JOB_LEASE_MS: "5000"
+  RUNTIME_LEASE_SWEEP_MS: "2000"
   RUNTIME_JOB_RETENTION_DAYS: "1"
   RUNTIME_APPROVAL_RETENTION_DAYS: "1"
   RUNTIME_RETENTION_INTERVAL_MS: "1000"

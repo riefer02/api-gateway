@@ -257,6 +257,34 @@ impl JobStore for PgJobStore {
             .await
     }
 
+    async fn renew_claimed(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        expires_at: OffsetDateTime,
+        claim: &Claim,
+    ) -> Result<(), StoreError> {
+        let result = sqlx::query(
+            "UPDATE jobs
+             SET lease_expires_at = $3, updated_at = now()
+             WHERE tenant_id = $1 AND id = $2 AND state = 'running'
+               AND claimed_by = $4 AND lease_id = $5",
+        )
+        .bind(tenant_id)
+        .bind(id)
+        .bind(expires_at)
+        .bind(&claim.worker_id)
+        .bind(claim.lease_id)
+        .execute(&self.pool)
+        .await?;
+
+        if result.rows_affected() == 0 {
+            return Err(StoreError::LeaseLost);
+        }
+
+        Ok(())
+    }
+
     async fn retry_claimed(
         &self,
         tenant_id: &str,
@@ -1080,6 +1108,60 @@ mod tests {
                 .events[0]
                 .kind,
             crate::domain::ApprovalEventKind::Expired
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_lease_renewal_is_fenced_to_the_current_claim() {
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
+            return;
+        };
+
+        let store = PgJobStore::new(pool.clone());
+        let tenant = format!("runtime-renew-{}", Uuid::new_v4());
+        let job = store
+            .create(new_job(&tenant))
+            .await
+            .expect("create");
+        let claimed = store
+            .claim_next(
+                "worker",
+                OffsetDateTime::now_utc() + time::Duration::seconds(30),
+            )
+            .await
+            .expect("claim")
+            .expect("job");
+        let claim = Claim {
+            worker_id: "worker".to_owned(),
+            lease_id: claimed.lease_id,
+        };
+        let extended = OffsetDateTime::now_utc() + time::Duration::seconds(120);
+        store
+            .renew_claimed(&tenant, job.id, extended, &claim)
+            .await
+            .expect("renew");
+        let lease: OffsetDateTime =
+            sqlx::query_scalar("SELECT lease_expires_at FROM jobs WHERE id = $1")
+                .bind(job.id)
+                .fetch_one(&pool)
+                .await
+                .expect("lease");
+        assert!(
+            lease >= extended - time::Duration::seconds(1)
+                && lease <= extended + time::Duration::seconds(1)
+        );
+
+        let stale = Claim {
+            worker_id: "worker".to_owned(),
+            lease_id: claim.lease_id - 1,
+        };
+        assert!(matches!(
+            store
+                .renew_claimed(&tenant, job.id, extended, &stale)
+                .await,
+            Err(StoreError::LeaseLost)
         ));
     }
 

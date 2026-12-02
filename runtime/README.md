@@ -84,8 +84,9 @@ this database.
 | `RUNTIME_WORKER_CONCURRENCY` | `4` | Jobs executed concurrently per process |
 | `RUNTIME_DB_MAX_CONNECTIONS` | `10` | Pool size; must exceed the worker concurrency |
 | `RUNTIME_WORKER_IDLE_MS` | `1000` | Idle sleep between queue polls; jittered |
-| `RUNTIME_JOB_TIMEOUT_MS` | `300000` | Per-job execution timeout; must be below the lease |
-| `RUNTIME_JOB_LEASE_MS` | `600000` | Claim lease; expired leases return to the queue |
+| `RUNTIME_JOB_TIMEOUT_MS` | `300000` | Per-job execution timeout |
+| `RUNTIME_JOB_LEASE_MS` | `60000` | Claim lease; the worker renews it while executing, so it can be shorter than the timeout |
+| `RUNTIME_LEASE_SWEEP_MS` | `30000` | How often expired claims are requeued |
 | `RUNTIME_MAX_ATTEMPTS` | `3` | A poison job fails after this many claims |
 | `RUNTIME_JOB_RETENTION_DAYS` | `30` | Terminal jobs older than this are deleted; `0` keeps them |
 | `RUNTIME_RETENTION_INTERVAL_MS` | `21600000` | How often the job/approval retention sweep runs |

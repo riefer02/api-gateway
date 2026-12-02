@@ -57,7 +57,9 @@ Postgres and in-memory implementations), `auth` (`TokenValidator`),
 `evidence`. See
 [ADR 0010](adr/0010-runtime-substrate.md),
 [ADR 0011](adr/0011-independent-cargo-workspaces.md), and
-[ADR 0012](adr/0012-action-bound-approvals.md) for action-bound approvals. The
+[ADR 0012](adr/0012-action-bound-approvals.md) for action-bound approvals, and
+[ADR 0013](adr/0013-job-scoped-connector-credentials.md) for the connector credential
+contract. The
 cross-service identity, event, metric, and lifecycle map is [telemetry.md](telemetry.md).
 
 Approval state is runtime-local: `domain/approval.rs` owns the action id and canonical
@@ -283,6 +285,7 @@ make them wrong:
 - 0010 runtime substrate and repository layout (separate service, Postgres state machine)
 - 0011 independent Cargo workspaces per service (separate lockfiles and gates)
 - 0012 action-bound human approvals (admission, decisions, per-item decisions, revocation/expiry/outcomes, dashboard, retention, checkpoint wired)
+- 0013 job-scoped connector credentials (proposed; blocks the first write connector)
 
 Cross-service correlation and the evidence envelope are specified in
 [observability-evidence.md](observability-evidence.md).

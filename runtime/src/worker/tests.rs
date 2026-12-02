@@ -659,6 +659,49 @@ async fn a_panicking_connector_fails_the_job_and_not_the_worker() {
     assert_eq!(finished.error.expect("error").code, "connector_panic");
 }
 
+#[tokio::test]
+async fn a_long_job_renews_its_lease_while_executing() {
+    let store = InMemoryJobStore::new();
+    let job = store
+        .create(new_job())
+        .await
+        .expect("create");
+    let engine = Engine::new(Arc::new(SlowConnector));
+    let evidence = RecordingSink::new();
+    let config = WorkerConfig {
+        id: "worker-test".to_owned(),
+        environment: "test".to_owned(),
+        timeout: Duration::from_secs(1),
+        lease: Duration::from_millis(30),
+        max_attempts: 3,
+        approval_ttl: Duration::from_secs(86_400),
+        policy_version: "runtime-v1".to_owned(),
+        action_scopes: HashMap::new(),
+    };
+
+    assert!(
+        process_one(
+            &store,
+            &crate::store::InMemoryApprovalStore::new(),
+            None,
+            &engine,
+            &evidence,
+            &config
+        )
+        .await
+        .expect("processed")
+    );
+    let finished = store
+        .get("acme", job.id)
+        .await
+        .expect("job");
+    assert_eq!(finished.state, JobState::Succeeded);
+    assert!(
+        store.renewal_count() > 0,
+        "a job longer than its lease must renew the claim"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_hung_connector_times_out_and_fails_the_job() {
     let store = InMemoryJobStore::new();

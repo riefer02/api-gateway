@@ -161,6 +161,11 @@ pub async fn process_one(
     // `Progress`; the worker persists it and calls the connector again under
     // the same claim, bounded by the job timeout.
     let deadline = started + config.timeout;
+    let mut renewal = tokio::time::interval(renewal_interval(config.lease));
+    renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the interval's immediate first tick.
+    renewal.tick().await;
+
     let (succeeded, error_code) = 'execution: loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
@@ -179,13 +184,36 @@ pub async fn process_one(
             break 'execution (false, Some("timeout".to_owned()));
         }
 
-        let execution = std::panic::AssertUnwindSafe(tokio::time::timeout(
-            remaining,
-            engine.execute(&job, &approved_actions),
-        ))
-        .catch_unwind()
-        .instrument(crate::observability::job_span(&job))
-        .await;
+        let mut execution_future = Box::pin(
+            std::panic::AssertUnwindSafe(tokio::time::timeout(
+                remaining,
+                engine.execute(&job, &approved_actions),
+            ))
+            .catch_unwind()
+            .instrument(crate::observability::job_span(&job)),
+        );
+        let execution = loop {
+            tokio::select! {
+                result = &mut execution_future => break result,
+                _ = renewal.tick() => {
+                    match store
+                        .renew_claimed(&job.tenant_id, job.id, lease_deadline(config.lease), &claim)
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(StoreError::LeaseLost) => {
+                            tracing::debug!(job_id = %job.id, "claim was lost before lease renewal");
+                            return Ok(true);
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, job_id = %job.id, "lease renewal failed");
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+        };
+        drop(execution_future);
 
         match execution {
             Ok(Ok(Ok(ConnectorOutcome::Completed(outcome)))) => {
@@ -623,6 +651,10 @@ fn clip(value: &str, max_chars: usize) -> String {
 
 /// The lease deadline uses milliseconds, not whole seconds, so a sub-second
 /// lease in a test or a specialized deployment is not silently truncated.
+fn renewal_interval(lease: Duration) -> Duration {
+    (lease / 3).max(Duration::from_millis(1))
+}
+
 fn lease_deadline(lease: Duration) -> time::OffsetDateTime {
     time::OffsetDateTime::now_utc()
         + time::Duration::milliseconds(i64::try_from(lease.as_millis()).unwrap_or(i64::MAX))

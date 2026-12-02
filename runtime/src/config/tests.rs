@@ -44,7 +44,8 @@ fn a_minimal_configuration_is_accepted() {
     assert_eq!(config.approver_role, "approver");
     assert!(config.required_scopes.is_empty());
     assert_eq!(config.job_timeout, Duration::from_secs(300));
-    assert_eq!(config.job_lease, Duration::from_secs(600));
+    assert_eq!(config.job_lease, Duration::from_secs(60));
+    assert_eq!(config.lease_sweep_interval, Duration::from_secs(30));
     assert_eq!(config.worker_concurrency, 4);
     assert_eq!(config.db_max_connections, 10);
     assert_eq!(config.max_attempts, 3);
@@ -101,12 +102,25 @@ fn invalid_numbers_and_an_empty_audience_are_rejected() {
     );
 
     let mut pairs = base();
-    pairs.push(("RUNTIME_JOB_TIMEOUT_MS", "600000"));
-    pairs.push(("RUNTIME_JOB_LEASE_MS", "600000"));
+    pairs.push(("RUNTIME_JOB_TIMEOUT_MS", "300000"));
+    pairs.push(("RUNTIME_JOB_LEASE_MS", "60000"));
+    assert!(
+        Config::from_source(source(&pairs)).is_ok(),
+        "a short lease is safe because the worker renews it"
+    );
+
+    let mut pairs = base();
+    pairs.push(("RUNTIME_JOB_LEASE_MS", "0"));
     assert_eq!(
         Config::from_source(source(&pairs)).unwrap_err(),
-        ConfigError::Invalid("RUNTIME_JOB_LEASE_MS"),
-        "the execution timeout must be shorter than the lease"
+        ConfigError::Invalid("RUNTIME_JOB_LEASE_MS")
+    );
+
+    let mut pairs = base();
+    pairs.push(("RUNTIME_LEASE_SWEEP_MS", "0"));
+    assert_eq!(
+        Config::from_source(source(&pairs)).unwrap_err(),
+        ConfigError::Invalid("RUNTIME_LEASE_SWEEP_MS")
     );
 
     let mut pairs = base();

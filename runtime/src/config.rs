@@ -95,8 +95,11 @@ pub struct Config {
     pub worker_idle: Duration,
     /// A connector that hangs must not hold the worker forever.
     pub job_timeout: Duration,
-    /// The lease a worker holds on a claimed job. Must outlive `job_timeout`.
+    /// The lease a worker holds on a claimed job. The worker renews it while
+    /// executing, so it can be shorter than `job_timeout`.
     pub job_lease: Duration,
+    /// How often the lease sweep requeues expired claims.
+    pub lease_sweep_interval: Duration,
     /// The pool must serve the concurrent workers and at least one API query.
     pub db_max_connections: u32,
     /// A poison job fails after this many claims instead of retrying forever.
@@ -229,9 +232,14 @@ impl Config {
             return Err(ConfigError::Invalid("RUNTIME_JOB_TIMEOUT_MS"));
         }
 
-        let job_lease = duration_ms(&get, "RUNTIME_JOB_LEASE_MS", Duration::from_secs(600))?;
-        if job_lease.is_zero() || job_timeout >= job_lease {
+        let job_lease = duration_ms(&get, "RUNTIME_JOB_LEASE_MS", Duration::from_secs(60))?;
+        if job_lease.is_zero() {
             return Err(ConfigError::Invalid("RUNTIME_JOB_LEASE_MS"));
+        }
+        let lease_sweep_interval =
+            duration_ms(&get, "RUNTIME_LEASE_SWEEP_MS", Duration::from_secs(30))?;
+        if lease_sweep_interval.is_zero() {
+            return Err(ConfigError::Invalid("RUNTIME_LEASE_SWEEP_MS"));
         }
 
         let worker_id = get("RUNTIME_WORKER_ID").unwrap_or_else(|| {
@@ -325,6 +333,7 @@ impl Config {
             worker_idle,
             job_timeout,
             job_lease,
+            lease_sweep_interval,
             db_max_connections,
             max_attempts,
             job_retention,

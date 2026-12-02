@@ -148,7 +148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let sweep = tokio::spawn(worker::run_lease_sweep(
         Arc::clone(&jobs),
-        std::time::Duration::from_secs(30),
+        config.lease_sweep_interval,
         shutdown_rx.clone(),
     ));
 
