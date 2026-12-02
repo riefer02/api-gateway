@@ -1,6 +1,8 @@
 # ADR 0013 — Job-scoped connector credentials
 
-Status: proposed · 2026-12-02 · security contract for the first write connector.
+Status: proposed · 2026-12-02 · the `CredentialProvider` seam and the static development
+provider are implemented; the production adapter is waiting on the first IdP/write
+connector.
 
 ## Context
 
@@ -15,6 +17,20 @@ A connector credential must not be:
 - injected by the job input or editable by the caller;
 - copied into evidence, checkpoints, logs, or error bodies;
 - a long-lived service token shared by every job.
+
+## Audience and the egress proxy
+
+The **audience is the connector's resource server** (the upstream API), not the egress
+proxy. RFC 9700 and RFC 8707 treat the audience as the resource that validates the token
+and enforces its scopes. An egress proxy is a network/enforcement hop, not the resource
+being called. It should pass the token through, validate it if it is an enforcement
+point, or authenticate the worker with its own mTLS/service credential; it should not
+require the upstream token to name the proxy as an audience. A second audience for the
+proxy would weaken the single-resource boundary and make replay across upstreams easier.
+
+If the proxy performs record-level authorization for the upstream, it can validate the
+upstream audience and scopes without becoming the audience. Keep worker→proxy
+authentication separate from user→upstream authorization.
 
 ## Decision
 
@@ -46,6 +62,16 @@ A connector credential must not be:
 | Per-step refresh | — | Owns | Issues |
 | Revocation | Signals at admission | Checks at step boundaries | Source of truth |
 | Connector credential use | — | Owns, via provider | — |
+
+## Current implementation
+
+- `CredentialProvider` and `StaticTokenProvider` live in `runtime/src/credentials.rs`.
+- The reference connector asks the provider once per `run` and checks credential expiry
+  before sending. It never stores a global token on the connector.
+- The static provider is development/reference only. The production guard in
+  `runtime/src/config.rs` refuses a static token unless explicitly acknowledged.
+- Tests cover per-job provider calls, expired/revoked/unavailable credentials, and
+  redaction.
 
 ## Consequences
 

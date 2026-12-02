@@ -8,7 +8,7 @@ use std::sync::Arc;
 use api_runtime::{
     api, auth,
     config::{self, Config},
-    connector, engine, evidence, observability, store, worker,
+    connector, credentials, engine, evidence, observability, store, worker,
 };
 
 #[tokio::main]
@@ -102,10 +102,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let connector: Arc<dyn engine::Connector> = match config.connector.clone() {
-        Some(connector) => Arc::new(
-            connector::ReadOnlyHttpConnector::new(connector)
-                .map_err(|error| format!("could not build the connector: {error}"))?,
-        ),
+        Some(connector_config) => {
+            let provider: Arc<dyn credentials::CredentialProvider> = Arc::new(
+                credentials::StaticTokenProvider::new(connector_config.token.clone()),
+            );
+            Arc::new(
+                connector::ReadOnlyHttpConnector::new(connector_config, provider)
+                    .map_err(|error| format!("could not build the connector: {error}"))?,
+            )
+        }
         None => Arc::new(engine::UnconfiguredConnector),
     };
     let engine = Arc::new(engine::Engine::new(connector));

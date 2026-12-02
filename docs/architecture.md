@@ -53,8 +53,8 @@ the gateway gate never builds the runtime. Its seams are `domain` (the pure job 
 the one transition table, and the approval action/hash rules), `contract` (wire DTOs and
 evidence, with schema conformance tests), `store` (`JobStore` and `ApprovalStore`, with
 Postgres and in-memory implementations), `auth` (`TokenValidator`),
-`engine` (`Connector`), `connector` (the read-only HTTP reference), `worker`, `api`, and
-`evidence`. See
+`engine` (`Connector`), `connector` (the read-only HTTP reference), `credentials` (the
+job-scoped credential seam), `worker`, `api`, and `evidence`. See
 [ADR 0010](adr/0010-runtime-substrate.md),
 [ADR 0011](adr/0011-independent-cargo-workspaces.md), and
 [ADR 0012](adr/0012-action-bound-approvals.md) for action-bound approvals, and

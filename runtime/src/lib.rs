@@ -12,6 +12,7 @@ pub mod auth;
 pub mod config;
 pub mod connector;
 pub mod contract;
+pub mod credentials;
 pub mod dashboard;
 pub mod domain;
 pub mod engine;

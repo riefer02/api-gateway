@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    config::{ConnectorConfig, SecretString},
+    config::ConnectorConfig,
+    credentials::{ConnectorCredential, CredentialError, CredentialProvider},
     domain::{ActionIntent, Job, Progress},
     engine::{Connector, ConnectorError, ConnectorOutcome},
 };
@@ -31,12 +32,15 @@ pub struct ReadOnlyHttpConnector {
     client: Client,
     base: Url,
     collection: String,
-    token: Option<SecretString>,
+    credentials: std::sync::Arc<dyn CredentialProvider>,
     max_response_bytes: usize,
 }
 
 impl ReadOnlyHttpConnector {
-    pub fn new(config: ConnectorConfig) -> Result<Self, String> {
+    pub fn new(
+        config: ConnectorConfig,
+        credentials: std::sync::Arc<dyn CredentialProvider>,
+    ) -> Result<Self, String> {
         let base = Url::parse(&config.base_url).map_err(|_| "invalid connector base URL")?;
         let client = Client::builder()
             .redirect(Policy::none())
@@ -51,7 +55,7 @@ impl ReadOnlyHttpConnector {
             client,
             base,
             collection: config.collection_path,
-            token: config.token,
+            credentials,
             max_response_bytes: config.max_response_bytes,
         })
     }
@@ -89,13 +93,23 @@ impl ReadOnlyHttpConnector {
         Ok(url)
     }
 
-    async fn send(&self, url: Url, idempotency_key: &str) -> Result<Value, ConnectorError> {
+    async fn send(
+        &self,
+        url: Url,
+        idempotency_key: &str,
+        credential: Option<&ConnectorCredential>,
+    ) -> Result<Value, ConnectorError> {
         let mut request = self
             .client
             .get(url)
             .header(ACCEPT, "application/json");
-        if let Some(token) = &self.token {
-            let value = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
+        if let Some(credential) = credential {
+            if credential.is_expired(time::OffsetDateTime::now_utc()) {
+                return Err(ConnectorError::Failed(
+                    "connector credential has expired".to_owned(),
+                ));
+            }
+            let value = HeaderValue::from_str(&format!("Bearer {}", credential.expose()))
                 .map_err(|_| ConnectorError::Failed("connector token is invalid".to_owned()))?;
             request = request.header(AUTHORIZATION, value);
         }
@@ -314,12 +328,17 @@ impl Connector for ReadOnlyHttpConnector {
             ConnectorError::Failed("input must be {\"tool\":\"list|search|get\", ...}".to_owned())
         })?;
         request.validate()?;
+        let credential = self
+            .credentials
+            .credential_for(job, time::OffsetDateTime::now_utc())
+            .await
+            .map_err(credential_error)?;
 
         match request {
             ToolRequest::Get { ref id } => {
                 let url = self.url(&request, None)?;
                 let _ = self
-                    .send(url, &format!("{}:get:{}", job.id, id))
+                    .send(url, &format!("{}:get:{}", job.id, id), credential.as_ref())
                     .await?;
                 Ok(ConnectorOutcome::Completed(format!("get {id}: 1 object")))
             }
@@ -344,7 +363,9 @@ impl Connector for ReadOnlyHttpConnector {
                         .as_deref()
                         .unwrap_or("start")
                 );
-                let page = self.send(url, &idempotency).await?;
+                let page = self
+                    .send(url, &idempotency, credential.as_ref())
+                    .await?;
                 let items = page
                     .get("items")
                     .and_then(Value::as_array)
@@ -407,8 +428,27 @@ impl Connector for ReadOnlyHttpConnector {
     }
 }
 
+fn credential_error(error: CredentialError) -> ConnectorError {
+    match error {
+        CredentialError::Unavailable => {
+            ConnectorError::Transient("connector credential is unavailable".to_owned())
+        }
+        CredentialError::Expired => {
+            ConnectorError::Failed("connector credential has expired".to_owned())
+        }
+        CredentialError::Revoked => {
+            ConnectorError::Failed("connector credential was revoked".to_owned())
+        }
+        CredentialError::Invalid(reason) => {
+            ConnectorError::Failed(format!("connector credential is invalid: {reason}"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use axum::{
         Json, Router,
         extract::{Path, Query},
@@ -421,7 +461,11 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::domain::{Job, JobState, Progress};
+    use crate::{
+        config::SecretString,
+        credentials::StaticTokenProvider,
+        domain::{Job, JobState, Progress},
+    };
 
     fn job(input: Value, checkpoint: Option<Value>) -> Job {
         Job {
@@ -449,13 +493,18 @@ mod tests {
     }
 
     fn connector(base: String) -> ReadOnlyHttpConnector {
-        ReadOnlyHttpConnector::new(ConnectorConfig {
-            base_url: base,
-            collection_path: "/records".to_owned(),
-            token: Some(SecretString::new("read-only")),
-            max_response_bytes: 4096,
-            timeout: Duration::from_secs(5),
-        })
+        ReadOnlyHttpConnector::new(
+            ConnectorConfig {
+                base_url: base,
+                collection_path: "/records".to_owned(),
+                token: Some(SecretString::new("read-only")),
+                max_response_bytes: 4096,
+                timeout: Duration::from_secs(5),
+            },
+            Arc::new(StaticTokenProvider::new(Some(SecretString::new(
+                "read-only",
+            )))),
+        )
         .expect("connector")
     }
 
@@ -500,6 +549,148 @@ mod tests {
             Json(json!({"items":[{"id":1},{"id":2}],"next_cursor":"next"})),
         )
             .into_response()
+    }
+
+    struct CountingProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        token: String,
+    }
+
+    #[async_trait]
+    impl CredentialProvider for CountingProvider {
+        async fn credential_for(
+            &self,
+            _job: &Job,
+            _now: time::OffsetDateTime,
+        ) -> Result<Option<ConnectorCredential>, CredentialError> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Some(ConnectorCredential::new(self.token.clone(), None)))
+        }
+    }
+
+    struct FixedProvider {
+        result: Result<Option<ConnectorCredential>, CredentialError>,
+    }
+
+    #[async_trait]
+    impl CredentialProvider for FixedProvider {
+        async fn credential_for(
+            &self,
+            _job: &Job,
+            _now: time::OffsetDateTime,
+        ) -> Result<Option<ConnectorCredential>, CredentialError> {
+            match &self.result {
+                Ok(value) => Ok(value.clone()),
+                Err(CredentialError::Unavailable) => Err(CredentialError::Unavailable),
+                Err(CredentialError::Expired) => Err(CredentialError::Expired),
+                Err(CredentialError::Revoked) => Err(CredentialError::Revoked),
+                Err(CredentialError::Invalid(reason)) => Err(CredentialError::Invalid(reason)),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_is_asked_once_per_connector_run() {
+        let app = Router::new().route(
+            "/records/{id}",
+            get(|Path(id): Path<String>| async move { Json(json!({"id": id})) }),
+        );
+        let provider = Arc::new(CountingProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            token: "read-only".to_owned(),
+        });
+        let connector = ReadOnlyHttpConnector::new(
+            ConnectorConfig {
+                base_url: serve(app).await,
+                collection_path: "/records".to_owned(),
+                token: None,
+                max_response_bytes: 4096,
+                timeout: Duration::from_secs(5),
+            },
+            provider.clone(),
+        )
+        .expect("connector");
+        for id in ["one", "two"] {
+            connector
+                .run(&job(json!({"tool":"get","id":id}), None), &[])
+                .await
+                .expect("run");
+        }
+        assert_eq!(
+            provider
+                .calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_failures_map_without_leaking_material() {
+        let expired = FixedProvider {
+            result: Ok(Some(ConnectorCredential::new(
+                "secret",
+                Some(time::OffsetDateTime::now_utc() - time::Duration::seconds(1)),
+            ))),
+        };
+        let connector = ReadOnlyHttpConnector::new(
+            ConnectorConfig {
+                base_url: "http://127.0.0.1:1".to_owned(),
+                collection_path: "/records".to_owned(),
+                token: None,
+                max_response_bytes: 4096,
+                timeout: Duration::from_secs(1),
+            },
+            Arc::new(expired),
+        )
+        .expect("connector");
+        let error = connector
+            .run(&job(json!({"tool":"get","id":"one"}), None), &[])
+            .await
+            .expect_err("expired");
+        assert!(error.to_string().contains("expired"));
+        assert!(!error.to_string().contains("secret"));
+
+        let revoked = FixedProvider {
+            result: Err(CredentialError::Revoked),
+        };
+        let connector = ReadOnlyHttpConnector::new(
+            ConnectorConfig {
+                base_url: "http://127.0.0.1:1".to_owned(),
+                collection_path: "/records".to_owned(),
+                token: None,
+                max_response_bytes: 4096,
+                timeout: Duration::from_secs(1),
+            },
+            Arc::new(revoked),
+        )
+        .expect("connector");
+        let error = connector
+            .run(&job(json!({"tool":"get","id":"one"}), None), &[])
+            .await
+            .expect_err("revoked");
+        assert!(error.to_string().contains("revoked"));
+
+        let unavailable = FixedProvider {
+            result: Err(CredentialError::Unavailable),
+        };
+        let connector = ReadOnlyHttpConnector::new(
+            ConnectorConfig {
+                base_url: "http://127.0.0.1:1".to_owned(),
+                collection_path: "/records".to_owned(),
+                token: None,
+                max_response_bytes: 4096,
+                timeout: Duration::from_secs(1),
+            },
+            Arc::new(unavailable),
+        )
+        .expect("connector");
+        assert!(matches!(
+            connector
+                .run(&job(json!({"tool":"get","id":"one"}), None), &[])
+                .await,
+            Err(ConnectorError::Transient(_))
+        ));
     }
 
     #[tokio::test]

@@ -146,6 +146,15 @@ route when token exchange is configured (see `docs/chaos.md`). Approval rows sti
 cascade after approval retention; export or archive them before production write
 tools (ADR 0012).
 
+## Credential provider
+
+Connectors request credentials through `CredentialProvider` in
+`runtime/src/credentials.rs`. The reference connector uses `StaticTokenProvider` with
+the development read-only token. The provider is called per connector `run`, not held
+globally, and the connector checks expiry before sending. A production write connector
+must replace the static provider with the job-scoped exchange/refresh adapter in
+[ADR 0013](../docs/adr/0013-job-scoped-connector-credentials.md).
+
 ## Reference connector
 
 The first connector is a deliberately small read-only HTTP JSON client. It is

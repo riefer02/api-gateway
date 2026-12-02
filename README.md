@@ -169,7 +169,9 @@ gateway gate (`just check`) never builds it. It has its own database and migrati
 The runtime owns the job state machine, workers, lease-based retries, cancellation, and
 execution evidence. Action-bound approvals are wired through admission, the approver
 API, decisions, per-item decisions, revocation, expiry, outcomes, a dashboard, worker
-consumption, and the connector checkpoint (ADR 0012). The runtime's
+consumption, and the connector checkpoint (ADR 0012). Connector credentials are resolved
+per job through a provider seam; the reference connector uses a static development token,
+and production write connectors use the job-scoped contract in ADR 0013. The runtime's
 HTTP API (`POST /jobs`, `GET/DELETE /jobs/{id}`) is exposed on its own listener. The
 gateway can proxy it as a configured `/agent` upstream route with OAuth exchange; it
 does not interpret job state. First-class gateway admission and a runtime-audience token
