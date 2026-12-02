@@ -268,6 +268,7 @@ mod tests {
         let tokens = StaticValidator::new([
             ("alpha".to_owned(), claims("acme", "user-1")),
             ("beta".to_owned(), claims("other", "user-2")),
+            ("gamma".to_owned(), claims("acme", "user-3")),
         ]);
 
         router(AppState {
@@ -484,15 +485,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_idempotency_key_is_scoped_to_the_tenant() {
+    async fn an_idempotency_key_is_scoped_to_the_principal() {
         let app = app();
         let first = app
             .clone()
             .oneshot(post_with("alpha", Some("k1"), IDEMPOTENT_BODY))
             .await
             .expect("first");
+        // `gamma` is a second subject in the same tenant as `alpha`.
         let second = app
-            .oneshot(post_with("beta", Some("k1"), IDEMPOTENT_BODY))
+            .oneshot(post_with("gamma", Some("k1"), IDEMPOTENT_BODY))
             .await
             .expect("second");
 

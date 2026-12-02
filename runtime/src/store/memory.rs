@@ -41,11 +41,18 @@ impl InMemoryJobStore {
 #[async_trait]
 impl JobStore for InMemoryJobStore {
     async fn create(&self, new: NewJob) -> Result<Job, StoreError> {
+        if new.idempotency.is_some() && new.subject.is_none() {
+            return Err(StoreError::Store(sqlx::Error::Protocol(
+                "idempotent admission requires a subject".to_owned(),
+            )));
+        }
+
         let mut jobs = self.jobs.lock().await;
 
         if let Some(idempotency) = &new.idempotency
             && let Some(existing) = jobs.values().find(|stored| {
                 stored.job.tenant_id == new.tenant_id
+                    && stored.job.subject == new.subject
                     && stored
                         .idempotency
                         .as_ref()
@@ -456,6 +463,21 @@ mod tests {
             store.create(different).await,
             Err(StoreError::IdempotencyConflict)
         ));
+
+        let mut other = new_job("acme");
+        other.subject = Some("user-2".to_owned());
+        other.idempotency = Some(Idempotency {
+            key: "k1".to_owned(),
+            request_hash: [1; 32],
+        });
+        let other_job = store
+            .create(other)
+            .await
+            .expect("different principal");
+        assert_ne!(
+            created.id, other_job.id,
+            "two principals must not share an idempotency key"
+        );
     }
 
     #[tokio::test]

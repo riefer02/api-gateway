@@ -58,7 +58,7 @@ impl JobStore for PgJobStore {
              (id, tenant_id, job_type, state, customer_id, subject, actor,
               parent_request_id, input, idempotency_key, request_hash)
              VALUES ($1, $2, $3, 'queued', $4, $5, $6, $7, $8, $9, $10)
-             ON CONFLICT (tenant_id, idempotency_key)
+             ON CONFLICT (tenant_id, subject, idempotency_key)
                  WHERE idempotency_key IS NOT NULL
                  DO NOTHING
              RETURNING {COLUMNS}"
@@ -88,9 +88,10 @@ impl JobStore for PgJobStore {
 
         let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {COLUMNS}, request_hash FROM jobs
-             WHERE tenant_id = $1 AND idempotency_key = $2"
+             WHERE tenant_id = $1 AND subject = $2 AND idempotency_key = $3"
         )))
         .bind(&new.tenant_id)
+        .bind(&new.subject)
         .bind(idempotency_key)
         .fetch_optional(&self.pool)
         .await?
@@ -461,6 +462,21 @@ mod tests {
             store.create(different).await,
             Err(StoreError::IdempotencyConflict)
         ));
+
+        let mut other = new_job(&tenant);
+        other.subject = Some("user-2".to_owned());
+        other.idempotency = Some(Idempotency {
+            key: "k1".to_owned(),
+            request_hash: [1; 32],
+        });
+        let other_job = store
+            .create(other)
+            .await
+            .expect("different principal");
+        assert_ne!(
+            first.id, other_job.id,
+            "two principals must not share an idempotency key"
+        );
 
         sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
             .bind(&tenant)
