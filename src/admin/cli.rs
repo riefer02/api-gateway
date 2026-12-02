@@ -673,6 +673,9 @@ async fn run_ledger_command(
         } => match run {
             Some(run_id) => {
                 let principal = principal.ok_or("--principal is required with --run")?;
+                if principal.trim().is_empty() {
+                    return Err("--principal must not be blank".into());
+                }
                 let report = service
                     .verify_run_ledger(&tenant, &principal, &run_id)
                     .await?;

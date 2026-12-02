@@ -2144,7 +2144,7 @@ async fn a_sequence_denial_writes_a_ledger_row_and_never_reaches_the_upstream() 
 
     let rows = crate::ledger::list_run(
         &pool,
-        &crate::ledger::RunKey::new("tenant-in-memory", "client-test", &run_id),
+        &crate::ledger::RunKey::new("tenant-in-memory", "key:client-test", &run_id),
         None,
         10,
     )
@@ -2161,7 +2161,7 @@ async fn a_sequence_denial_writes_a_ledger_row_and_never_reaches_the_upstream() 
 
     let report = crate::ledger::verify_run(
         &pool,
-        &crate::ledger::RunKey::new("tenant-in-memory", "client-test", &run_id),
+        &crate::ledger::RunKey::new("tenant-in-memory", "key:client-test", &run_id),
     )
     .await
     .expect("verify");
@@ -2232,7 +2232,7 @@ async fn an_empty_sequence_object_opts_in_with_defaults() {
 
     let rows = crate::ledger::list_run(
         &pool,
-        &crate::ledger::RunKey::new("tenant-in-memory", "client-test", &run_id),
+        &crate::ledger::RunKey::new("tenant-in-memory", "key:client-test", &run_id),
         None,
         10,
     )
@@ -2347,7 +2347,7 @@ async fn a_partially_denied_batch_forwards_only_the_allowed_calls() {
 
     let rows = crate::ledger::list_run(
         &pool,
-        &crate::ledger::RunKey::new("tenant-in-memory", "client-test", &run_id),
+        &crate::ledger::RunKey::new("tenant-in-memory", "key:client-test", &run_id),
         None,
         10,
     )

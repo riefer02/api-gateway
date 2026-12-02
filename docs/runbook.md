@@ -299,13 +299,15 @@ not the credential. Tenant-scoped admin roles remain future work (ADR 0002).
 Verify a run or every run in a tenant:
 
 ```bash
-api-gateway admin ledger verify --tenant acme --run "$RUN_ID"
+api-gateway admin ledger verify --tenant acme --principal "$PRINCIPAL" --run "$RUN_ID"
 api-gateway admin ledger verify --tenant acme
 ```
 
-Both exit non-zero at the first break and print the tenant, run, and `seq` that failed.
-A tenant walk checks runs in `run_id` order and stops at the first broken run, so the
-reported break is deterministic. A run removed by whole-run retention between listing
+`--principal` is the OAuth subject (`oauth:<sub>`) or the API-key client id
+(`key:<client_id>`); a run id is unique only inside `(tenant, principal)`. Both commands
+exit non-zero at the first break and print the tenant, principal, run, and `seq` that
+failed. A tenant walk checks runs in `(principal, run_id)` order and stops at the first
+broken run, so the reported break is deterministic. A run removed by whole-run retention between listing
 and verification is skipped and counted as such, not reported as a break. The check
 covers: the first row links to genesis, every `seq` increments by one, every
 `prev_hash` matches the preceding `chain_hash`, every recomputed `chain_hash` matches its
@@ -324,8 +326,8 @@ If it reports a break:
 1. Stop treating that run's ledger as evidence. Do not "repair" the chain by recomputing
    hashes in place; that destroys the only signal you have.
 2. Preserve the database state before any retention job runs: take a snapshot or export
-   the affected `(tenant_id, run_id)` rows from `call_ledger`, `run_state`, and
-   `run_tools`.
+   the affected `(tenant_id, principal, run_id)` rows from `call_ledger`,
+   `run_state`, and `run_tools`.
 3. Compare the first break with the audit rows for the same request ids and with the
    upstream's own logs. The chain is unkeyed and lives beside the rows it covers; a
    database writer can recompute a suffix, so the break is evidence of an inconsistency,

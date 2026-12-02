@@ -32,6 +32,10 @@ versions follow [Semantic Versioning](https://semver.org).
   services no longer share dependency resolution or CI, and `just check` never
   builds the runtime. See ADR 0011.
 
+- **Run principals are namespaced.** OAuth callers use `oauth:<sub>` and API
+  keys use `key:<client_id>`, so the two auth methods cannot share a run and no
+  real principal can collide with the pre-migration `legacy` sentinel.
+
 - **Call-ledger runs are scoped by principal.** The key is now
   `(tenant_id, principal, run_id)`, not `(tenant_id, run_id)`, so two users in
   one tenant can no longer share a run id, its budget, or its chain. The

@@ -1326,6 +1326,10 @@ async fn list_run_ledger(
         return Err(AppError::bad_request("principal must not be blank"));
     }
 
+    if query.principal.len() > 512 {
+        return Err(AppError::bad_request("principal must be at most 512 bytes"));
+    }
+
     let page = PageRequest::new(query.limit, query.cursor)?;
     let entries = state
         .service

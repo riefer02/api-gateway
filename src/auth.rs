@@ -148,13 +148,15 @@ impl Principal {
             .map(|subject| format!("{}:{subject}", self.tenant_id))
     }
 
-    /// The principal a run belongs to. OAuth callers are scoped by subject;
-    /// API keys have no subject, so the client id is the principal. This is the
-    /// dimension that keeps a caller-chosen run id private to one identity.
-    pub(crate) fn run_principal(&self) -> &str {
-        self.subject
-            .as_deref()
-            .unwrap_or_else(|| self.client_id.as_str())
+    /// The principal a run belongs to, in its own namespace. OAuth callers are
+    /// `oauth:<sub>`; API keys are `key:<client_id>`. The namespace prevents an
+    /// OAuth subject and a client id from sharing a run, and no real principal
+    /// can collide with the pre-migration `legacy` sentinel.
+    pub(crate) fn run_principal(&self) -> String {
+        match &self.subject {
+            Some(subject) => format!("oauth:{subject}"),
+            None => format!("key:{}", self.client_id.as_str()),
+        }
     }
 }
 
