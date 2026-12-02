@@ -315,9 +315,10 @@ Deliberately out of scope for a single-organization pilot, in rough priority:
 6. **Virtual MCP aggregation.** One endpoint fronting many MCP servers with a
    namespaced tool catalog. Only if aggregation is the value.
 7. **Human approval for high-risk tools.** The gateway has no `approval` decision,
-   policy field, or rule value. The runtime has an update-rejecting action-bound approval
-   foundation, but admission, the decision API, the worker checkpoint, and the dashboard
-   are not wired (ADR 0012). Write tools stay deferred.
+   policy field, or rule value. The runtime has admission, a decision API, and worker
+   consumption for action-bound approvals; the dashboard UI, per-item manifest
+   decisions, revocation/outcome events, and independent retention are not wired
+   (ADR 0012). Write tools stay deferred.
 8. **Shared multi-tenant deployment.** Requires tenant-scoped admin roles,
    per-tenant upstream allowlists, and partitioned audit access.
 9. **Distributed limits and quotas.** Not worth Redis until a second replica is
@@ -338,7 +339,7 @@ Add these to [`docs/threat-model.md`](threat-model.md):
 | Confused deputy | The gateway acts for many users. | Bound tokens, per-route audience, user identity carried through exchange. |
 | Token passthrough | Forwarding the inbound token to another service. | Audience checks; exchange mints a new token; the inbound token is never attached to an upstream. |
 | Shared super-credential | One upstream key reaches everything. | Per-user exchange; narrow service accounts only for uniformly visible data. |
-| Prompt injection | Tool output is untrusted input. | Tool allow-lists, approvals for writes (foundation only), output caps, DLP. The gateway cannot solve this; say so. |
+| Prompt injection | Tool output is untrusted input. | Tool allow-lists, payload-bound approvals for writes, output caps, DLP. The gateway cannot solve this; say so. |
 | Tool poisoning | A compromised upstream changes tool descriptions. | Schema pinning, review, allow-lists. |
 | Cross-tenant route access | Global route table. | Tenant-bound routes; no fallback to a shorter prefix. |
 | Audit tampering | Append-only by convention; the data-plane audit may drop. | The synchronous per-run ledger is hash-chained and verifiable; the audit stays unhashed. Export both to an append-only sink if the threat includes database write access. |

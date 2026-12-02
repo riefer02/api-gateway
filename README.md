@@ -159,12 +159,12 @@ its own Cargo workspace with its own `Cargo.lock` and gate (`just check-runtime`
 gateway gate (`just check`) never builds it. It has its own database and migrations.
 
 The runtime owns the job state machine, workers, lease-based retries, cancellation, and
-execution evidence. Action-bound approvals have landed as a domain and store foundation
-(ADR 0012), but admission, the approval API, the worker checkpoint, a dashboard, and a
-connector caller are not wired. The runtime's HTTP API (`POST /jobs`,
-`GET/DELETE /jobs/{id}`) is exposed on its own listener and called directly today; the
-gateway does not proxy it. Gateway admission and job-API proxying, including a
-runtime-audience token grant, are the planned boundary in ADR 0008.
+execution evidence. Action-bound approvals are wired through admission, the approver
+API, and worker consumption (ADR 0012); a dashboard UI, per-item manifest decisions,
+revocation/outcome events, and independent retention are still next. The runtime's
+HTTP API (`POST /jobs`, `GET/DELETE /jobs/{id}`) is exposed on its own listener and
+called directly today; the gateway does not proxy it. Gateway admission and job-API
+proxying, including a runtime-audience token grant, are the planned boundary in ADR 0008.
 
 The first connector is expected to call internal systems directly with a job-scoped
 delegated token, with external calls going through a separate egress proxy; neither is
@@ -800,8 +800,9 @@ api-gateway admin route put mcp \
   deliberate seam, not a silent fallback.
 - A static upstream credential store. Token exchange is the supported path; a
   service credential is a documented residual risk, not a default.
-- Drift alerts for a pinned schema, and the approval admission/worker path for write
-  tools (the domain/store foundation and migration exist; see ADR 0012).
+- Drift alerts for a pinned schema, and the approval dashboard, per-item manifest
+  decisions, and independent retention for write tools (admission/decision/consumption
+  are wired; see ADR 0012).
 - DLP/PII inspection of tool output.
 - Virtual MCP aggregation across multiple upstream servers.
 - Multi-tenant admin and shared deployments. v1 is one organization per deployment.

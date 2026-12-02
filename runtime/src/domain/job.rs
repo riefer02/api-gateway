@@ -82,6 +82,17 @@ impl JobState {
     }
 }
 
+/// The `type` grammar used by the API, admission policy, and connector map.
+pub fn job_type_is_valid(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase())
+        && chars
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'))
+        && value.chars().count() <= 128
+}
+
 /// The delegation chain from the token. Identifiers only.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Actor {

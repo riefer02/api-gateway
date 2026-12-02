@@ -16,8 +16,8 @@ info:
 
     States reuse the evidence envelope's `outcome` vocabulary:
     `queued` (evidence `accepted`), `running` (evidence `started`),
-    `awaiting_approval` (no job evidence emitted yet), `succeeded`, `failed`,
-    `cancelled`, `expired`.
+    `awaiting_approval` (evidence `approval_requested`, then a decision),
+    `succeeded`, `failed`, `cancelled`, `expired`.
 servers:
   - url: https://runtime.internal
     description: Replace with the deployment's runtime origin.
@@ -32,6 +32,9 @@ paths:
         The runtime records the caller's tenant, subject, actor, and the parent
         gateway request. `Idempotency-Key` makes a retried admission return the
         same job instead of starting a second one.
+
+        A job type in the deployment's approval policy is admitted as
+        `awaiting_approval`; it does not run until an approver decides.
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
@@ -118,6 +121,106 @@ paths:
           $ref: "#/components/responses/NotFound"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /jobs/{jobId}/approvals:
+    parameters:
+      - $ref: "#/components/parameters/JobId"
+    get:
+      operationId: listJobApprovals
+      summary: List the approval records attached to a job.
+      description: |
+        Requires the configured approver role. Returns the append-only request,
+        decision, and consumption records for the job and tenant.
+      responses:
+        "200":
+          description: Approval records for the job, oldest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ApprovalRecord"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /approvals:
+    get:
+      operationId: listPendingApprovals
+      summary: List approvals awaiting a decision.
+      description: |
+        Requires the configured approver role. Only requests whose job is still
+        `awaiting_approval` and whose lifetime has not expired are returned.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of summaries to return.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        "200":
+          description: Pending approvals for the caller's tenant, oldest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ApprovalSummary"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /approvals/{approvalId}/decision:
+    parameters:
+      - $ref: "#/components/parameters/ApprovalId"
+    post:
+      operationId: decideApproval
+      summary: Allow or deny one approval request.
+      description: |
+        Requires the configured approver role. The requester cannot approve their
+        own action. An allow moves the job to `queued`; a deny moves it to
+        `failed` with `approval_denied`. The decision and job transition commit in
+        one transaction, and a second decision conflicts.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DecisionRequest"
+      responses:
+        "202":
+          description: Decision recorded and the job resumed or failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The approval was already decided, expired, or is otherwise not actionable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 components:
   securitySchemes:
     bearerAuth:
@@ -134,6 +237,14 @@ components:
       in: path
       required: true
       description: The runtime-minted durable job id.
+      schema:
+        type: string
+        format: uuid
+    ApprovalId:
+      name: approvalId
+      in: path
+      required: true
+      description: The runtime-minted approval request id.
       schema:
         type: string
         format: uuid
@@ -235,17 +346,10 @@ components:
           maxLength: 512
           description: The user the job acts for.
         actor:
-          type: [object, "null"]
+          oneOf:
+            - $ref: "#/components/schemas/Actor"
+            - type: "null"
           description: The delegation chain, from the token.
-          additionalProperties: false
-          required: [sub]
-          properties:
-            sub:
-              type: string
-              maxLength: 512
-            iss:
-              type: string
-              maxLength: 512
         parent_request_id:
           type: [string, "null"]
           maxLength: 128
@@ -294,6 +398,233 @@ components:
           type: string
           maxLength: 128
         message:
+          type: string
+          maxLength: 1024
+    Actor:
+      type: object
+      additionalProperties: false
+      required: [sub]
+      properties:
+        sub:
+          type: string
+          maxLength: 512
+        iss:
+          type: [string, "null"]
+          maxLength: 512
+    RiskClass:
+      type: string
+      enum: [read, artifact_write, external_cost, sensitive]
+    ApprovalMode:
+      type: string
+      enum: [single, manifest]
+    Decision:
+      type: string
+      enum: [allow, deny]
+    ActionIntent:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - job_id
+        - step_id
+        - action_index
+        - tool_name
+        - arguments
+        - risk_classes
+        - payload_hash
+        - policy_version
+        - created_at
+      properties:
+        id:
+          type: string
+          maxLength: 512
+        job_id:
+          type: string
+          format: uuid
+        step_id:
+          type: string
+          maxLength: 128
+        action_index:
+          type: integer
+          minimum: 0
+        tool_name:
+          type: string
+          maxLength: 128
+        arguments: {}
+        target:
+          type: [string, "null"]
+          maxLength: 512
+        risk_classes:
+          type: array
+          items:
+            $ref: "#/components/schemas/RiskClass"
+        payload_hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        policy_version:
+          type: string
+          maxLength: 64
+        created_at:
+          type: string
+          format: date-time
+    ApprovalRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - job_id
+        - tenant_id
+        - mode
+        - manifest_hash
+        - request_hash
+        - requested_by
+        - created_at
+        - expires_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        job_id:
+          type: string
+          format: uuid
+        tenant_id:
+          type: string
+          maxLength: 128
+        customer_id:
+          type: [string, "null"]
+          maxLength: 128
+        mode:
+          $ref: "#/components/schemas/ApprovalMode"
+        manifest_hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        request_hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        requested_by:
+          $ref: "#/components/schemas/Actor"
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+    ApprovalItem:
+      type: object
+      additionalProperties: false
+      required: [action, item_index]
+      properties:
+        action:
+          $ref: "#/components/schemas/ActionIntent"
+        item_index:
+          type: integer
+          minimum: 0
+    ApprovalDecision:
+      type: object
+      additionalProperties: false
+      required: [id, approval_id, approver, decision, decided_at, decision_hash]
+      properties:
+        id:
+          type: string
+          format: uuid
+        approval_id:
+          type: string
+          format: uuid
+        approver:
+          $ref: "#/components/schemas/Actor"
+        decision:
+          $ref: "#/components/schemas/Decision"
+        reason:
+          type: [string, "null"]
+          maxLength: 1024
+        decided_at:
+          type: string
+          format: date-time
+        decision_hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+    ApprovalConsumption:
+      type: object
+      additionalProperties: false
+      required: [approval_id, action_id, attempt, consumed_at]
+      properties:
+        approval_id:
+          type: string
+          format: uuid
+        action_id:
+          type: string
+          maxLength: 512
+        attempt:
+          type: integer
+          minimum: 0
+        consumed_at:
+          type: string
+          format: date-time
+    ApprovalRecord:
+      type: object
+      additionalProperties: false
+      required: [request, items, consumptions]
+      properties:
+        request:
+          $ref: "#/components/schemas/ApprovalRequest"
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ApprovalItem"
+        decision:
+          oneOf:
+            - $ref: "#/components/schemas/ApprovalDecision"
+            - type: "null"
+        consumptions:
+          type: array
+          items:
+            $ref: "#/components/schemas/ApprovalConsumption"
+    ApprovalSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - job_id
+        - tenant_id
+        - mode
+        - requested_by
+        - item_count
+        - created_at
+        - expires_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        job_id:
+          type: string
+          format: uuid
+        tenant_id:
+          type: string
+          maxLength: 128
+        customer_id:
+          type: [string, "null"]
+          maxLength: 128
+        mode:
+          $ref: "#/components/schemas/ApprovalMode"
+        requested_by:
+          $ref: "#/components/schemas/Actor"
+        item_count:
+          type: integer
+          minimum: 0
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+    DecisionRequest:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision:
+          $ref: "#/components/schemas/Decision"
+        reason:
           type: string
           maxLength: 1024
     Error:

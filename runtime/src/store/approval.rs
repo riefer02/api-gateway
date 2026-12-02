@@ -19,8 +19,8 @@ use crate::domain::{
     ApprovalItem, ApprovalMode, ApprovalRecord, ApprovalRequest, ApprovalSummary, Decision, Job,
     JobState, NewJob, RiskClass,
 };
-use crate::store::StoreError;
 use crate::store::postgres::{COLUMNS, PgJobStore, row_to_job};
+use crate::store::{Claim, StoreError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApprovalStoreError {
@@ -30,6 +30,10 @@ pub enum ApprovalStoreError {
     Store(#[from] sqlx::Error),
     #[error("stored approval is inconsistent: {0}")]
     Corrupt(&'static str),
+    #[error("the worker no longer owns the job")]
+    LeaseLost,
+    #[error("the requester cannot approve their own action")]
+    SelfApproval,
 }
 
 /// A request plus the exact actions it covers. The store mints the request id
@@ -71,6 +75,10 @@ pub enum AdmissionError {
     NotAwaiting,
     #[error("requester does not own the job")]
     Requester,
+    #[error("an existing job has no approval")]
+    MissingApproval,
+    #[error("the requester cannot approve their own action")]
+    SelfApproval,
     #[error("database: {0}")]
     Database(#[from] sqlx::Error),
 }
@@ -90,7 +98,7 @@ pub trait AdmissionStore: Send + Sync {
         &self,
         new: NewJob,
         spec: ApprovalSpec,
-    ) -> Result<Job, AdmissionError>;
+    ) -> Result<(Job, ApprovalRecord), AdmissionError>;
 
     /// Append the decision and move the job out of `awaiting_approval` in one
     /// transaction. A denial fails the job with `approval_denied`.
@@ -125,6 +133,7 @@ pub trait ApprovalStore: Send + Sync {
         now: OffsetDateTime,
         action: &ActionIntent,
         attempt: u32,
+        claim: &Claim,
     ) -> Result<ApprovalConsumption, ApprovalStoreError>;
     async fn pending(
         &self,
@@ -575,6 +584,9 @@ impl ApprovalStore for PgApprovalStore {
         if now >= request.expires_at {
             return Err(ApprovalError::Expired.into());
         }
+        if approver.sub == request.requested_by.sub {
+            return Err(ApprovalStoreError::SelfApproval);
+        }
         let already: Option<Uuid> =
             sqlx::query_scalar("SELECT id FROM approval_decisions WHERE approval_id = $1")
                 .bind(id)
@@ -613,6 +625,7 @@ impl ApprovalStore for PgApprovalStore {
         now: OffsetDateTime,
         action: &ActionIntent,
         attempt: u32,
+        claim: &Claim,
     ) -> Result<ApprovalConsumption, ApprovalStoreError> {
         let attempt =
             i32::try_from(attempt).map_err(|_| ApprovalError::Invalid("attempt is too large"))?;
@@ -646,6 +659,20 @@ impl ApprovalStore for PgApprovalStore {
         let approved = action_from_row(&item)?;
         if approved.payload_hash != action.payload_hash || !action.verify_hash() {
             return Err(ApprovalError::NotApproved.into());
+        }
+        let claimed: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM jobs
+             WHERE tenant_id = $1 AND id = $2 AND state = 'running'
+               AND claimed_by = $3 AND lease_id = $4",
+        )
+        .bind(tenant_id)
+        .bind(request.job_id)
+        .bind(&claim.worker_id)
+        .bind(claim.lease_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if claimed.is_none() {
+            return Err(ApprovalStoreError::LeaseLost);
         }
         let consumed: Option<i32> = sqlx::query_scalar(
             "SELECT attempt FROM approval_consumptions
@@ -703,6 +730,10 @@ impl ApprovalStore for PgApprovalStore {
              FROM approval_requests r
              LEFT JOIN approval_decisions d ON d.approval_id = r.id
              WHERE r.tenant_id = $1 AND d.id IS NULL AND r.expires_at > $2
+               AND EXISTS (
+                   SELECT 1 FROM jobs j
+                   WHERE j.id = r.job_id AND j.state = 'awaiting_approval'
+               )
              ORDER BY r.created_at, r.id
              LIMIT $3",
         )
@@ -852,7 +883,7 @@ impl AdmissionStore for PgApprovalStore {
         &self,
         new: NewJob,
         spec: ApprovalSpec,
-    ) -> Result<Job, AdmissionError> {
+    ) -> Result<(Job, ApprovalRecord), AdmissionError> {
         let now = OffsetDateTime::now_utc();
         if spec.expires_at <= now {
             return Err(ApprovalError::Invalid("expires_at must be in the future").into());
@@ -867,7 +898,13 @@ impl AdmissionStore for PgApprovalStore {
         // approval. Never create a second request for the same admission.
         if !outcome.created {
             transaction.commit().await?;
-            return Ok(job);
+            let record = self
+                .for_job(&job.tenant_id, job.id)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or(AdmissionError::MissingApproval)?;
+            return Ok((job, record));
         }
         if job.subject.as_deref() != Some(spec.requested_by.sub.as_str()) {
             return Err(AdmissionError::Requester);
@@ -898,7 +935,10 @@ impl AdmissionStore for PgApprovalStore {
         insert_approval_records(&mut transaction, &request, std::slice::from_ref(&action)).await?;
         transaction.commit().await?;
 
-        Ok(job)
+        let record = self
+            .get(&job.tenant_id, request.id)
+            .await?;
+        Ok((job, record))
     }
 
     async fn decide_and_resume(
@@ -915,6 +955,9 @@ impl AdmissionStore for PgApprovalStore {
 
         if now >= request.expires_at {
             return Err(ApprovalError::Expired.into());
+        }
+        if approver.sub == request.requested_by.sub {
+            return Err(AdmissionError::SelfApproval);
         }
         let already: Option<Uuid> =
             sqlx::query_scalar("SELECT id FROM approval_decisions WHERE approval_id = $1")
@@ -1067,6 +1110,9 @@ impl ApprovalStore for InMemoryApprovalStore {
         if now >= record.request.expires_at {
             return Err(ApprovalError::Expired.into());
         }
+        if approver.sub == record.request.requested_by.sub {
+            return Err(ApprovalStoreError::SelfApproval);
+        }
         if record.decision.is_some() {
             return Err(ApprovalError::AlreadyDecided.into());
         }
@@ -1082,6 +1128,7 @@ impl ApprovalStore for InMemoryApprovalStore {
         now: OffsetDateTime,
         action: &ActionIntent,
         attempt: u32,
+        _claim: &Claim,
     ) -> Result<ApprovalConsumption, ApprovalStoreError> {
         if attempt > i32::MAX as u32 {
             return Err(ApprovalError::Invalid("attempt is too large").into());
@@ -1218,6 +1265,13 @@ mod tests {
         }
     }
 
+    fn claim() -> Claim {
+        Claim {
+            worker_id: "worker".to_owned(),
+            lease_id: 1,
+        }
+    }
+
     fn approver() -> Actor {
         Actor {
             sub: "approver-1".to_owned(),
@@ -1264,6 +1318,33 @@ mod tests {
             .await
             .expect("for job");
         assert_eq!(for_job.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_requester_cannot_approve_their_own_action() {
+        let store = InMemoryApprovalStore::new();
+        let job = Uuid::new_v4();
+        let created = store
+            .create(new_approval(job, vec![action(job, 0, 10)]))
+            .await
+            .expect("create");
+
+        assert!(matches!(
+            store
+                .decide(
+                    "acme",
+                    created.request.id,
+                    OffsetDateTime::now_utc(),
+                    Actor {
+                        sub: "user-1".to_owned(),
+                        iss: None,
+                    },
+                    Decision::Allow,
+                    None,
+                )
+                .await,
+            Err(ApprovalStoreError::SelfApproval)
+        ));
     }
 
     #[tokio::test]
@@ -1316,6 +1397,7 @@ mod tests {
                 OffsetDateTime::now_utc(),
                 &action,
                 1,
+                &claim(),
             )
             .await
             .expect("first attempt");
@@ -1326,7 +1408,8 @@ mod tests {
                     created.request.id,
                     OffsetDateTime::now_utc(),
                     &action,
-                    1
+                    1,
+                    &claim()
                 )
                 .await,
             Err(ApprovalStoreError::Approval(ApprovalError::AlreadyConsumed))
@@ -1340,6 +1423,7 @@ mod tests {
                 OffsetDateTime::now_utc(),
                 &action,
                 2,
+                &claim(),
             )
             .await
             .expect("retry attempt");
@@ -1373,6 +1457,7 @@ mod tests {
                     OffsetDateTime::now_utc(),
                     &created.items[0].action,
                     1,
+                    &claim(),
                 )
                 .await,
             Err(ApprovalStoreError::Approval(ApprovalError::NotApproved))
@@ -1409,7 +1494,8 @@ mod tests {
                     created.request.id,
                     OffsetDateTime::now_utc(),
                     &changed,
-                    1
+                    1,
+                    &claim()
                 )
                 .await,
             Err(ApprovalStoreError::Approval(ApprovalError::NotApproved))
@@ -1446,6 +1532,7 @@ mod tests {
                     OffsetDateTime::now_utc(),
                     &created.items[0].action,
                     1,
+                    &claim(),
                 )
                 .await,
             Err(ApprovalStoreError::Approval(ApprovalError::Expired))

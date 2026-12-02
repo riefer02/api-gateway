@@ -11,11 +11,11 @@ use tracing::Instrument as _;
 
 use crate::{
     contract::JobEvidence,
-    domain::{Job, JobState, Transition},
+    domain::{Decision, Job, JobState, Transition},
     engine::Engine,
     evidence::EvidenceSink,
     metric_names,
-    store::{Claim, JobStore, StoreError},
+    store::{ApprovalStore, ApprovalStoreError, Claim, JobStore, StoreError},
 };
 
 #[derive(Clone, Debug)]
@@ -74,6 +74,7 @@ impl Default for Heartbeat {
 /// Claims and executes one job. Returns `false` when the queue is empty.
 pub async fn process_one(
     store: &dyn JobStore,
+    approvals: &dyn ApprovalStore,
     engine: &Engine,
     evidence: &dyn EvidenceSink,
     config: &WorkerConfig,
@@ -113,6 +114,27 @@ pub async fn process_one(
         metrics::histogram!(metric_names::JOB_DURATION_SECONDS)
             .record(started.elapsed().as_secs_f64());
         return Ok(true);
+    }
+
+    match consume_approval(approvals, evidence, config, &job, &claim).await {
+        Ok(()) => {}
+        Err(ApprovalStoreError::LeaseLost) => {
+            tracing::debug!(job_id = %job.id, "claim was lost before approval consumption");
+            return Ok(true);
+        }
+        Err(error) => {
+            tracing::warn!(%error, job_id = %job.id, "approval could not be consumed");
+            finish(
+                store,
+                evidence,
+                config,
+                &job,
+                &claim,
+                Transition::failed("approval_not_consumed", error.to_string()),
+            )
+            .await?;
+            return Ok(true);
+        }
     }
 
     evidence.emit(&JobEvidence::for_job(
@@ -182,6 +204,66 @@ pub async fn process_one(
 
     metrics::histogram!(metric_names::JOB_DURATION_SECONDS).record(started.elapsed().as_secs_f64());
     Ok(true)
+}
+
+/// Consumes an admission-gated job's approval before the connector runs. Jobs
+/// without an approval record are not gated and pass through.
+async fn consume_approval(
+    approvals: &dyn ApprovalStore,
+    evidence: &dyn EvidenceSink,
+    config: &WorkerConfig,
+    job: &Job,
+    claim: &Claim,
+) -> Result<(), ApprovalStoreError> {
+    let records = approvals
+        .for_job(&job.tenant_id, job.id)
+        .await?;
+    if records.is_empty() {
+        return Ok(());
+    }
+
+    let record = records
+        .into_iter()
+        .find(|record| {
+            record
+                .decision
+                .as_ref()
+                .is_some_and(|decision| decision.decision == Decision::Allow)
+        })
+        .ok_or(ApprovalStoreError::Approval(
+            crate::domain::ApprovalError::NotApproved,
+        ))?;
+    let action = record
+        .items
+        .first()
+        .ok_or(ApprovalStoreError::Corrupt("empty approval"))?
+        .action
+        .clone();
+
+    let consumption = approvals
+        .consume(
+            &job.tenant_id,
+            record.request.id,
+            time::OffsetDateTime::now_utc(),
+            &action,
+            job.attempts,
+            claim,
+        )
+        .await?;
+
+    evidence.emit(&JobEvidence::for_approval(
+        "runtime.job.approval_consumed",
+        &config.environment,
+        job,
+        "consumed",
+        job.actor.clone(),
+        consumption.approval_id,
+        &action,
+        consumption.attempt,
+    ));
+    metrics::counter!(metric_names::APPROVALS_CONSUMED_TOTAL).increment(1);
+
+    Ok(())
 }
 
 async fn finish(
@@ -335,8 +417,10 @@ pub async fn run_lease_sweep(
 
 /// Runs until the process is stopped. A failed iteration is logged and the
 /// loop continues; a poisoned queue must not kill the worker.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_forever(
     store: Arc<dyn JobStore>,
+    approvals: Arc<dyn ApprovalStore>,
     engine: Arc<Engine>,
     evidence: Arc<dyn EvidenceSink>,
     config: Arc<WorkerConfig>,
@@ -353,6 +437,7 @@ pub async fn run_forever(
 
         match process_one(
             store.as_ref(),
+            approvals.as_ref(),
             engine.as_ref(),
             evidence.as_ref(),
             config.as_ref(),
@@ -380,8 +465,10 @@ pub async fn run_forever(
 /// Restarts a worker that exits without a shutdown. Connector panics are caught
 /// inside `process_one`; this covers a panic in the store or evidence path, and
 /// a task that returns for any other reason.
+#[allow(clippy::too_many_arguments)]
 pub async fn supervise(
     store: Arc<dyn JobStore>,
+    approvals: Arc<dyn ApprovalStore>,
     engine: Arc<Engine>,
     evidence: Arc<dyn EvidenceSink>,
     config: Arc<WorkerConfig>,
@@ -396,6 +483,7 @@ pub async fn supervise(
 
         let mut handle = tokio::spawn(run_forever(
             Arc::clone(&store),
+            Arc::clone(&approvals),
             Arc::clone(&engine),
             Arc::clone(&evidence),
             Arc::clone(&config),
@@ -436,10 +524,10 @@ pub async fn supervise(
 mod tests {
     use super::*;
     use crate::{
-        domain::{Job, NewJob},
+        domain::{ActionIntent, Actor, ApprovalMode, Decision, Job, NewJob, RiskClass},
         engine::{Connector, ConnectorError, EchoConnector, UnconfiguredConnector},
         evidence::RecordingSink,
-        store::memory::InMemoryJobStore,
+        store::{InMemoryApprovalStore, NewApproval, memory::InMemoryJobStore},
     };
     use async_trait::async_trait;
 
@@ -499,15 +587,172 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_approved_job_consumes_its_approval_before_running() {
+        let store = InMemoryJobStore::new();
+        let approvals = InMemoryApprovalStore::new();
+        let job = store
+            .create(new_job())
+            .await
+            .expect("job");
+        let now = time::OffsetDateTime::now_utc();
+        let action = ActionIntent::new(
+            job.id,
+            "job",
+            0,
+            job.job_type.clone(),
+            job.input.clone(),
+            None,
+            vec![RiskClass::ArtifactWrite],
+            "policy-1",
+            now,
+        )
+        .expect("action");
+        let record = approvals
+            .create(NewApproval {
+                job_id: job.id,
+                tenant_id: "acme".to_owned(),
+                customer_id: None,
+                mode: ApprovalMode::Single,
+                actions: vec![action],
+                requested_by: Actor {
+                    sub: "user-1".to_owned(),
+                    iss: None,
+                },
+                created_at: now,
+                expires_at: now + time::Duration::hours(1),
+            })
+            .await
+            .expect("approval");
+        approvals
+            .decide(
+                "acme",
+                record.request.id,
+                now,
+                Actor {
+                    sub: "approver-1".to_owned(),
+                    iss: None,
+                },
+                Decision::Allow,
+                None,
+            )
+            .await
+            .expect("allow");
+
+        let engine = Engine::new(Arc::new(EchoConnector));
+        let evidence = RecordingSink::new();
+
+        assert!(
+            process_one(&store, &approvals, &engine, &evidence, &config())
+                .await
+                .expect("processed")
+        );
+        let finished = store
+            .get("acme", job.id)
+            .await
+            .expect("job");
+        assert_eq!(
+            finished.state,
+            JobState::Succeeded,
+            "job error: {:?}",
+            finished.error
+        );
+        assert_eq!(
+            approvals
+                .get("acme", record.request.id)
+                .await
+                .expect("approval")
+                .consumptions
+                .len(),
+            1
+        );
+        assert!(
+            evidence
+                .event_types()
+                .contains(&"runtime.job.approval_consumed".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unapproved_job_does_not_reach_the_connector() {
+        let store = InMemoryJobStore::new();
+        let approvals = InMemoryApprovalStore::new();
+        let job = store
+            .create(new_job())
+            .await
+            .expect("job");
+        let now = time::OffsetDateTime::now_utc();
+        let action = ActionIntent::new(
+            job.id,
+            "job",
+            0,
+            job.job_type.clone(),
+            job.input.clone(),
+            None,
+            vec![RiskClass::ArtifactWrite],
+            "policy-1",
+            now,
+        )
+        .expect("action");
+        approvals
+            .create(NewApproval {
+                job_id: job.id,
+                tenant_id: "acme".to_owned(),
+                customer_id: None,
+                mode: ApprovalMode::Single,
+                actions: vec![action],
+                requested_by: Actor {
+                    sub: "user-1".to_owned(),
+                    iss: None,
+                },
+                created_at: now,
+                expires_at: now + time::Duration::hours(1),
+            })
+            .await
+            .expect("approval");
+
+        let engine = Engine::new(Arc::new(EchoConnector));
+        let evidence = RecordingSink::new();
+        assert!(
+            process_one(&store, &approvals, &engine, &evidence, &config())
+                .await
+                .expect("processed")
+        );
+
+        let finished = store
+            .get("acme", job.id)
+            .await
+            .expect("job");
+        assert_eq!(finished.state, JobState::Failed);
+        assert_eq!(
+            finished
+                .error
+                .as_ref()
+                .map(|error| error.code.as_str()),
+            Some("approval_not_consumed")
+        );
+        assert!(
+            !evidence
+                .event_types()
+                .contains(&"runtime.job.started".to_owned())
+        );
+    }
+
+    #[tokio::test]
     async fn an_empty_queue_is_not_an_error() {
         let store = InMemoryJobStore::new();
         let engine = Engine::new(Arc::new(EchoConnector));
         let evidence = RecordingSink::new();
 
         assert!(
-            !process_one(&store, &engine, &evidence, &config())
-                .await
-                .expect("idle")
+            !process_one(
+                &store,
+                &crate::store::InMemoryApprovalStore::new(),
+                &engine,
+                &evidence,
+                &config()
+            )
+            .await
+            .expect("idle")
         );
         assert_eq!(evidence.len(), 0);
     }
@@ -523,16 +768,22 @@ mod tests {
         let evidence = RecordingSink::new();
 
         assert!(
-            process_one(&store, &engine, &evidence, &config())
-                .await
-                .expect("processed")
+            process_one(
+                &store,
+                &crate::store::InMemoryApprovalStore::new(),
+                &engine,
+                &evidence,
+                &config()
+            )
+            .await
+            .expect("processed")
         );
 
         let finished = store
             .get("acme", job.id)
             .await
             .expect("job");
-        assert_eq!(finished.state, JobState::Succeeded);
+        assert_eq!(finished.state, JobState::Succeeded, "{:?}", finished.error);
         assert_eq!(
             evidence.event_types(),
             ["runtime.job.started", "runtime.job.succeeded"]
@@ -551,9 +802,15 @@ mod tests {
         let evidence = RecordingSink::new();
 
         assert!(
-            process_one(&store, &engine, &evidence, &config())
-                .await
-                .expect("processed")
+            process_one(
+                &store,
+                &crate::store::InMemoryApprovalStore::new(),
+                &engine,
+                &evidence,
+                &config()
+            )
+            .await
+            .expect("processed")
         );
 
         let finished = store
@@ -603,9 +860,15 @@ mod tests {
         let evidence = RecordingSink::new();
 
         assert!(
-            process_one(&store, &engine, &evidence, &config)
-                .await
-                .expect("processed")
+            process_one(
+                &store,
+                &crate::store::InMemoryApprovalStore::new(),
+                &engine,
+                &evidence,
+                &config
+            )
+            .await
+            .expect("processed")
         );
 
         let finished = store
@@ -629,9 +892,15 @@ mod tests {
         let evidence = RecordingSink::new();
 
         assert!(
-            process_one(&store, &engine, &evidence, &config())
-                .await
-                .expect("processed")
+            process_one(
+                &store,
+                &crate::store::InMemoryApprovalStore::new(),
+                &engine,
+                &evidence,
+                &config()
+            )
+            .await
+            .expect("processed")
         );
 
         let finished = store
@@ -660,9 +929,15 @@ mod tests {
         };
 
         assert!(
-            process_one(&store, &engine, &evidence, &config)
-                .await
-                .expect("processed")
+            process_one(
+                &store,
+                &crate::store::InMemoryApprovalStore::new(),
+                &engine,
+                &evidence,
+                &config
+            )
+            .await
+            .expect("processed")
         );
 
         let finished = store

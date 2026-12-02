@@ -9,8 +9,9 @@ ingress policy, exchanges tokens, records admission evidence, and meters the
 request. It is deliberately small and off the execution path.
 
 A separate agent runtime now owns long-running work: jobs, workers, lease-based
-retries, cancellation, and execution evidence. Checkpoints, job-scoped delegated
-tokens, and approvals are the target, not the current slice. The consumer question
+retries, cancellation, execution evidence, and approval admission/decision/consumption.
+Job-scoped delegated tokens, checkpoints, per-item manifest decisions, and independent
+approval retention remain the target. The consumer question
 has changed from "what did this request do?" to "what did this job do, for whom, and
 under whose authority?"
 
@@ -36,7 +37,7 @@ runtime executes and proves.
 | Job lifecycle, queue, retries, cancellation | Never | Owns | — |
 | Checkpoints (`progress`) | Never | Owns, planned | — |
 | Execution evidence and job metrics | Correlates | Owns | — |
-| Approvals / HITL | Ceiling only, planned | Owns (foundation only) | Enforces the write |
+| Approvals / HITL | Ceiling only, planned | Owns (admission/decision/worker wired) | Enforces the write |
 | Customer and record authorization | Never | Never | Owns |
 | External egress policy | — | Routes through the proxy | Proxy owns |
 
@@ -71,8 +72,8 @@ here but are not wired yet; the first connector defines the persisted token cont
   (planned; the first connector defines the persisted token contract).
 - Calls internal systems directly with the job-scoped token (planned).
 - Owns execution evidence and job metrics.
-- Owns approval state and workflow. The store foundation and migration have landed;
-  the state, API, worker checkpoint, and dashboard are not wired.
+- Owns approval state and workflow: admission, decision, and worker consumption are
+  wired; the dashboard UI, per-item manifest decisions, and independent retention are not.
 
 ### The data and tool layer
 
@@ -148,9 +149,10 @@ principal-scoped so two users in one tenant cannot share a ledger run.
 The runtime owns approval state and workflow. The gateway enforces the granted
 ceiling at admission once admission lands. An approval is job-bound and action-bound:
 it references the job and step for traceability and hashes the exact action payload so
-it cannot be edited or replayed. The domain/store foundation is implemented; the
-admission, decision API, worker checkpoint, and dashboard are not. See
-[ADR 0012](0012-action-bound-approvals.md). Write tools do not ship without this.
+it cannot be edited or replayed. Admission, the decision API, and worker consumption
+are implemented; per-item manifest decisions, the dashboard, revocation/outcome events,
+and independent retention are not. See [ADR 0012](0012-action-bound-approvals.md).
+Write tools do not ship without independent retention.
 
 ## Non-goals
 

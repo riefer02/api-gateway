@@ -36,7 +36,8 @@ the only control that applies pre-auth.
 
 The gateway is an ingress control point, not an execution engine. A separate agent
 runtime owns jobs, workers, lease-based retries, cancellation, execution evidence, and
-the not-yet-wired checkpoints and approvals. Today the runtime exposes its job API on
+approval admission/decision/consumption. Checkpoints are still planned. Today the
+runtime exposes its job API on
 its own listener and callers use it directly; the gateway does not proxy it, never owns
 job state, does not mint an agent run id, and shares no database with the runtime. The
 target boundary in [ADR 0008](adr/0008-agent-runtime-boundary.md) has the gateway admit
@@ -58,11 +59,12 @@ cross-service identity, event, metric, and lifecycle map is [telemetry.md](telem
 
 Approval state is runtime-local: `domain/approval.rs` owns the action id and canonical
 hashes, and `store/approval.rs` owns `action_intents`, `approval_requests`,
-`approval_request_items`, `approval_decisions`, and `approval_consumptions`. Nothing in
-`api`, `worker`, or `main` calls that store yet. The job state machine now has
-`awaiting_approval`, and `AdmissionStore` provides atomic admission and decision
-transactions, but no HTTP route or worker checkpoint uses them, so approvals are a
-foundation rather than an enforced workflow.
+`approval_request_items`, `approval_decisions`, and `approval_consumptions`. The job
+state machine has `awaiting_approval`; `AdmissionStore` provides atomic admission and
+decision transactions. The API gates configured job types, exposes pending/per-job
+read endpoints to an approver role, and the worker consumes the approved action under
+its lease before executing. A dashboard UI, per-item manifest decisions,
+revocation/outcome events, and independent approval retention are still missing.
 
 ## Module map and dependency direction
 
@@ -241,7 +243,7 @@ here.
   and a cold replica re-fetches on first use.
 - **Approval records cascade with job retention.** `action_intents`, requests, decisions,
   and consumptions reference `jobs` with `ON DELETE CASCADE`. That is acceptable for the
-  store foundation but not a production audit policy; export approvals or give them
+  current slice but it is not a production audit policy; export approvals or give them
   independent retention before write tools ship (ADR 0012).
 
 ## Enforcement
@@ -276,7 +278,7 @@ make them wrong:
 - 0009 principal-scoped run identity (a run id is unique per principal, not per tenant)
 - 0010 runtime substrate and repository layout (separate service, Postgres state machine)
 - 0011 independent Cargo workspaces per service (separate lockfiles and gates)
-- 0012 action-bound human approvals (foundation landed; admission and worker path not wired)
+- 0012 action-bound human approvals (admission, decision API, and worker consumption wired)
 
 Cross-service correlation and the evidence envelope are specified in
 [observability-evidence.md](observability-evidence.md).

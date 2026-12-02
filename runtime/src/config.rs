@@ -1,7 +1,9 @@
 //! Runtime configuration. The same discipline as the gateway: every setting is
 //! read here, validated here, and has a test.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{collections::HashSet, net::SocketAddr, time::Duration};
+
+use crate::domain::{RiskClass, job_type_is_valid};
 
 /// A database URL that redacts itself in `Debug`, so a `?` or a log line
 /// cannot leak the credential it carries.
@@ -34,6 +36,11 @@ pub struct Config {
     pub parent_request_claim: String,
     pub scope_claim: String,
     pub roles_claim: String,
+    pub approval_types: HashSet<String>,
+    pub approval_risk: RiskClass,
+    pub approval_ttl: Duration,
+    pub approver_role: String,
+    pub required_scopes: Vec<String>,
     pub environment: String,
     pub worker_id: String,
     /// How many jobs this process executes concurrently. One is a scalability
@@ -110,6 +117,34 @@ impl Config {
             claim_name(&get, "RUNTIME_PARENT_REQUEST_CLAIM", "parent_request_id")?;
         let scope_claim = claim_name(&get, "RUNTIME_SCOPE_CLAIM", "scope")?;
         let roles_claim = claim_name(&get, "RUNTIME_ROLES_CLAIM", "roles")?;
+        let approval_types = list(&get, "RUNTIME_APPROVAL_TYPES")
+            .into_iter()
+            .map(|job_type| {
+                if !job_type_is_valid(&job_type) {
+                    return Err(ConfigError::Invalid("RUNTIME_APPROVAL_TYPES"));
+                }
+                Ok(job_type)
+            })
+            .collect::<Result<HashSet<_>, _>>()?;
+        let approval_risk = match get("RUNTIME_APPROVAL_RISK").as_deref() {
+            None => RiskClass::ArtifactWrite,
+            Some(value) => {
+                RiskClass::parse(value).ok_or(ConfigError::Invalid("RUNTIME_APPROVAL_RISK"))?
+            }
+        };
+        let approval_ttl =
+            Duration::from_secs(parse_or(&get, "RUNTIME_APPROVAL_TTL_SECS", 86_400_u64)?);
+        if approval_ttl.is_zero() || approval_ttl > Duration::from_secs(7 * 86_400) {
+            return Err(ConfigError::Invalid("RUNTIME_APPROVAL_TTL_SECS"));
+        }
+        let approver_role = claim_name(&get, "RUNTIME_APPROVER_ROLE", "approver")?;
+        let required_scopes = list(&get, "RUNTIME_REQUIRED_SCOPES");
+        if required_scopes
+            .iter()
+            .any(|scope| scope.len() > 256 || scope.chars().any(char::is_control))
+        {
+            return Err(ConfigError::Invalid("RUNTIME_REQUIRED_SCOPES"));
+        }
 
         let environment = get("APP_ENV").unwrap_or_else(|| "development".to_owned());
         let environment = environment.trim().to_owned();
@@ -201,6 +236,11 @@ impl Config {
             parent_request_claim,
             scope_claim,
             roles_claim,
+            approval_types,
+            approval_risk,
+            approval_ttl,
+            approver_role,
+            required_scopes,
             environment,
             worker_id,
             worker_concurrency,
@@ -268,6 +308,19 @@ fn duration_ms(
     }
 }
 
+fn list(get: &impl Fn(&str) -> Option<String>, key: &'static str) -> Vec<String> {
+    get(key)
+        .map(|value| {
+            value
+                .split([',', ' '])
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn required(
     get: &impl Fn(&str) -> Option<String>,
     key: &'static str,
@@ -320,6 +373,11 @@ mod tests {
         assert_eq!(config.parent_request_claim, "parent_request_id");
         assert_eq!(config.scope_claim, "scope");
         assert_eq!(config.roles_claim, "roles");
+        assert!(config.approval_types.is_empty());
+        assert_eq!(config.approval_risk, RiskClass::ArtifactWrite);
+        assert_eq!(config.approval_ttl, Duration::from_secs(86_400));
+        assert_eq!(config.approver_role, "approver");
+        assert!(config.required_scopes.is_empty());
         assert_eq!(config.job_timeout, Duration::from_secs(300));
         assert_eq!(config.job_lease, Duration::from_secs(600));
         assert_eq!(config.worker_concurrency, 4);
@@ -464,6 +522,60 @@ mod tests {
         assert_eq!(config.runtime_audience, "runtime");
         assert_eq!(config.tenant_claim, "tenant");
         assert_eq!(config.environment, "production");
+    }
+
+    #[test]
+    fn approval_policy_settings_are_validated() {
+        let mut pairs = base();
+        pairs.push(("RUNTIME_APPROVAL_TYPES", "report.generate, invoice.update"));
+        pairs.push(("RUNTIME_APPROVAL_RISK", "artifact_write"));
+        pairs.push(("RUNTIME_APPROVER_ROLE", "approver"));
+        pairs.push(("RUNTIME_REQUIRED_SCOPES", "data:read mcp:read"));
+        let config = Config::from_source(source(&pairs)).expect("policy");
+        assert_eq!(config.approval_types.len(), 2);
+        assert_eq!(config.required_scopes.len(), 2);
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_APPROVAL_TYPES", "Bad Type"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_APPROVAL_TYPES")
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_APPROVAL_RISK", "maybe"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_APPROVAL_RISK")
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_APPROVAL_TTL_SECS", "0"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_APPROVAL_TTL_SECS")
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_APPROVAL_TTL_SECS", "604801"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_APPROVAL_TTL_SECS")
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_APPROVER_ROLE", " "));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_APPROVER_ROLE")
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_REQUIRED_SCOPES", "data:read\nmcp:read"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_REQUIRED_SCOPES")
+        );
     }
 
     #[test]

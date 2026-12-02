@@ -1,9 +1,9 @@
 # ADR 0012 — Action-bound human approvals
 
-Status: accepted · 2026-12-02 · domain/store foundation and the transaction-scoped
-admission/decision seam landed. The API, worker checkpoint, dashboard, connector caller,
-and independent retention are not wired. Per-action and manifest are one primitive; UI
-phasing and policy details are open.
+Status: accepted · 2026-12-02 · admission policy, decision API, and worker approval
+consumption are wired. The dashboard UI, per-item manifest decisions, revocation/outcome
+events, connector checkpoint, and independent retention are next. Per-action and manifest
+are one primitive; UI phasing and policy details are open.
 
 ## Context
 
@@ -24,10 +24,10 @@ approve the plan once and walk away, while still being protected if the agent
 invents a new action. The model must support both a single action and an
 enumerated plan without becoming two subsystems.
 
-v1 has no wired approval state. The job state machine in
-[`runtime/src/domain/job.rs`](../../runtime/src/domain/job.rs) has `queued`,
-`running`, and terminal states only. The store foundation described below exists but
-nothing pauses a job for a decision yet.
+At the time of this decision v1 had no approval state: the job state machine in
+[`runtime/src/domain/job.rs`](../../runtime/src/domain/job.rs) had `queued`,
+`running`, and terminal states only. This ADR adds `awaiting_approval` and the
+pause/decision path.
 
 ## Decision
 
@@ -142,11 +142,11 @@ They carry `approval_id`, `job_id`, `action_id`, `step_id`, `tool_name`,
 
 ### Pause without holding a worker
 
-A job enters `awaiting_approval` before the action. The worker persists the
-pending action intent and releases its claim; it does not sit on a lease while a
-human decides. Approval moves the job back to `queued`; a worker resumes from the
-checkpoint. This requires a new state and transition rows, and a connector
-contract that can return "needs approval" without being re-run.
+A configured job type is admitted directly into `awaiting_approval` with its
+pending action intent, so no worker holds a lease while a human decides. Approval
+moves the job to `queued`; the worker claims it and consumes the exact action
+before executing. A connector that plans new work mid-run will use the same
+primitive through a future checkpoint that returns "needs approval".
 
 An approval expires. Expiry, denial, cancellation, and revocation are terminal
 for that action and emit an event; they never silently allow.
@@ -156,9 +156,9 @@ for that action and emit an event; they never silently allow.
 The approver is authenticated by the runtime with the same IdP. The approval API
 is tenant-scoped and role-scoped (for example, an `approver` claim), on the
 runtime's internal listener; the gateway may proxy the dashboard but does not
-own the approval. The requester cannot approve their own action unless a
-deployment policy explicitly allows it. Separation of duties is a policy
-decision, not a code default.
+own the approval. The requester cannot approve their own action; the store
+rejects it before a decision row is written. Separation of duties is enforced,
+not left to a UI.
 
 ### Retries and consumption
 
@@ -209,8 +209,10 @@ is a policy/UI choice, not a second data model.
   connector contract gains "needs approval" and a checkpoint.
 - A worker must release its lease while waiting, so approval latency does not
   consume workers or attempts.
-- New runtime tables, an approval API, a dashboard read model, retention, and
-  evidence events.
+- New runtime tables, approval routes, a dashboard read model, retention, and
+  evidence events. The admission policy, decision API, and worker consumption have
+  landed; the dashboard UI, per-item manifest decisions, revocation/outcome events,
+  and independent retention remain.
 - `policy_version` is frozen on the action intent, so a later policy change does
   not retroactively alter what an approval meant.
 - `attempt` is the job's monotonic attempt counter; `(action_id, attempt)` is
@@ -250,28 +252,30 @@ v1 of this ADR is being built in slices:
   the job to queued/failed in one transaction. The job id is minted before the
   action inside that transaction. Runtime claims now carry issuer, scopes, and
   roles; evidence has an approval constructor.
-- **Next:** the admission policy hook, decision/resume API with an approver
-  role, dashboard read model, per-item manifest decisions
+- **Landed:** the admission policy (`RUNTIME_APPROVAL_TYPES`,
+  `RUNTIME_APPROVAL_RISK`, `RUNTIME_APPROVAL_TTL_SECS`), `RUNTIME_REQUIRED_SCOPES`,
+  the `approver` role, the pending/per-job/decision routes, and worker consumption
+  with the lease `Claim`. A stale lease cannot spend an approval.
+- **Next:** the dashboard UI, per-item manifest decisions
   (`approval_item_decisions`, additive), revocation rows (a new kind/event, not
   an update), the connector checkpoint that returns "needs approval", an
   append-only outcome event, and independent approval retention/export. The
   consumption row is the reservation; it intentionally has no `outcome` column,
-  because the append-only trigger would reject the later update. The worker
-  consume path must take the worker's `Claim` so a stale lease cannot spend an
-  approval.
+  because the append-only trigger would reject the later update.
 - **Identity and grant enforcement:** `Claims` now carries `iss`, scopes, and
   roles, so an approval can record an approver issuer and the API can require an
   approver role. The runtime still does not check that an action stays inside the
   caller's original scope grant; enforce that at admission and consumption
   before the connector can write. "Approval gates, it never grants."
-- **Evidence:** `JobEvidence` has an approval constructor and the evidence schema
-  has the approval outcome vocabulary, but no approval emitter exists yet.
+- **Evidence:** `runtime.job.approval_requested`, `approval_granted`,
+  `approval_denied`, and `approval_consumed` are emitted; expiry/revocation events
+  remain future work.
 - **Retention:** approvals currently cascade with terminal jobs. That is not a
   sufficient audit retention policy for real approvals; export them or give them
   independent retention before production write tools.
-- **Not enabled:** no write tool may ship until the admission policy hook, API,
-  worker checkpoint, dashboard, and independent retention land. The store is not a
-  silent approval bypass: no connector caller exists yet.
+- **Not enabled:** no write tool may ship until independent approval retention,
+  per-item manifest decisions, and the dashboard UI land. Admission, decision, and
+  worker consumption are wired.
 
 ## Open questions
 

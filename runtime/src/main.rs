@@ -58,7 +58,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     store::postgres::PgJobStore::migrate(&pool).await?;
 
-    let jobs: Arc<dyn store::JobStore> = Arc::new(store::postgres::PgJobStore::new(pool));
+    let jobs_concrete = Arc::new(store::postgres::PgJobStore::new(pool.clone()));
+    let jobs: Arc<dyn store::JobStore> = jobs_concrete;
+    let approvals_concrete = Arc::new(store::PgApprovalStore::new(pool));
+    let approvals: Arc<dyn store::ApprovalStore> = approvals_concrete.clone();
+    let policy = api::ApprovalPolicy::from_config(&config);
+    let admission: Option<Arc<dyn store::AdmissionStore>> = if policy.types.is_empty() {
+        None
+    } else {
+        let admission: Arc<dyn store::AdmissionStore> = approvals_concrete;
+        Some(admission)
+    };
 
     let jwks = Arc::new(
         auth::HttpJwks::new(config.jwks_url.clone(), config.jwks_ttl)
@@ -114,6 +124,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         worker_config.id = format!("{}-{index}", config.worker_id);
         workers.push(tokio::spawn(worker::supervise(
             Arc::clone(&jobs),
+            Arc::clone(&approvals),
             Arc::clone(&engine),
             Arc::clone(&evidence),
             Arc::new(worker_config),
@@ -142,6 +153,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = api::router(api::AppState {
         store: jobs,
+        approvals,
+        admission,
+        policy,
         tokens,
         evidence: Arc::clone(&evidence),
         environment: config.environment.clone(),

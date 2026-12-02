@@ -75,10 +75,9 @@ still works when span export is disabled.
 
 Event vocabulary and envelope: [observability-evidence.md](observability-evidence.md).
 The runtime emits `runtime.job.accepted`, `started`, `succeeded`, `failed`, and
-`cancelled`. ADR 0012 defines the `runtime.job.approval_*` family
-(`approval_requested`, `approval_granted`, `approval_denied`, `approval_consumed`, and
-future `expired`/`revoked`), but no approval writer exists yet. `progress` is still a
-future event.
+`cancelled`, plus the ADR 0012 approval family (`approval_requested`,
+`approval_granted`, `approval_denied`, `approval_consumed`). `expired`/`revoked` and
+`progress` are future events.
 
 Metric names live in one module per service:
 
@@ -89,8 +88,9 @@ Neither service uses a metric-name literal outside its module. The gateway
 scrapes `/metrics` with a token; the runtime's `/metrics` is unauthenticated and
 must be exposed only on the monitoring network or behind a policy.
 
-No approval metric exists yet; add approval counters to `runtime/src/metric_names.rs`
-with the first approval writer rather than inventing names ad hoc.
+Approval counters (`runtime_approvals_{requested,granted,denied,consumed}_total`) live
+in `runtime/src/metric_names.rs` and are incremented by admission, decision, and worker
+consumption.
 
 ## Lifecycles
 
@@ -127,8 +127,8 @@ queued ──claim──► running ──terminal──► succeeded | failed |
 ```
 
 `expired` is a reserved state for a queue-age policy; v1 does not emit it.
-`awaiting_approval` is in the transition table; approval moves it to queued and denial
-to failed. No worker or API path uses it yet.
+`awaiting_approval` is in the transition table; the decision API moves it to queued and
+denial to failed. The worker consumes the approved action before execution.
 A claim is a lease: `claimed_by`, `lease_expires_at`, an `attempts` counter, and a
 `lease_id` fencing token. The execution timeout is validated below the lease, so
 a hung connector fails before another worker can claim the job. A worker that
@@ -146,13 +146,15 @@ The JWKS cache stays usable through an IdP outage: a stale set is served while
 one throttled refresh runs in the background. Token expiry and signature
 validation still bound a stale key; only an unknown `kid` waits for a fetch.
 
-### Runtime approvals (foundation only)
+### Runtime approvals
 
-Migration `0010_approvals` and the runtime domain/store implement immutable action
-intents, approval requests and items, decisions, and consumptions, with append-only
-triggers. `awaiting_approval` and the atomic `AdmissionStore` methods exist, but no API
-route, worker checkpoint, dashboard, connector, or admission policy hook calls the
-store. A write tool must not ship until that path is wired
+Migration `0010_approvals`, the domain/store, and the API implement immutable action
+intents, approval requests and items, decisions, and consumptions with append-only
+triggers. A configured job type is admitted as `awaiting_approval`; an approver lists
+the queue and decides; the worker consumes the exact approved action under its lease
+before executing. Approval events are emitted for requested/granted/denied/consumed.
+A dashboard UI, per-item manifest decisions, revocation/outcome events, and independent
+approval retention remain
 ([ADR 0012](adr/0012-action-bound-approvals.md)).
 
 ### Runtime evidence
@@ -184,7 +186,7 @@ after retention starts a new job by design.
 
 Approval records (`action_intents`, requests, decisions, consumptions) reference `jobs`
 with `ON DELETE CASCADE`. They disappear with the terminal job under
-`RUNTIME_JOB_RETENTION_DAYS`, which is acceptable for the foundation but not a
+`RUNTIME_JOB_RETENTION_DAYS`, which is acceptable for the current slice but not a
 production approval-audit policy: export them or give them independent retention before
 enabling write tools.
 
@@ -225,8 +227,8 @@ enabling write tools.
 - The runtime validates access tokens against a cached JWKS; issuer, audience,
   leeway, and claim names are configuration. The connector is unconfigured and the
   egress proxy is not wired.
-- Approvals are a foundation: the domain, store, and `0010_approvals` exist, but the
-  admission policy hook, API, worker checkpoint, dashboard, connector caller, and
-  independent retention/export do not. Write tools stay disabled.
+- Approvals are wired for admission, decision, and worker consumption, but the
+  dashboard UI, per-item manifest decisions, revocation/outcome events, and independent
+  retention/export do not exist. Write tools stay disabled until retention lands.
 - Contract tests assert required fields; they are not a full JSON Schema
   validator.

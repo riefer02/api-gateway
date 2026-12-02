@@ -66,6 +66,11 @@ this database.
 | `RUNTIME_PARENT_REQUEST_CLAIM` | `parent_request_id` | Claim mapped to the gateway request |
 | `RUNTIME_SCOPE_CLAIM` | `scope` | Space-delimited scope claim (for example Entra uses `scp`) |
 | `RUNTIME_ROLES_CLAIM` | `roles` | Role/group claim used for approver authorization |
+| `RUNTIME_APPROVAL_TYPES` | empty | Comma/space-separated job types that require approval |
+| `RUNTIME_APPROVAL_RISK` | `artifact_write` | Risk class recorded on the job action |
+| `RUNTIME_APPROVAL_TTL_SECS` | `86400` | Approval lifetime; 1..=604800 seconds |
+| `RUNTIME_APPROVER_ROLE` | `approver` | Role required to list or decide approvals |
+| `RUNTIME_REQUIRED_SCOPES` | empty | Scopes every admission token must carry |
 | `RUNTIME_WORKER_ID` | `runtime-<pid>` | Lease owner shown in the database |
 | `RUNTIME_WORKER_CONCURRENCY` | `4` | Jobs executed concurrently per process |
 | `RUNTIME_DB_MAX_CONNECTIONS` | `10` | Pool size; must exceed the worker concurrency |
@@ -83,17 +88,26 @@ this database.
 A claim carries a fencing token. A worker that resumes after its lease expired
 gets `LeaseLost` and cannot overwrite the live attempt's terminal state.
 
-## Approval foundation
+## Approval workflow
 
 `domain/approval.rs` and `store/approval.rs` implement immutable action intents,
 payload-bound canonical hashes, approval requests and items, decisions, and
-consumptions, with migration `0010_approvals` and append-only triggers. This is a
-foundation plus the atomic admission/decision seam (`create_with_approval`,
-`decide_and_resume`) and the `awaiting_approval` job state. It is still not a workflow:
-no admission policy hook, API route, worker checkpoint, dashboard, or connector calls
-the store. Write tools stay disabled until that path exists. Approval rows also cascade
-from job retention; independent retention or export is required before production write
-tools (ADR 0012).
+consumptions, with migration `0010_approvals` and append-only triggers. The job
+state machine has `awaiting_approval`; `AdmissionStore` inserts the job, action,
+and request in one transaction, and `decide_and_resume` appends the decision and
+moves the job to queued/failed in one transaction.
+
+The API gates a configured job type, exposes the pending queue and per-job
+history to an approver role, and accepts allow/deny decisions. The worker
+consumes the exact approved action under its lease before running the connector,
+so a changed payload or stale claim cannot execute. `RUNTIME_APPROVAL_TYPES`
+turns the gate on; `RUNTIME_APPROVER_ROLE` names the approver role; the mock IdP
+issues `approver` by default.
+
+Not wired: a dashboard UI (the JSON read endpoints are the read model), per-item
+manifest decisions, revocation/outcome events, and independent approval
+retention. Approval rows cascade with job retention, so export them or give them
+their own retention before production write tools (ADR 0012).
 
 ## Mock identity provider (development only)
 
@@ -192,11 +206,10 @@ the database path against a separate `api_runtime` database.
 
 - `engine::UnconfiguredConnector` fails every job rather than pretending to
   execute one. The first real connector is the next slice.
-- Approvals have a domain/store foundation, `awaiting_approval`, and atomic
-  admission/decision methods, but no admission policy hook, API, worker checkpoint,
-  dashboard, or connector caller (see above). Checkpoints (`progress`) and the egress
-  proxy are also not wired. Write tools do not ship without a payload-bound, wired
-  approval.
+- Approval admission, decision API, and worker consumption are wired, but there is no
+  dashboard UI, per-item manifest decision, revocation/outcome event, or independent
+  approval retention (see above). Checkpoints (`progress`) and the egress proxy are
+  also not wired. Write tools do not ship without independent approval retention.
 - Cancellation is observed between claims, not by a running connector: a
   `DELETE` on `running` marks the job cancelled and the worker's terminal write
   loses the fence, but the connector runs to completion. A cooperative

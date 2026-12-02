@@ -559,7 +559,7 @@ mod tests {
             .pending(&tenant, OffsetDateTime::now_utc(), 10)
             .await
             .expect("pending");
-        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.len(), 0, "a queued job is not awaiting approval");
         assert_eq!(
             approvals
                 .for_job(&tenant, job.id)
@@ -674,6 +674,19 @@ mod tests {
             Some(Decision::Allow)
         );
 
+        let claimed = jobs
+            .claim_next(
+                "test-worker",
+                OffsetDateTime::now_utc() + time::Duration::seconds(30),
+            )
+            .await
+            .expect("claim")
+            .expect("approved job");
+        let claim = Claim {
+            worker_id: "test-worker".to_owned(),
+            lease_id: claimed.lease_id,
+        };
+
         assert!(matches!(
             approvals
                 .decide(
@@ -700,6 +713,7 @@ mod tests {
                     OffsetDateTime::now_utc(),
                     &changed,
                     1,
+                    &claim,
                 )
                 .await,
             Err(ApprovalStoreError::Approval(
@@ -715,6 +729,7 @@ mod tests {
                 OffsetDateTime::now_utc(),
                 &action,
                 1,
+                &claim,
             )
             .await
             .expect("consume attempt 1");
@@ -725,7 +740,8 @@ mod tests {
                     created.request.id,
                     OffsetDateTime::now_utc(),
                     &action,
-                    1
+                    1,
+                    &claim
                 )
                 .await,
             Err(ApprovalStoreError::Approval(
@@ -739,6 +755,7 @@ mod tests {
                 OffsetDateTime::now_utc(),
                 &action,
                 2,
+                &claim,
             )
             .await
             .expect("consume attempt 2");
@@ -768,11 +785,19 @@ mod tests {
             expires_at: now + time::Duration::hours(1),
         };
 
-        let job = approvals
+        let (job, _) = approvals
             .create_with_approval(new_job(&tenant), spec.clone())
             .await
             .expect("create with approval");
         assert_eq!(job.state, JobState::AwaitingApproval);
+        assert_eq!(
+            approvals
+                .pending(&tenant, OffsetDateTime::now_utc(), 10)
+                .await
+                .expect("pending")
+                .len(),
+            1
+        );
         assert!(
             jobs.claim_next(
                 "worker",
@@ -789,6 +814,23 @@ mod tests {
             .expect("records");
         assert_eq!(records.len(), 1);
         let approval_id = records[0].request.id;
+
+        assert!(matches!(
+            approvals
+                .decide_and_resume(
+                    &tenant,
+                    approval_id,
+                    OffsetDateTime::now_utc(),
+                    Actor {
+                        sub: "user-1".to_owned(),
+                        iss: None,
+                    },
+                    Decision::Allow,
+                    None,
+                )
+                .await,
+            Err(crate::store::AdmissionError::SelfApproval)
+        ));
 
         let (decided, resumed) = approvals
             .decide_and_resume(
@@ -823,7 +865,7 @@ mod tests {
             "an approved job is claimable"
         );
 
-        let denied_job = approvals
+        let (denied_job, _) = approvals
             .create_with_approval(new_job(&tenant), spec)
             .await
             .expect("second job");

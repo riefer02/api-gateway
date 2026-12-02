@@ -1,11 +1,12 @@
-//! The control-plane job API. The gateway proxies these routes and does not
-//! interpret the state machine; this module owns it.
+//! The control-plane job and approval API. Callers use the runtime listener
+//! directly today; the gateway does not interpret the state machine. This
+//! module owns it.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, FromRequestParts, Path, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State, rejection::JsonRejection},
     http::{
         HeaderMap, HeaderValue, StatusCode,
         header::{AUTHORIZATION, WWW_AUTHENTICATE},
@@ -21,16 +22,25 @@ use uuid::Uuid;
 use crate::{
     auth::{AuthError, Claims, TokenValidator},
     contract::{CreateJob, ErrorView, JobEvidence, JobView},
-    domain::{Idempotency, NewJob},
+    domain::{
+        Actor, ApprovalError, ApprovalMode, Decision, Idempotency, Job, NewJob, RiskClass,
+        job_type_is_valid,
+    },
     evidence::EvidenceSink,
     metric_names,
-    store::{JobStore, StoreError},
+    store::{
+        AdmissionError, AdmissionStore, ApprovalSpec, ApprovalStore, ApprovalStoreError, JobStore,
+        StoreError,
+    },
     worker::Heartbeat,
 };
 
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<dyn JobStore>,
+    pub approvals: Arc<dyn ApprovalStore>,
+    pub admission: Option<Arc<dyn AdmissionStore>>,
+    pub policy: ApprovalPolicy,
     pub tokens: Arc<dyn TokenValidator>,
     pub evidence: Arc<dyn EvidenceSink>,
     pub environment: String,
@@ -38,6 +48,63 @@ pub struct AppState {
     pub metrics: PrometheusHandle,
     pub heartbeat: Heartbeat,
     pub worker_stale: Duration,
+}
+
+/// The admission policy. Approval gates; it never grants a scope the caller did
+/// not already have.
+#[derive(Clone)]
+pub struct ApprovalPolicy {
+    pub types: HashSet<String>,
+    pub risk: RiskClass,
+    pub ttl: Duration,
+    pub approver_role: String,
+    pub required_scopes: Vec<String>,
+}
+
+impl Default for ApprovalPolicy {
+    fn default() -> Self {
+        Self {
+            types: HashSet::new(),
+            risk: RiskClass::ArtifactWrite,
+            ttl: Duration::from_secs(86_400),
+            approver_role: "approver".to_owned(),
+            required_scopes: Vec::new(),
+        }
+    }
+}
+
+impl ApprovalPolicy {
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        Self {
+            types: config.approval_types.clone(),
+            risk: config.approval_risk,
+            ttl: config.approval_ttl,
+            approver_role: config.approver_role.clone(),
+            required_scopes: config.required_scopes.clone(),
+        }
+    }
+
+    pub fn requires(&self, job_type: &str) -> bool {
+        self.types.contains(job_type)
+    }
+
+    pub fn scopes_ok(&self, claims: &Claims) -> bool {
+        self.required_scopes
+            .iter()
+            .all(|scope| {
+                claims
+                    .scopes
+                    .iter()
+                    .any(|granted| granted == scope)
+            })
+    }
+
+    pub fn is_approver(&self, claims: &Claims) -> bool {
+        claims
+            .roles
+            .iter()
+            .any(|role| role == &self.approver_role)
+    }
 }
 
 /// Resolves the caller before any body extractor runs, so an unauthenticated
@@ -65,6 +132,9 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(metrics_endpoint))
         .route("/jobs", post(create_job))
         .route("/jobs/{id}", get(get_job).delete(cancel_job))
+        .route("/jobs/{id}/approvals", get(job_approvals))
+        .route("/approvals", get(pending_approvals))
+        .route("/approvals/{id}/decision", post(decide_approval))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(middleware::from_fn(observe))
         .with_state(state)
@@ -152,35 +222,73 @@ async fn create_job(
         (None, granted) => granted.clone(),
     };
 
+    if !state.policy.scopes_ok(&claims) {
+        return Err(ApiError::forbidden("token is missing a required scope"));
+    }
+
     let idempotency = idempotency(&headers, &body)?;
     let (parent_trace_id, parent_span_id, parent_trace_flags) = trace_context(&headers);
+    let requires_approval = state.policy.requires(&body.job_type);
+    let new = NewJob {
+        job_type: body.job_type,
+        input: body.input,
+        tenant_id: claims.tenant_id.clone(),
+        customer_id,
+        subject: Some(claims.subject.clone()),
+        actor: claims.actor.clone(),
+        parent_request_id: claims.parent_request_id.clone(),
+        parent_trace_id,
+        parent_span_id,
+        parent_trace_flags,
+        idempotency,
+    };
 
-    let job = state
-        .store
-        .create(NewJob {
-            job_type: body.job_type,
-            input: body.input,
-            tenant_id: claims.tenant_id,
-            customer_id,
-            subject: Some(claims.subject),
-            actor: claims.actor,
-            parent_request_id: claims.parent_request_id,
-            parent_trace_id,
-            parent_span_id,
-            parent_trace_flags,
-            idempotency,
-        })
-        .await?;
-
-    state
-        .evidence
-        .emit(&JobEvidence::for_job(
-            "runtime.job.accepted",
-            &state.environment,
+    let (job, _approval) = if requires_approval {
+        let admission = state
+            .admission
+            .as_ref()
+            .ok_or_else(ApiError::unavailable)?;
+        let spec = ApprovalSpec {
+            mode: ApprovalMode::Single,
+            risk_classes: vec![state.policy.risk],
+            requested_by: Actor {
+                sub: claims.subject.clone(),
+                iss: Some(claims.issuer.clone()),
+            },
+            policy_version: "runtime-v1".to_owned(),
+            step_id: "job".to_owned(),
+            expires_at: time::OffsetDateTime::now_utc()
+                + time::Duration::seconds(ttl_seconds(state.policy.ttl)),
+        };
+        let (job, approval) = admission
+            .create_with_approval(new, spec)
+            .await?;
+        emit_approval(
+            &state,
             &job,
-            "accepted",
-        ));
-    metrics::counter!(metric_names::JOBS_ACCEPTED_TOTAL).increment(1);
+            &approval,
+            "requested",
+            "runtime.job.approval_requested",
+            job.actor.clone(),
+            0,
+        );
+        metrics::counter!(metric_names::APPROVALS_REQUESTED_TOTAL).increment(1);
+        (job, Some(approval))
+    } else {
+        (state.store.create(new).await?, None)
+    };
+
+    if job.state != crate::domain::JobState::AwaitingApproval {
+        state
+            .evidence
+            .emit(&JobEvidence::for_job(
+                "runtime.job.accepted",
+                &state.environment,
+                &job,
+                "accepted",
+            ));
+        metrics::counter!(metric_names::JOBS_ACCEPTED_TOTAL).increment(1);
+    }
 
     let location = format!("/jobs/{}", job.id);
 
@@ -190,6 +298,148 @@ async fn create_job(
         Json(JobView::from(job)),
     )
         .into_response())
+}
+
+fn ttl_seconds(ttl: Duration) -> i64 {
+    i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX)
+}
+
+fn emit_approval(
+    state: &AppState,
+    job: &Job,
+    approval: &crate::domain::ApprovalRecord,
+    outcome: &str,
+    event_type: &str,
+    actor: Option<Actor>,
+    attempt: u32,
+) {
+    if let Some(item) = approval.items.first() {
+        state
+            .evidence
+            .emit(&JobEvidence::for_approval(
+                event_type,
+                &state.environment,
+                job,
+                outcome,
+                actor,
+                approval.request.id,
+                &item.action,
+                attempt,
+            ));
+    }
+}
+
+async fn job_approvals(
+    State(state): State<AppState>,
+    Authenticated(claims): Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<crate::domain::ApprovalRecord>>, ApiError> {
+    require_approver(&state, &claims)?;
+    let id = parse_id(&id)?;
+    Ok(Json(
+        state
+            .approvals
+            .for_job(&claims.tenant_id, id)
+            .await?,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+struct PendingQuery {
+    #[serde(default = "default_limit")]
+    limit: u32,
+}
+
+fn default_limit() -> u32 {
+    50
+}
+
+async fn pending_approvals(
+    State(state): State<AppState>,
+    Authenticated(claims): Authenticated,
+    Query(query): Query<PendingQuery>,
+) -> Result<Json<Vec<crate::domain::ApprovalSummary>>, ApiError> {
+    require_approver(&state, &claims)?;
+    Ok(Json(
+        state
+            .approvals
+            .pending(
+                &claims.tenant_id,
+                time::OffsetDateTime::now_utc(),
+                query.limit,
+            )
+            .await?,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+struct DecisionRequest {
+    decision: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn decide_approval(
+    State(state): State<AppState>,
+    Authenticated(claims): Authenticated,
+    Path(id): Path<String>,
+    Json(body): Json<DecisionRequest>,
+) -> Result<Response, ApiError> {
+    require_approver(&state, &claims)?;
+    let id = parse_id(&id)?;
+    let decision = Decision::parse(&body.decision)
+        .ok_or_else(|| ApiError::bad_request("`decision` must be `allow` or `deny`"))?;
+    let admission = state
+        .admission
+        .as_ref()
+        .ok_or_else(ApiError::unavailable)?;
+    let approver = Actor {
+        sub: claims.subject.clone(),
+        iss: Some(claims.issuer.clone()),
+    };
+    let (record, job) = admission
+        .decide_and_resume(
+            &claims.tenant_id,
+            id,
+            time::OffsetDateTime::now_utc(),
+            approver.clone(),
+            decision,
+            body.reason,
+        )
+        .await?;
+
+    let (outcome, event_type, counter) = match decision {
+        Decision::Allow => (
+            "granted",
+            "runtime.job.approval_granted",
+            metric_names::APPROVALS_GRANTED_TOTAL,
+        ),
+        Decision::Deny => (
+            "denied",
+            "runtime.job.approval_denied",
+            metric_names::APPROVALS_DENIED_TOTAL,
+        ),
+    };
+    emit_approval(
+        &state,
+        &job,
+        &record,
+        outcome,
+        event_type,
+        Some(approver),
+        0,
+    );
+    metrics::counter!(counter).increment(1);
+
+    Ok((StatusCode::ACCEPTED, Json(JobView::from(job))).into_response())
+}
+
+fn require_approver(state: &AppState, claims: &Claims) -> Result<(), ApiError> {
+    if state.policy.is_approver(claims) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("an approver role is required"))
+    }
 }
 
 async fn get_job(
@@ -259,14 +509,7 @@ fn parse_id(raw: &str) -> Result<Uuid, ApiError> {
 }
 
 fn validate(body: &CreateJob) -> Result<(), ApiError> {
-    let mut chars = body.job_type.chars();
-    let starts_ok = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase());
-    let body_ok =
-        chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'));
-
-    if !starts_ok || !body_ok || body.job_type.chars().count() > 128 {
+    if !job_type_is_valid(&body.job_type) {
         return Err(ApiError::bad_request(
             "`type` must match ^[a-z][a-z0-9_.-]*$ and be at most 128 characters",
         ));
@@ -425,6 +668,52 @@ impl ApiError {
     }
 }
 
+impl From<ApprovalError> for ApiError {
+    fn from(error: ApprovalError) -> Self {
+        match error {
+            ApprovalError::NotFound => Self::not_found(),
+            ApprovalError::Invalid(_) => Self::bad_request("invalid approval"),
+            ApprovalError::AlreadyDecided
+            | ApprovalError::Expired
+            | ApprovalError::NotApproved
+            | ApprovalError::AlreadyConsumed => Self::conflict("approval is not actionable"),
+        }
+    }
+}
+
+impl From<ApprovalStoreError> for ApiError {
+    fn from(error: ApprovalStoreError) -> Self {
+        match error {
+            ApprovalStoreError::Approval(error) => error.into(),
+            ApprovalStoreError::LeaseLost => Self::conflict("the job claim was lost"),
+            ApprovalStoreError::SelfApproval => {
+                Self::forbidden("the requester cannot approve their own action")
+            }
+            ApprovalStoreError::Corrupt(_) => Self::internal("stored approval is inconsistent"),
+            ApprovalStoreError::Store(_) => Self::unavailable(),
+        }
+    }
+}
+
+impl From<AdmissionError> for ApiError {
+    fn from(error: AdmissionError) -> Self {
+        match error {
+            AdmissionError::Approval(error) => error.into(),
+            AdmissionError::Domain(error) => error.into(),
+            AdmissionError::Job(error) => error.into(),
+            AdmissionError::NotAwaiting => Self::conflict("job is not awaiting approval"),
+            AdmissionError::Requester => Self::forbidden("requester does not own the job"),
+            AdmissionError::SelfApproval => {
+                Self::forbidden("the requester cannot approve their own action")
+            }
+            AdmissionError::MissingApproval => {
+                Self::conflict("existing job has no approval record")
+            }
+            AdmissionError::Database(_) => Self::unavailable(),
+        }
+    }
+}
+
 impl From<AuthError> for ApiError {
     fn from(error: AuthError) -> Self {
         match error {
@@ -502,6 +791,20 @@ mod tests {
         }
     }
 
+    fn claims_with(tenant: &str, subject: &str, roles: &[&str], scopes: &[&str]) -> Claims {
+        Claims {
+            roles: roles
+                .iter()
+                .map(|role| (*role).to_owned())
+                .collect(),
+            scopes: scopes
+                .iter()
+                .map(|scope| (*scope).to_owned())
+                .collect(),
+            ..claims(tenant, subject)
+        }
+    }
+
     fn app() -> Router {
         app_with_sink().0
     }
@@ -535,6 +838,14 @@ mod tests {
                 "delta".to_owned(),
                 claims_with_customer("acme", "user-4", "customer-1"),
             ),
+            (
+                "approver".to_owned(),
+                claims_with("acme", "approver-1", &["approver"], &[]),
+            ),
+            (
+                "scoped".to_owned(),
+                claims_with("acme", "user-5", &[], &["data:read"]),
+            ),
         ]);
 
         app_with_validator(Arc::new(tokens), heartbeat)
@@ -544,10 +855,21 @@ mod tests {
         tokens: Arc<dyn TokenValidator>,
         heartbeat: Heartbeat,
     ) -> (Router, Arc<crate::evidence::RecordingSink>) {
+        app_with_policy(tokens, heartbeat, ApprovalPolicy::default())
+    }
+
+    fn app_with_policy(
+        tokens: Arc<dyn TokenValidator>,
+        heartbeat: Heartbeat,
+        policy: ApprovalPolicy,
+    ) -> (Router, Arc<crate::evidence::RecordingSink>) {
         let evidence = Arc::new(crate::evidence::RecordingSink::new());
 
         let app = router(AppState {
             store: Arc::new(InMemoryJobStore::new()),
+            approvals: Arc::new(crate::store::InMemoryApprovalStore::new()),
+            admission: None,
+            policy,
             tokens,
             evidence: evidence.clone(),
             environment: "test".to_owned(),
@@ -828,6 +1150,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approval_queue_requires_an_approver_role() {
+        let (app, _) = app_with_sink();
+
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/approvals")
+                    .header("authorization", "Bearer alpha")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("denied");
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        let allowed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/approvals")
+                    .header("authorization", "Bearer approver")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("allowed");
+        assert_eq!(allowed.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_gated_job_type_requires_the_admission_store() {
+        let policy = ApprovalPolicy {
+            types: ["report.generate".to_owned()]
+                .into_iter()
+                .collect(),
+            ..ApprovalPolicy::default()
+        };
+        let (app, _) = app_with_policy(
+            Arc::new(StaticValidator::new([(
+                "alpha".to_owned(),
+                claims("acme", "user-1"),
+            )])),
+            Heartbeat::new(),
+            policy,
+        );
+
+        let response = app
+            .oneshot(post_with("alpha", None, IDEMPOTENT_BODY))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn admission_requires_the_configured_scope() {
+        let tokens = StaticValidator::new([
+            ("alpha".to_owned(), claims("acme", "user-1")),
+            (
+                "scoped".to_owned(),
+                claims_with("acme", "user-1", &[], &["data:read"]),
+            ),
+        ]);
+        let policy = ApprovalPolicy {
+            required_scopes: vec!["data:read".to_owned()],
+            ..ApprovalPolicy::default()
+        };
+        let (app, _) = app_with_policy(Arc::new(tokens), Heartbeat::new(), policy);
+
+        let denied = app
+            .clone()
+            .oneshot(post_with("alpha", None, IDEMPOTENT_BODY))
+            .await
+            .expect("denied");
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        let allowed = app
+            .oneshot(post_with("scoped", None, IDEMPOTENT_BODY))
+            .await
+            .expect("allowed");
+        assert_eq!(allowed.status(), StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
     async fn health_is_public() {
         let response = app()
             .oneshot(
@@ -856,6 +1261,22 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("Bearer")
         );
+    }
+
+    #[tokio::test]
+    async fn approval_endpoints_require_the_approver_role() {
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/approvals")
+                    .header("authorization", "Bearer alpha")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
