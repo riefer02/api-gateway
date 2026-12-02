@@ -1,12 +1,13 @@
 # Local chaos stack
 
-A self-contained local stack for the gateway, runtime, mock IdP, and a
-fault-injecting JSON upstream.
+A self-contained local stack for the gateway, runtime, mock IdP, fault upstream,
+Prometheus, and an extra runtime replica.
 
 ```bash
-just chaos-up       # build and start db, mock IdP, upstream, runtime, gateway
-./scripts/chaos_smoke.py
-just chaos-down     # remove containers and the chaos database volume
+just chaos-up
+just chaos-smoke
+just chaos-down
+just alerts-check
 ```
 
 Ports:
@@ -15,8 +16,10 @@ Ports:
 |---|---|---|
 | gateway | 8080 | data plane and `/agent` proxy |
 | runtime | 8081 | job/approval API and `/dashboard` |
+| runtime-expiry | 18083 | short-TTL approval/expiry test API |
 | mock IdP | 8099 | password tokens and RFC 8693 exchange |
 | fault upstream | 18080 | connector target and `/__chaos` control |
+| Prometheus | 19090 | scrape and rule evaluation |
 | Postgres | 15433 | isolated chaos database and volume |
 
 The upstream is controlled at runtime:
@@ -30,9 +33,11 @@ curl -s -X POST http://127.0.0.1:18080/__chaos \
 curl -s http://127.0.0.1:18080/__stats
 ```
 
-The smoke script asserts pagination, idempotency headers, transient retry
-budget, permanent 4xx failure, oversized response rejection, self-approval
-rejection, checkpoint resume across a runtime restart, and revocation.
+The smoke suite covers pagination, idempotency keys, transient retry budgets,
+permanent 4xx failures, oversized responses, self-approval, revocation, write
+side-effect deduplication after a fleet kill, multi-replica duplicate work,
+approval expiry, job retention, Prometheus scrape/rules, gateway proxy, and
+checkpoint resume after a runtime restart.
 
 The stack runs under the `api-gateway-chaos` Compose project with its own
 Postgres volume and host port, so `chaos-down` cannot wipe the normal dev

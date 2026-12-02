@@ -1,29 +1,37 @@
-# api-gateway
+# Railgate
 
-[![ci](https://github.com/riefer02/api-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/riefer02/api-gateway/actions/workflows/ci.yml)
+[![ci](https://github.com/riefer02/railgate/actions/workflows/ci.yml/badge.svg)](https://github.com/riefer02/railgate/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-1.99-orange.svg)](rust-toolchain.toml)
 
-A production-shaped HTTP API gateway in Rust: authenticates API keys, resolves routes from
-Postgres, enforces per-route scopes and per-tenant limits, and proxies to allowlisted
-upstreams with streaming bodies, strict header hygiene, tracing, and metrics.
+A governed HTTP and MCP gateway with a durable agent runtime. The gateway authenticates
+callers, resolves Postgres-backed routes, enforces scopes, policy, limits, and audit, and
+proxies allowlisted traffic. The runtime owns long-running jobs, lease-based workers,
+checkpointed connectors, action-bound approvals, revocations, expiry, outcomes, and
+evidence. They are separate deployables with separate databases and locks.
 
 **At a glance:** two independently deployable Rust binaries — the gateway and the agent
-runtime, each with its own workspace and lockfile — distroless images with no shell, and a
-measured +0.33 ms p50 over a direct call at 77k req/s for the gateway.
+runtime, each with its own workspace and lockfile — distroless images with no shell, a
+measured +0.33 ms p50 over a direct call at 77k req/s for the gateway, and a local
+multi-service chaos stack with a fault-injecting connector upstream.
 
 Built on axum 0.8, sqlx 0.9, reqwest 0.13, and OpenTelemetry 0.33. Designed to be cloned
 and adapted — see [Using this as a template](#using-this-as-a-template).
 
 ## Status
 
-Deployed and operating as a reference implementation. Data plane and control plane are
-complete: API-key and OAuth 2.1 resource-server authentication with a bounded-staleness
-credential cache, a Postgres-backed route table with live reload, a streaming proxy with
-strict header hygiene, MCP tool policy with argument validation, per-call audit, per-IP,
-per-tenant, per-user and per-tool limits, per-upstream circuit breakers, Prometheus
-metrics, OpenTelemetry traces that continue into upstreams, and graceful shutdown. The
-control plane is both a CLI and an HTTP API.
+Deployed and operating as a reference implementation. The gateway data plane and control
+plane are complete: API-key and OAuth 2.1 resource-server authentication with a
+bounded-staleness credential cache, a Postgres-backed route table with live reload, a
+streaming proxy with strict header hygiene, MCP tool policy with argument validation,
+per-call audit, per-IP, per-tenant, per-user and per-tool limits, per-upstream circuit
+breakers, Prometheus metrics, OpenTelemetry traces that continue into upstreams, and
+graceful shutdown. The runtime is a separate deployable with a durable job state machine,
+lease-based workers with transient retry and checkpoint resume, a read-only HTTP
+connector, the full approval lifecycle (single and manifest, per-item decisions,
+revocation, expiry, outcomes, export, retention), and a dependency-free approval
+dashboard. The gateway route table can put the runtime behind `/agent` with token
+exchange.
 
 The guarantees are structural where they can be:
 

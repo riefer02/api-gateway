@@ -87,6 +87,7 @@ this database.
 | `RUNTIME_JOB_LEASE_MS` | `600000` | Claim lease; expired leases return to the queue |
 | `RUNTIME_MAX_ATTEMPTS` | `3` | A poison job fails after this many claims |
 | `RUNTIME_JOB_RETENTION_DAYS` | `30` | Terminal jobs older than this are deleted; `0` keeps them |
+| `RUNTIME_RETENTION_INTERVAL_MS` | `21600000` | How often the job/approval retention sweep runs |
 | `RUNTIME_MAX_BODY_BYTES` | `1048576` | Admission body ceiling |
 | `RUNTIME_SHUTDOWN_DRAIN_MS` | `25000` | In-flight work budget after a shutdown signal |
 | `RUNTIME_WORKER_STALE_MS` | `600000` | `/ready` fails when the worker heartbeat is older; must exceed `RUNTIME_JOB_TIMEOUT_MS` |
@@ -138,9 +139,10 @@ A connector can return `NeedsApproval` with planned actions. The worker parks th
 running job, creates the request, and releases the lease; on resume the connector
 receives the consumed approved actions. Transient connector failures requeue the job
 with bounded exponential backoff and consume `RUNTIME_MAX_ATTEMPTS`; permanent input or
-4xx failures are terminal. Not wired: a gateway-proxied dashboard.
-Approval rows still cascade after approval retention; export or archive them before
-production write tools (ADR 0012).
+4xx failures are terminal. The dashboard is available behind the gateway `/agent`
+route when token exchange is configured (see `docs/chaos.md`). Approval rows still
+cascade after approval retention; export or archive them before production write
+tools (ADR 0012).
 
 ## Reference connector
 
@@ -269,8 +271,8 @@ the database path against a separate `api_runtime` database.
 
 ## Deliberately stubbed
 
-- `engine::UnconfiguredConnector` fails every job rather than pretending to
-  execute one. The first real connector is the next slice.
+- `engine::UnconfiguredConnector` fails every job when no connector origin is
+  configured. The read-only HTTP reference connector is the first real adapter.
 - Approval admission, decisions, per-item decisions, revocation, expiry, outcomes,
   dashboard, retention, progress checkpoints, and the connector checkpoint are wired.
   The egress proxy is not. A real write connector still needs the deployment scope

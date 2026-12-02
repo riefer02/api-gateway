@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "MIT"
-description = "Durable, governed agent job runtime: job state machine, worker, connectors, and execution evidence. A separate service from the api-gateway; it never shares the gateway's database or admin scopes."
+description = "Railgate's durable agent runtime: job state machine, lease-based workers, checkpointed connectors, action-bound approvals, revocations, outcomes, and execution evidence. A separate service from the gateway."
 
 [dependencies]
 async-trait = "0.1.92"

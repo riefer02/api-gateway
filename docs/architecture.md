@@ -1,5 +1,7 @@
 # Architecture
 
+Railgate is two deployables: the governed HTTP/MCP gateway in `src/` and the durable agent
+runtime in `runtime/`. They share a contract in `schemas/`, not a database or process.
 This is the map an owner needs before changing something. It states the boundaries the
 code relies on, who owns each piece of mutable state, and the checks that keep both true.
 It is not a tour: each section ends in a rule you can be held to.

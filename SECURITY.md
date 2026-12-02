@@ -22,8 +22,9 @@ and in a patch release.
 
 ## Scope
 
-The gateway process, its configuration surface, the control plane, and the deployment
-manifests in this repository.
+The gateway process, the runtime process, their configuration surfaces, the control
+plane, the connector contract, the approval and evidence lifecycle, and the deployment and
+chaos manifests in this repository.
 
 Out of scope: vulnerabilities in upstream services, the host OS or container runtime, and
 deployments that disable the documented safeguards (for example running with

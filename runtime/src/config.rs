@@ -106,6 +106,8 @@ pub struct Config {
     /// Approvals outlive the job by this long. `None` keeps jobs with
     /// approvals forever.
     pub approval_retention: Option<Duration>,
+    /// How often the retention sweep runs.
+    pub retention_interval: Duration,
     /// Admission request body ceiling. Job input is caller-controlled.
     pub max_body_bytes: usize,
     /// How long the process waits for in-flight work after a shutdown signal.
@@ -269,6 +271,15 @@ impl Config {
             return Err(ConfigError::Invalid("RUNTIME_APPROVAL_RETENTION_DAYS"));
         }
 
+        let retention_interval = duration_ms(
+            &get,
+            "RUNTIME_RETENTION_INTERVAL_MS",
+            Duration::from_secs(6 * 60 * 60),
+        )?;
+        if retention_interval.is_zero() {
+            return Err(ConfigError::Invalid("RUNTIME_RETENTION_INTERVAL_MS"));
+        }
+
         let max_body_bytes: usize = parse_or(&get, "RUNTIME_MAX_BODY_BYTES", 1_048_576)?;
         if max_body_bytes < 1024 {
             return Err(ConfigError::Invalid("RUNTIME_MAX_BODY_BYTES"));
@@ -318,6 +329,7 @@ impl Config {
             max_attempts,
             job_retention,
             approval_retention,
+            retention_interval,
             max_body_bytes,
             shutdown_drain,
             otlp_endpoint,
@@ -583,6 +595,7 @@ mod tests {
             config.approval_retention,
             Some(Duration::from_secs(90 * 86_400))
         );
+        assert_eq!(config.retention_interval, Duration::from_secs(6 * 60 * 60));
         assert_eq!(config.max_body_bytes, 1_048_576);
         assert_eq!(config.shutdown_drain, Duration::from_secs(25));
         assert_eq!(config.worker_stale, Duration::from_secs(600));
@@ -777,6 +790,13 @@ mod tests {
         assert_eq!(
             Config::from_source(source(&pairs)).unwrap_err(),
             ConfigError::Invalid("RUNTIME_APPROVAL_TTL_SECS")
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_RETENTION_INTERVAL_MS", "0"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_RETENTION_INTERVAL_MS")
         );
 
         let mut pairs = base();

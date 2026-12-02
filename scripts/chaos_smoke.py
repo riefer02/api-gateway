@@ -34,9 +34,11 @@ COMPOSE = [
 # Isolate the chaos Postgres volume and host port from the normal dev stack.
 os.environ["DB_HOST_PORT"] = "15433"
 RUNTIME = "http://127.0.0.1:8081"
+RUNTIME_EXPIRY = "http://127.0.0.1:18083"
 GATEWAY = "http://127.0.0.1:8080"
 IDP = "http://127.0.0.1:8099"
 UPSTREAM = "http://127.0.0.1:18080"
+PROMETHEUS = "http://127.0.0.1:19090"
 
 
 
@@ -102,7 +104,7 @@ def wait_for(url: str, timeout: float = 90) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            status, _ = http("GET", url)
+            status, _ = http_raw(url)
             if 200 <= status < 500:
                 return
         except OSError:
@@ -137,10 +139,28 @@ def stats() -> dict:
     return value
 
 
-def create_job(user_token: str, job_type: str, input_value: dict) -> str:
+def db_exec(sql: str) -> None:
+    compose(
+        "exec",
+        "-T",
+        "-e",
+        f"SQL={sql}",
+        "db",
+        "sh",
+        "-c",
+        'psql -U "$POSTGRES_USER" -d api_runtime -c "$SQL"',
+    )
+
+
+def create_job(
+    user_token: str,
+    job_type: str,
+    input_value: dict,
+    base: str = RUNTIME,
+) -> str:
     status, value = http(
         "POST",
-        f"{RUNTIME}/jobs",
+        f"{base}/jobs",
         {
             "type": job_type,
             "input": input_value,
@@ -151,8 +171,8 @@ def create_job(user_token: str, job_type: str, input_value: dict) -> str:
     return value["id"]
 
 
-def get_job(user_token: str, job_id: str) -> dict:
-    status, value = http("GET", f"{RUNTIME}/jobs/{job_id}", token=user_token)
+def get_job(user_token: str, job_id: str, base: str = RUNTIME) -> dict:
+    status, value = http("GET", f"{base}/jobs/{job_id}", token=user_token)
     assert status == 200, (status, value)
     return value
 
@@ -162,11 +182,12 @@ def wait_job(
     job_id: str,
     states: set[str],
     timeout: float = 60,
+    base: str = RUNTIME,
 ) -> dict:
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
-        last = get_job(user_token, job_id)
+        last = get_job(user_token, job_id, base)
         if last["state"] in states:
             return last
         time.sleep(0.5)
@@ -207,12 +228,16 @@ def main() -> int:
         "mock-idp",
         "chaos-upstream",
         "runtime",
+        "runtime-b",
+        "runtime-expiry",
         "gateway",
+        "prometheus",
     )
     wait_for(f"{IDP}/jwks")
     wait_for(f"{UPSTREAM}/__stats")
     wait_for(f"{RUNTIME}/ready")
     wait_for(f"{GATEWAY}/ready", timeout=120)
+    wait_for(f"{PROMETHEUS}/-/ready", timeout=60)
 
     user = token("user-1", "runtime")
     approver = token("user-2", "runtime")
@@ -273,6 +298,89 @@ def main() -> int:
         )
         assert status == 403, (status, value)
         assert "requester" in str(value), value
+
+    def write_side_effect_idempotency() -> None:
+        reset()
+        chaos("slow", delay_ms=12000)
+        job_id = create_job(user, "report.generate", {"tool": "get", "id": "box-1"})
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if stats()["stats"]["effects"]:
+                break
+            time.sleep(0.25)
+        effects = stats()["stats"]["effects"]
+        assert len(effects) == 1, effects
+        compose("kill", "runtime", "runtime-b", "runtime-expiry")
+        compose("start", "runtime", "runtime-b", "runtime-expiry")
+        wait_for(f"{RUNTIME}/ready", timeout=60)
+        job = wait_job(user, job_id, {"succeeded", "failed"}, timeout=90)
+        after = stats()["stats"]
+        assert job["state"] == "succeeded", job
+        assert len(after["effects"]) == 1, after
+        assert after["idempotency_replays"] >= 1, after
+
+    def multi_replica_no_duplicate_work() -> None:
+        reset()
+        chaos("slow", pages=1, page_size=1, delay_ms=200)
+        ids = [
+            create_job(user, "report.generate", {"tool": "get", "id": f"box-{index}"})
+            for index in range(8)
+        ]
+        for job_id in ids:
+            job = wait_job(user, job_id, {"succeeded", "failed"}, timeout=60)
+            assert job["state"] == "succeeded", job
+        after = stats()["stats"]
+        assert len(after["effects"]) == 8, after
+        assert after["idempotency_replays"] == 0, after
+
+    def approval_expiry() -> None:
+        reset()
+        job_id = create_job(
+            user,
+            "invoice.update",
+            {"tool": "get", "id": "expire-1"},
+            base=RUNTIME_EXPIRY,
+        )
+        wait_job(user, job_id, {"awaiting_approval"}, base=RUNTIME_EXPIRY)
+        time.sleep(2)
+        job = wait_job(
+            user,
+            job_id,
+            {"failed"},
+            timeout=45,
+            base=RUNTIME_EXPIRY,
+        )
+        assert job["error"]["code"] == "approval_expired", job
+
+    def retention_prunes_old_jobs() -> None:
+        reset()
+        chaos("ok", pages=1, page_size=1)
+        job_id = create_job(user, "report.generate", {"tool": "list", "limit": 1})
+        wait_job(user, job_id, {"succeeded", "failed"})
+        db_exec(
+            f"UPDATE jobs SET updated_at = now() - interval '2 days' WHERE id = '{job_id}'"
+        )
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            status, _ = http("GET", f"{RUNTIME}/jobs/{job_id}", token=user)
+            if status == 404:
+                return
+            time.sleep(0.5)
+        raise AssertionError(f"job {job_id} was not pruned")
+
+    def prometheus_scrape_and_rules() -> None:
+        time.sleep(3)
+        status, value = http(
+            "GET",
+            f"{PROMETHEUS}/api/v1/query?query=runtime_jobs_succeeded_total",
+        )
+        assert status == 200, value
+        assert value.get("status") == "success", value
+        assert value["data"]["result"], value
+        status, value = http("GET", f"{PROMETHEUS}/api/v1/rules")
+        assert status == 200, value
+        names = [group.get("name") for group in value["data"]["groups"]]
+        assert "runtime-approvals" in names, names
 
     def gateway_proxy() -> None:
         compose(
@@ -366,6 +474,11 @@ def main() -> int:
     results.append(scenario("permanent 4xx failure", permanent_failure))
     results.append(scenario("oversized response", oversized_response))
     results.append(scenario("self-approval rejected", self_approval_rejected))
+    results.append(scenario("write-side idempotency after restart", write_side_effect_idempotency))
+    results.append(scenario("multi-replica duplicate work", multi_replica_no_duplicate_work))
+    results.append(scenario("approval expiry", approval_expiry))
+    results.append(scenario("job retention", retention_prunes_old_jobs))
+    results.append(scenario("prometheus scrape and rules", prometheus_scrape_and_rules))
     results.append(scenario("gateway proxy dashboard", gateway_proxy))
     results.append(scenario("checkpoint resumes after restart", checkpoint_resume_after_restart))
     results.append(scenario("revocation fails the job", revocation))

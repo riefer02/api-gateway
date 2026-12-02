@@ -5,6 +5,12 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Changed
+
+- The project is presented as **Railgate**: the governed gateway and durable
+  agent runtime are one product, while `api-gateway` and `api-runtime` remain
+  the binary and package names.
+
 ### Added
 
 - **A development-only mock IdP.** `just mock-idp` serves discovery, a JWKS, a
@@ -16,16 +22,30 @@ versions follow [Semantic Versioning](https://semver.org).
   Empty identifiers, control characters, invalid issuers, and missing fixture
   keys are rejected before a token is minted; an HTTP-level test covers the
   form endpoint.
-- **The action-bound approval foundation is implemented.** An immutable action
-  intent with a versioned canonical payload hash and risk classes; approval
-  request/decision/consumption records; Postgres and in-memory stores; and
-  migration `0010_approvals` with append-only triggers. The action id includes
-  the payload hash, so a changed payload is a new action; identical single-action
-  creates are idempotent; the store enforces one decision per request,
-  consumption per attempt, tenant/expiry checks, caller-supplied clocks, and
-  rejects a changed payload hash. Admission, the decision/resume API, the
-  dashboard, per-item manifest decisions, and the connector checkpoint are the
-  next slice; no write tool is enabled by this change.
+- **The approval lifecycle is complete.** An immutable action intent with a
+  versioned canonical payload hash and risk classes; request/item decisions and
+  per-attempt consumptions; admission, decision, revocation, expiry, and outcome
+  routes; per-action scopes; an append-only lifecycle event table; independent
+  approval retention; a bounded export cursor; and a dependency-free dashboard.
+  The action id includes the payload hash, so a changed payload is a new action;
+  identical action creates are idempotent; the store enforces one decision per
+  request, self-approval rejection, tenant/expiry checks, and changed-payload
+  denial.
+- **The read-only HTTP reference connector.** One configured origin, explicit
+  `list`/`search`/`get` tools, GET only, no redirects, streamed response caps, a
+  dedicated read-only token, idempotency headers, and a checkpointed cursor.
+  Transient 5xx/network failures requeue with jittered backoff; permanent input
+  and 4xx failures are terminal.
+- **Durable connector checkpoints.** A connector can persist bounded progress and
+  be re-invoked under the same claim; a killed worker resumes from the checkpoint
+  after lease recovery. The approval/connector checkpoint path is covered by the
+  local chaos stack.
+- **A local multi-service chaos stack.** Containerised gateway, runtime replicas,
+  mock IdP, fault upstream, and Prometheus under an isolated Compose project and
+  volume. `scripts/chaos_smoke.py` covers pagination, transient retry,
+  permanent failure, oversized responses, self-approval, revocation, write-side
+  idempotency across a fleet kill, multi-replica duplicate work, approval expiry,
+  job retention, Prometheus scrape/rules, gateway proxy, and checkpoint resume.
 - **Action-bound approvals are specified in ADR 0012.** The primitive is an
   immutable action intent with a payload hash and risk class; an approval
   request covers one item (single action) or many (manifest), using the same

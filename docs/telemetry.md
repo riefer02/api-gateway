@@ -230,8 +230,8 @@ enabling write tools.
 - `runtime.job.progress` is emitted when the connector checkpoints.
 - `expired` is reserved and not emitted.
 - The runtime validates access tokens against a cached JWKS; issuer, audience,
-  leeway, and claim names are configuration. The connector is unconfigured and the
-  egress proxy is not wired.
+  leeway, and claim names are configuration. The read-only reference connector is
+  enabled by configuration; the egress proxy is not wired.
 - Approvals are wired for admission, decision, per-item decision, revocation, expiry,
   outcome, dashboard, retention, and the connector checkpoint. A real write connector
   still needs a deployment scope policy and audit review.

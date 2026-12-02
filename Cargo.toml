@@ -11,7 +11,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "MIT"
-description = "A production-shaped HTTP API gateway: API-key and OAuth auth, Postgres-backed routing, streaming proxy, MCP tool policy, per-call audit, limits, metrics."
+description = "Railgate's governed HTTP/MCP gateway: API-key and OAuth auth, Postgres-backed routing, streaming proxy, MCP tool policy, per-call audit, limits, and metrics."
 
 [dependencies]
 arc-swap = "1.9.5"

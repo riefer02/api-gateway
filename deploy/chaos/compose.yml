@@ -1,9 +1,38 @@
 # Local chaos stack. Start it on top of the root compose file:
 #
-#   docker compose -f compose.yml -f deploy/chaos/compose.yml up -d --build
+#   DB_HOST_PORT=15433 docker compose -p api-gateway-chaos \
+#     -f compose.yml -f deploy/chaos/compose.yml up -d --build
 #
-# It adds a fault-injecting connector upstream and a containerised mock IdP,
-# then wires the runtime and gateway to them. Host ports are fixed for scripts.
+# It adds a fault-injecting connector upstream, a containerised mock IdP, a
+# second runtime replica, an expiry-focused runtime, and Prometheus. Host ports
+# are fixed for scripts.
+
+x-runtime-env: &runtime-env
+  APP_ENV: development
+  RUNTIME_DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/api_runtime
+  RUNTIME_AUDIENCE: runtime
+  RUNTIME_ISSUER: http://mock-idp:8099
+  RUNTIME_JWKS_URL: http://mock-idp:8099/jwks
+  RUNTIME_CONNECTOR_BASE_URL: http://chaos-upstream:8080
+  RUNTIME_CONNECTOR_COLLECTION_PATH: /records
+  RUNTIME_CONNECTOR_TOKEN: read-only-chaos
+  RUNTIME_CONNECTOR_ALLOW_STATIC_TOKEN: "true"
+  RUNTIME_APPROVAL_TYPES: invoice.update
+  RUNTIME_ACTION_SCOPES: invoice.update=data:read
+  RUNTIME_REQUIRED_SCOPES: data:read
+  RUNTIME_APPROVER_ROLE: approver
+  RUNTIME_APPROVAL_TTL_SECS: "3600"
+  RUNTIME_WORKER_IDLE_MS: "200"
+  RUNTIME_WORKER_CONCURRENCY: "2"
+  RUNTIME_MAX_ATTEMPTS: "3"
+  # Short enough that a killed worker returns from its lease during a local
+  # chaos run, still above the job timeout.
+  RUNTIME_JOB_TIMEOUT_MS: "20000"
+  RUNTIME_JOB_LEASE_MS: "30000"
+  RUNTIME_JOB_RETENTION_DAYS: "1"
+  RUNTIME_APPROVAL_RETENTION_DAYS: "1"
+  RUNTIME_RETENTION_INTERVAL_MS: "1000"
+
 services:
   mock-idp:
     build:
@@ -41,24 +70,44 @@ services:
       chaos-upstream:
         condition: service_started
     environment:
-      APP_ENV: development
-      RUNTIME_ISSUER: http://mock-idp:8099
-      RUNTIME_JWKS_URL: http://mock-idp:8099/jwks
-      RUNTIME_CONNECTOR_BASE_URL: http://chaos-upstream:8080
-      RUNTIME_CONNECTOR_COLLECTION_PATH: /records
-      RUNTIME_CONNECTOR_TOKEN: read-only-chaos
-      RUNTIME_CONNECTOR_ALLOW_STATIC_TOKEN: "true"
-      RUNTIME_APPROVAL_TYPES: invoice.update
-      RUNTIME_ACTION_SCOPES: invoice.update=data:read
-      RUNTIME_APPROVER_ROLE: approver
-      RUNTIME_APPROVAL_TTL_SECS: "3600"
-      RUNTIME_WORKER_IDLE_MS: "200"
-      RUNTIME_WORKER_CONCURRENCY: "2"
-      RUNTIME_MAX_ATTEMPTS: "3"
-      # Short enough that a killed worker returns from its lease during a
-      # local chaos run, still above the job timeout.
-      RUNTIME_JOB_TIMEOUT_MS: "20000"
-      RUNTIME_JOB_LEASE_MS: "30000"
+      <<: *runtime-env
+      RUNTIME_WORKER_ID: runtime-a
+
+  runtime-b:
+    build:
+      context: ./runtime
+    restart: unless-stopped
+    depends_on:
+      runtime-db-init:
+        condition: service_completed_successfully
+      mock-idp:
+        condition: service_started
+      chaos-upstream:
+        condition: service_started
+    environment:
+      <<: *runtime-env
+      RUNTIME_BIND: 0.0.0.0:8082
+      RUNTIME_WORKER_ID: runtime-b
+
+  runtime-expiry:
+    build:
+      context: ./runtime
+    restart: unless-stopped
+    depends_on:
+      runtime-db-init:
+        condition: service_completed_successfully
+      mock-idp:
+        condition: service_started
+      chaos-upstream:
+        condition: service_started
+    environment:
+      <<: *runtime-env
+      RUNTIME_BIND: 0.0.0.0:8083
+      RUNTIME_WORKER_ID: runtime-expiry
+      RUNTIME_WORKER_CONCURRENCY: "1"
+      RUNTIME_APPROVAL_TTL_SECS: "1"
+    ports:
+      - "127.0.0.1:18083:8083"
 
   gateway:
     depends_on:
@@ -77,3 +126,21 @@ services:
       OAUTH_CLIENT_SECRET: mock-secret
       OAUTH_DEFAULT_TENANT: acme
       UPSTREAM_EGRESS: allow-all
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    restart: unless-stopped
+    depends_on:
+      runtime:
+        condition: service_started
+      gateway:
+        condition: service_started
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-lifecycle
+    volumes:
+      - ./deploy/chaos/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports:
+      - "127.0.0.1:19090:9090"

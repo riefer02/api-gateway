@@ -159,7 +159,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arc::clone(&jobs),
             config.job_retention,
             config.approval_retention,
-            std::time::Duration::from_secs(6 * 60 * 60),
+            config.retention_interval,
             shutdown_rx.clone(),
         )))
     };

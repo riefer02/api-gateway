@@ -10,3 +10,6 @@
 .local/
 # cargo-mutants output
 /mutants.out*
+
+# Python bytecode from local chaos helpers
+__pycache__/

@@ -52,14 +52,12 @@ control-plane feature. See "The runtime" below.
 - Authenticates the caller and resolves tenant, subject, and client.
 - Enforces route and user scopes.
 - Enforces ingress tool policy for traffic that enters the gateway.
-- At job admission, exchanges the caller's token for a runtime-audience token. This is
-  the target contract, not implemented: the runtime API is currently called directly.
-  The job-scoped delegated token (`sub` = user, `act` = runtime, a data audience
-  ceiling, and a refresh token) is also future work.
+- Can proxy the runtime job/approval API as a normal upstream route (`/agent`) using
+  OAuth token exchange. It does not own admission or interpret job state. A
+  first-class gateway admission endpoint and the job-scoped delegated token
+  (`sub` = user, `act` = runtime, a data audience ceiling, and a refresh token)
+  remain future work.
 - Records admission evidence and ingress metrics.
-- Does not proxy the control-plane job API yet, and never interprets job state when it
-  does. The runtime exposes the API on its own internal listener today; gateway
-  proxying is planned.
 
 ### The runtime
 

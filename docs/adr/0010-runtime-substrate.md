@@ -73,9 +73,9 @@ before.
 - `TokenValidator` has a `JwtValidator` (cached JWKS, issuer/audience/exp/nbf,
   clock-skew leeway, configurable claim mapping) and a `StaticValidator` for
   tests. It never trusts a forwarded header.
-- `Connector` has an `UnconfiguredConnector` that fails loudly and an
-  `EchoConnector` for tests. A connector that silently "succeeds" is worse than
-  a red job.
+- `Connector` has an `UnconfiguredConnector` that fails loudly, an
+  `EchoConnector` for tests, and the read-only HTTP reference connector. A
+  connector that silently "succeeds" is worse than a red job.
 
 ### Job API
 

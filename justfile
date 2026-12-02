@@ -146,13 +146,17 @@ smoke-runtime-proxy:
 
 # Local multi-service chaos stack: gateway, runtime, mock IdP, fault upstream.
 chaos-up:
-    DB_HOST_PORT=15433 docker compose -p api-gateway-chaos -f compose.yml -f deploy/chaos/compose.yml up -d --build db runtime-db-init mock-idp chaos-upstream runtime gateway
+    DB_HOST_PORT=15433 docker compose -p api-gateway-chaos -f compose.yml -f deploy/chaos/compose.yml up -d --build db runtime-db-init mock-idp chaos-upstream runtime runtime-b runtime-expiry gateway prometheus
 
 chaos-down:
     DB_HOST_PORT=15433 docker compose -p api-gateway-chaos -f compose.yml -f deploy/chaos/compose.yml down -v
 
 chaos-smoke:
     ./scripts/chaos_smoke.py
+
+# Parse the Prometheus alert rules without starting a stack.
+alerts-check:
+    docker run --rm --entrypoint promtool -v "$PWD/deploy/alerts.yml:/etc/prometheus/alerts.yml:ro" prom/prometheus:v3.1.0 check rules /etc/prometheus/alerts.yml
 
 docker:
     docker build -t api-gateway:dev .

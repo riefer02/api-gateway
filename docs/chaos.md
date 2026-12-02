@@ -9,6 +9,7 @@ isolated volume.
 just chaos-up
 just chaos-smoke
 just chaos-down
+just alerts-check
 ```
 
 ## Covered by the smoke suite
@@ -20,6 +21,11 @@ just chaos-down
 | 400 from upstream | permanent failure is terminal, no retry burn |
 | Oversized response | streaming cap fails closed before parsing |
 | Self-approval | requester cannot approve their own action |
+| Write-side effect | a killed fleet replays with the same idempotency key; the upstream records one effect |
+| Multi-replica | three runtime workers process distinct jobs without duplicate effects |
+| Approval expiry | a one-second TTL runtime expires the request and fails the job |
+| Job retention | an aged terminal job is pruned by the one-second retention sweep |
+| Prometheus | runtime scrape succeeds and the approval rule group loads |
 | Gateway `/agent` | token exchange, dashboard relative paths, proxied approval API |
 | Runtime restart | checkpoint survives a killed worker; recovery resumes from the cursor |
 | Revocation | append-only revocation fails the waiting job |
@@ -48,9 +54,9 @@ just chaos-down
 
 ## Not yet covered
 
-- A write-side-effect upstream that records idempotency keys and proves a crash
-  between side effect and checkpoint does not duplicate the write.
-- Multi-replica worker races against the same lease.
-- Prometheus scrape and alert-rule evaluation.
-- Approval expiry and retention in the container stack; these are covered by the
-  DB-gated unit/integration tests today.
+- Alert-rule **firing**; the stack proves scrape and rule loading, not the
+  notification path.
+- Approval retention across a job with an aged approval row; job retention is
+  exercised end to end, approval retention is covered by the DB tests.
+- A real write connector's target-system idempotency. The chaos upstream
+  simulates the boundary contract with its own effect ledger.

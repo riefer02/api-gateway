@@ -28,7 +28,14 @@ STATE = {
     "page_size": 2,
     "cursor_size": 0,
 }
-STATS = {"requests": 0, "pages": [], "auth_failures": 0, "idempotency_keys": []}
+STATS = {
+    "requests": 0,
+    "pages": [],
+    "auth_failures": 0,
+    "idempotency_keys": [],
+    "effects": {},
+    "idempotency_replays": 0,
+}
 
 
 def reset() -> None:
@@ -41,7 +48,14 @@ def reset() -> None:
             page_size=2,
             cursor_size=0,
         )
-        STATS.update(requests=0, pages=[], auth_failures=0, idempotency_keys=[])
+        STATS.update(
+            requests=0,
+            pages=[],
+            auth_failures=0,
+            idempotency_keys=[],
+            effects={},
+            idempotency_replays=0,
+        )
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -90,6 +104,39 @@ class Handler(BaseHTTPRequestHandler):
         if self._control():
             return
         parsed = urlparse(self.path)
+        if parsed.path.startswith("/records/"):
+            record_id = parsed.path.rsplit("/", 1)[-1]
+            if self.headers.get("authorization") != f"Bearer {TOKEN}":
+                with LOCK:
+                    STATS["auth_failures"] += 1
+                self._json(401, {"error": "unauthorized"})
+                return
+            key = self.headers.get("idempotency-key")
+            with LOCK:
+                STATS["requests"] += 1
+                STATS["idempotency_keys"].append(key)
+                state = dict(STATE)
+            if state["mode"] == "status":
+                self._json(state["status"], {"error": "injected", "status": state["status"]})
+                return
+            if state["mode"] == "redirect":
+                self.send_response(302)
+                self.send_header("location", f"/records/{record_id}")
+                self.send_header("content-length", "0")
+                self.end_headers()
+                return
+            if state["mode"] == "bad_json":
+                self._send(200, b"<html>not json</html>", "text/html")
+                return
+            with LOCK:
+                if key in STATS["effects"]:
+                    STATS["idempotency_replays"] += 1
+                else:
+                    STATS["effects"][key] = record_id
+            if state["mode"] == "slow":
+                time.sleep(state["delay_ms"] / 1000)
+            self._json(200, {"id": record_id})
+            return
         if parsed.path != "/records":
             self._json(404, {"error": "not found"})
             return
