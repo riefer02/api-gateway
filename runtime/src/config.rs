@@ -41,6 +41,8 @@ pub struct Config {
     pub max_attempts: u32,
     /// Terminal jobs older than this are deleted. `0` keeps them forever.
     pub job_retention: Duration,
+    /// Admission request body ceiling. Job input is caller-controlled.
+    pub max_body_bytes: usize,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -156,6 +158,16 @@ impl Config {
             }
         };
 
+        let max_body_bytes = match get("RUNTIME_MAX_BODY_BYTES") {
+            None => 1_048_576,
+            Some(raw) => raw
+                .parse()
+                .map_err(|_| ConfigError::Invalid("RUNTIME_MAX_BODY_BYTES"))?,
+        };
+        if max_body_bytes < 1024 {
+            return Err(ConfigError::Invalid("RUNTIME_MAX_BODY_BYTES"));
+        }
+
         Ok(Self {
             bind,
             database_url: DatabaseUrl(database_url),
@@ -169,6 +181,7 @@ impl Config {
             db_max_connections,
             max_attempts,
             job_retention,
+            max_body_bytes,
         })
     }
 }
@@ -226,6 +239,7 @@ mod tests {
         assert_eq!(config.db_max_connections, 10);
         assert_eq!(config.max_attempts, 3);
         assert_eq!(config.job_retention, Duration::from_secs(30 * 86_400));
+        assert_eq!(config.max_body_bytes, 1_048_576);
         assert!(!config.worker_id.is_empty());
     }
 
@@ -304,6 +318,13 @@ mod tests {
         pairs.push(("RUNTIME_JOB_RETENTION_DAYS", "0"));
         let config = Config::from_source(source(&pairs)).expect("retention can be disabled");
         assert_eq!(config.job_retention, Duration::ZERO);
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_MAX_BODY_BYTES", "512"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_MAX_BODY_BYTES")
+        );
     }
 
     #[test]

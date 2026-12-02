@@ -3,6 +3,8 @@
 
 use std::{sync::Arc, time::Duration};
 
+use futures_util::FutureExt as _;
+
 use crate::{
     contract::JobEvidence,
     domain::{Job, JobError, JobState, Transition},
@@ -77,8 +79,15 @@ pub async fn process_one(
         "started",
     ));
 
-    match tokio::time::timeout(config.timeout, engine.execute(&job)).await {
-        Ok(Ok(outcome)) => {
+    // A panicking connector must fail one job, not silently kill the worker
+    // task for the life of the process.
+    let execution =
+        std::panic::AssertUnwindSafe(tokio::time::timeout(config.timeout, engine.execute(&job)))
+            .catch_unwind()
+            .await;
+
+    match execution {
+        Ok(Ok(Ok(outcome))) => {
             finish(
                 store,
                 evidence,
@@ -95,7 +104,7 @@ pub async fn process_one(
             )
             .await?;
         }
-        Ok(Err(error)) => {
+        Ok(Ok(Err(error))) => {
             finish(
                 store,
                 evidence,
@@ -115,7 +124,7 @@ pub async fn process_one(
             )
             .await?;
         }
-        Err(_) => {
+        Ok(Err(_)) => {
             finish(
                 store,
                 evidence,
@@ -128,6 +137,26 @@ pub async fn process_one(
                     error: Some(JobError {
                         code: "timeout".to_owned(),
                         message: format!("job exceeded {} ms", config.timeout.as_millis()),
+                    }),
+                    progress: None,
+                },
+                "failed",
+            )
+            .await?;
+        }
+        Err(_) => {
+            finish(
+                store,
+                evidence,
+                config,
+                &job,
+                &claim,
+                Transition {
+                    state: JobState::Failed,
+                    outcome: None,
+                    error: Some(JobError {
+                        code: "connector_panic".to_owned(),
+                        message: "connector panicked".to_owned(),
                     }),
                     progress: None,
                 },
@@ -310,6 +339,15 @@ mod tests {
         }
     }
 
+    struct PanicConnector;
+
+    #[async_trait]
+    impl Connector for PanicConnector {
+        async fn run(&self, _job: &Job) -> Result<String, ConnectorError> {
+            panic!("connector boom")
+        }
+    }
+
     #[tokio::test]
     async fn an_empty_queue_is_not_an_error() {
         let store = InMemoryJobStore::new();
@@ -428,6 +466,30 @@ mod tests {
         assert_eq!(finished.error.expect("error").code, "max_attempts");
         assert_eq!(finished.attempts, 3);
         assert_eq!(evidence.outcomes(), ["failed"]);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_connector_fails_the_job_and_not_the_worker() {
+        let store = InMemoryJobStore::new();
+        let job = store
+            .create(new_job())
+            .await
+            .expect("create");
+        let engine = Engine::new(Arc::new(PanicConnector));
+        let evidence = RecordingSink::new();
+
+        assert!(
+            process_one(&store, &engine, &evidence, &config())
+                .await
+                .expect("processed")
+        );
+
+        let finished = store
+            .get("acme", job.id)
+            .await
+            .expect("job");
+        assert_eq!(finished.state, JobState::Failed);
+        assert_eq!(finished.error.expect("error").code, "connector_panic");
     }
 
     #[tokio::test]

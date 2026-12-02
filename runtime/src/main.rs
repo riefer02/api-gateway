@@ -85,6 +85,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = api::router(api::AppState {
         store: jobs,
         tokens,
+        evidence: Arc::clone(&evidence),
+        environment: config.environment.clone(),
+        max_body_bytes: config.max_body_bytes,
     });
 
     let listener = tokio::net::TcpListener::bind(config.bind).await?;

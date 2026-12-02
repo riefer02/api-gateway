@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{Path, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -14,8 +14,9 @@ use uuid::Uuid;
 
 use crate::{
     auth::{AuthError, Claims, TokenValidator},
-    contract::{CreateJob, ErrorView, JobView},
+    contract::{CreateJob, ErrorView, JobEvidence, JobView},
     domain::{Idempotency, NewJob},
+    evidence::EvidenceSink,
     store::{JobStore, StoreError},
 };
 
@@ -23,18 +24,32 @@ use crate::{
 pub struct AppState {
     pub store: Arc<dyn JobStore>,
     pub tokens: Arc<dyn TokenValidator>,
+    pub evidence: Arc<dyn EvidenceSink>,
+    pub environment: String,
+    pub max_body_bytes: usize,
 }
 
 pub fn router(state: AppState) -> Router {
+    let max_body_bytes = state.max_body_bytes;
+
     Router::new()
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .route("/jobs", post(create_job))
         .route("/jobs/{id}", get(get_job).delete(cancel_job))
+        .layer(DefaultBodyLimit::max(max_body_bytes))
         .with_state(state)
 }
 
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "ok" }))
+}
+
+async fn ready(State(state): State<AppState>) -> StatusCode {
+    match state.store.ping().await {
+        Ok(()) => StatusCode::OK,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
 }
 
 async fn create_job(
@@ -72,6 +87,15 @@ async fn create_job(
         })
         .await?;
 
+    state
+        .evidence
+        .emit(&JobEvidence::for_job(
+            "runtime.job.accepted",
+            &state.environment,
+            &job,
+            "accepted",
+        ));
+
     let location = format!("/jobs/{}", job.id);
 
     Ok((
@@ -108,6 +132,15 @@ async fn cancel_job(
         .store
         .cancel(&claims.tenant_id, id)
         .await?;
+
+    state
+        .evidence
+        .emit(&JobEvidence::for_job(
+            "runtime.job.cancelled",
+            &state.environment,
+            &job,
+            "cancelled",
+        ));
 
     Ok((StatusCode::ACCEPTED, Json(JobView::from(job))).into_response())
 }
@@ -316,6 +349,10 @@ mod tests {
     }
 
     fn app() -> Router {
+        app_with_sink().0
+    }
+
+    fn app_with_sink() -> (Router, Arc<crate::evidence::RecordingSink>) {
         let tokens = StaticValidator::new([
             ("alpha".to_owned(), claims("acme", "user-1")),
             ("beta".to_owned(), claims("other", "user-2")),
@@ -325,11 +362,17 @@ mod tests {
                 claims_with_customer("acme", "user-4", "customer-1"),
             ),
         ]);
+        let evidence = Arc::new(crate::evidence::RecordingSink::new());
 
-        router(AppState {
+        let app = router(AppState {
             store: Arc::new(InMemoryJobStore::new()),
             tokens: Arc::new(tokens),
-        })
+            evidence: evidence.clone(),
+            environment: "test".to_owned(),
+            max_body_bytes: 1_048_576,
+        });
+
+        (app, evidence)
     }
 
     fn post_job(token: Option<&str>) -> Request<Body> {
@@ -371,6 +414,59 @@ mod tests {
             .header("authorization", format!("Bearer {token}"))
             .body(Body::empty())
             .expect("request")
+    }
+
+    #[tokio::test]
+    async fn ready_checks_the_store() {
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn admission_and_cancellation_emit_evidence() {
+        let (app, evidence) = app_with_sink();
+
+        let created = app
+            .clone()
+            .oneshot(post_with("alpha", Some("k1"), IDEMPOTENT_BODY))
+            .await
+            .expect("created");
+        assert_eq!(created.status(), StatusCode::ACCEPTED);
+        let body = to_bytes(created.into_body(), 16_384)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let id = body["id"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+
+        let cancelled = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/jobs/{id}"))
+                    .header("authorization", "Bearer alpha")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("cancelled");
+        assert_eq!(cancelled.status(), StatusCode::ACCEPTED);
+
+        assert_eq!(
+            evidence.event_types(),
+            ["runtime.job.accepted", "runtime.job.cancelled"]
+        );
     }
 
     #[tokio::test]

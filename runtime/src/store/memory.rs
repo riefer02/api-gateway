@@ -233,6 +233,10 @@ impl JobStore for InMemoryJobStore {
 
         Ok((before_len - jobs.len()) as u64)
     }
+
+    async fn ping(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
 impl InMemoryJobStore {

@@ -235,6 +235,14 @@ impl JobStore for PgJobStore {
 
         Ok(result.rows_affected())
     }
+
+    async fn ping(&self) -> Result<(), StoreError> {
+        sqlx::query_scalar::<_, i32>("SELECT 1")
+            .fetch_one(&self.pool)
+            .await?;
+
+        Ok(())
+    }
 }
 
 impl PgJobStore {
@@ -398,6 +406,12 @@ mod tests {
         PgJobStore::migrate(&pool)
             .await
             .expect("runtime migrations");
+        // `claim_next` is global; a leftover queued row from a failed local
+        // run would make these tests non-hermetic.
+        sqlx::query("DELETE FROM jobs")
+            .execute(&pool)
+            .await
+            .expect("clean the jobs table");
         Some(pool)
     }
 
