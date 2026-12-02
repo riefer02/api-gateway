@@ -1,8 +1,23 @@
 # Threat model
 
-Scope: the gateway process, its Postgres database, the identity provider it trusts, and
-the trust boundary between callers and upstreams. Out of scope: the upstream services
-themselves and the host OS.
+Scope: the gateway process, its Postgres database, the identity provider it trusts, the
+runtime's separate database and worker role, and the trust boundary between callers and
+upstreams. Out of scope: the upstream services themselves and the host OS.
+
+## Runtime trust boundary
+
+The runtime is a second service with its own Postgres database and its own access-token
+validation. The gateway's gateway-owned headers are not trusted there, and the runtime
+never reads the gateway database. It inherits these risks:
+
+| Risk | Control | Residual |
+|---|---|---|
+| Forged runtime token | JWKS signature/issuer/audience/expiry, configurable claims, HTTPS JWKS in production | An IdP that mints a shared audience defeats this |
+| Cross-tenant job access | Every read/cancel filters on `tenant_id` | Reads are tenant-wide, not subject-wide; any user in the tenant who knows a job id can read or cancel it. One-org deployments accept this; customer-scoped reads need a new dimension |
+| Token/key substitution | No forwarded identity is believed; the runtime validates the token itself | `RUNTIME_JWKS_URL` over plaintext HTTP is a deployment error, not blocked outside production |
+| Unbounded work | `RUNTIME_*` queue/worker limits, body ceiling, lease + max attempts | No per-tenant job quota yet; the ingress rate limits are the backstop |
+| Evidence loss | Raw JSON evidence on stdout, `runtime_evidence_emitted_total`, dead-letter-free job log | stdout is at-most-once; a crash between commit and emit loses an event |
+| Approval bypass | Write tools are not shipped | Approvals are not implemented; do not enable write tools without them |
 
 ## Trust boundaries
 
@@ -38,7 +53,7 @@ themselves and the host OS.
 | Cross-tenant route access | Optional `routes.tenant_id`; a tenant route is invisible to other tenants and never falls through to a shorter prefix | A shared route with broad scopes is reachable by every tenant by design |
 | Browser origin abuse / DNS rebinding | `Origin` is validated against an exact allow-list when CORS is configured; preflight is answered before auth; upstream CORS headers are stripped | With CORS unset, browser clients are not origin-checked; an MCP deployment should configure the allow-list |
 | Audit tampering or gaps | Control-plane rows are hash-chained and `admin audit verify` walks the chain; clearing a row's marker and hash, editing it, reordering it, or placing a row outside the chain after it started breaks verification. Credential mutations write their audit intent to `audit_outbox` in the same transaction, so a crash cannot leave an active key with no event. Per-call audit is route-gated with status-derived decisions, a bounded queue and explicit drop/write-failure metrics; identifiers only | The chain is unkeyed and starts at the oldest retained row, so a writer who can recompute the suffix, clear a marker *and* rewrite what follows, or remove the oldest rows is not detected; export to an append-only sink for that threat. Data-plane audit still drops under sustained overload by design. |
-| Call-ledger tampering or gaps | Opted-in routes write a synchronous, per-run `call_ledger` row in the same transaction that claims `seq`; writers for one run are serialized in-process and the database CAS remains the cross-replica guard; `admin ledger verify` walks one run or a tenant and names the first break. Editing a row, deleting a middle row, deleting the tail, a `seq` gap, an edit to the derived `run_state` counters, or an edit to `run_tools` membership is detected. A ledger write failure denies the call instead of leaving no evidence. `x-run-id` is namespaced by the authenticated tenant, so a caller cannot read or extend another tenant's chain | The chain is unkeyed and lives in the same database. A writer with database write access can recompute the suffix, and whole-run retention is indistinguishable from deleting a run. `run_tools` is policy state and is not chained, but its membership and first `seq` are checked against the ledger rows. A caller can start a fresh run id to reset a per-run budget, and run ids are a shared namespace inside a tenant; per-tenant and per-user rate limits are the backstop. The ledger has no approval workflow and no external anchor in v1; export it to an append-only sink if the threat includes a database writer. |
+| Call-ledger tampering or gaps | Opted-in routes write a synchronous, per-run `call_ledger` row in the same transaction that claims `seq`; writers for one run are serialized in-process and the database CAS remains the cross-replica guard; `admin ledger verify` walks one run or a tenant and names the first break. Editing a row, deleting a middle row, deleting the tail, a `seq` gap, an edit to the derived `run_state` counters, or an edit to `run_tools` membership is detected. A ledger write failure denies the call instead of leaving no evidence. `x-run-id` is namespaced by the authenticated tenant, so a caller cannot read or extend another tenant's chain | The chain is unkeyed and lives in the same database. A writer with database write access can recompute the suffix, and whole-run retention is indistinguishable from deleting a run. `run_tools` is policy state and is not chained, but its membership and first `seq` are checked against the ledger rows. A caller can start a fresh run id to reset a per-run budget; run ids are namespaced by `(tenant, principal)`, and per-tenant and per-user rate limits are the backstop. The ledger has no approval workflow and no external anchor in v1; export it to an append-only sink if the threat includes a database writer. |
 | Secret leakage to logs | No secret is logged; upstream errors logged by kind, not `Display`; request ids sanitized; tool arguments are not audited | URL paths and tool arguments may still contain caller-chosen secrets if callers put them there |
 | Resource exhaustion | Body limits, whole-request deadline, header-read timeout, connection cap, per-IP and per-tenant rate limits, a single-flight cached readiness probe that never holds its state lock across the ping. The opt-in call ledger adds one synchronous write and a caller-controlled run count | In-process limits are per replica; ledger growth is bounded by tenant/user rate limits and whole-run retention |
 | Amplification via retries | Idempotent, body-less retries only, gated by a token-bucket retry budget | Retried requests still reach the upstream twice |

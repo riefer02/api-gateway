@@ -80,8 +80,8 @@ Metric names live in one module per service:
 - Runtime: [`runtime/src/metric_names.rs`](../runtime/src/metric_names.rs), prefix `runtime_`.
 
 Neither service uses a metric-name literal outside its module. The gateway
-scrapes `/metrics` with a token; the runtime's `/metrics` is an internal scrape
-endpoint.
+scrapes `/metrics` with a token; the runtime's `/metrics` is unauthenticated and
+must be exposed only on the monitoring network or behind a policy.
 
 ## Lifecycles
 
@@ -90,8 +90,8 @@ endpoint.
 ```text
 request id → CORS/Origin → metrics → trace → panic guard → deadline → body limit
 → IP limit → authenticate → tenant limit → user limit → resolve route
-→ authorize scopes → MCP policy → sequence/ledger → upstream auth → breakers
-→ bulkhead → proxy → audit at body completion
+→ authorize scopes → MCP policy → sequence/ledger → upstream auth → bulkhead
+→ breakers → proxy → audit at body completion
 ```
 
 The order is a contract in [`src/app.rs`](../src/app.rs); authentication runs
@@ -127,14 +127,20 @@ attempt. A job above `RUNTIME_MAX_ATTEMPTS` fails instead of retrying forever.
 A supervisor restarts a worker that exits without a shutdown; connector panics
 are caught per job, so the worker normally survives. The worker touches a
 heartbeat each iteration, and `/ready` fails when the heartbeat is older than
-`RUNTIME_WORKER_STALE_MS` (validated above the job timeout).
+`RUNTIME_WORKER_STALE_MS` (validated above the job timeout). Readiness also
+fails until the JWKS cache has loaded a key set, because such a replica cannot
+validate any token.
+
+The JWKS cache stays usable through an IdP outage: a stale set is served while
+one throttled refresh runs in the background. Token expiry and signature
+validation still bound a stale key; only an unknown `kid` waits for a fetch.
 
 ### Runtime evidence
 
 `accepted` is emitted by the API after the store commits; `started` and the
 terminal event are emitted by the worker. The worker's `runtime.job` span is a
 child of the admission trace; `runtime.job` spans are exported over OTLP when
-configured, while evidence remains JSON on stdout. `event_id` is a UUID per emission, so
+configured, while evidence remains a raw JSON line on stdout. `event_id` is a UUID per emission, so
 a retry does not reuse an id. `detail` carries identifiers only.
 
 An `Idempotency-Key` replay returns the original job and emits another
@@ -159,10 +165,12 @@ after retention starts a new job by design.
 
 - **Gateway:** stop accepting, drain HTTP, drain the audit queue and audit
   outbox within the configured drain budget, then shut telemetry down.
-- **Runtime:** the watch signal stops workers/lease sweep/retention from claiming
-  or starting new work. The process waits for in-flight jobs up to
-  `RUNTIME_SHUTDOWN_DRAIN_MS` (default 25 s). A job that outlives the budget is
-  recovered by its lease; no worker holds a permanent claim.
+- **Runtime:** `SIGTERM` (or Ctrl-C) stops the HTTP listener; open connections
+  drain up to `RUNTIME_SHUTDOWN_DRAIN_MS`, then the watch signal stops
+  workers/lease sweep/retention from claiming or starting new work. The process
+  waits for in-flight jobs up to the same budget (default 25 s). A job that
+  outlives the budget is recovered by its lease; no worker holds a permanent
+  claim.
 
 ## State ownership summary
 
@@ -180,9 +188,10 @@ after retention starts a new job by design.
 
 ## Known gaps
 
-- Runtime evidence is JSON on the `runtime.evidence` tracing target (stdout),
-  not OTLP. Job spans are OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; the
-  example collector still needs a filelog receiver for evidence.
+- Runtime evidence is one raw JSON envelope per stdout line, not a tracing
+  field and not OTLP, so `RUST_LOG` cannot silence it. Job spans are OTLP when
+  `OTEL_EXPORTER_OTLP_ENDPOINT` is set; the example collector still needs a
+  filelog receiver for evidence.
 - `runtime.job.progress` and `runtime.job.approved` are future events.
 - `expired` is reserved and not emitted.
 - The runtime validates access tokens against a cached JWKS; issuer, audience,

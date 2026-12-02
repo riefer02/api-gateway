@@ -287,11 +287,13 @@ write failure denies the call: evidence is not optional on an opted-in route.
 Read one run's ledger:
 
 ```bash
-curl -s "$ADMIN/v1/runs/$RUN_ID/ledger?tenant=acme&limit=100" \
+curl -s "$ADMIN/v1/runs/$RUN_ID/ledger?tenant=acme&principal=oauth:user-1&limit=100" \
   -H "Authorization: Bearer $AUDITOR_TOKEN"
 ```
 
-`tenant` is required. A run under another tenant is `404`, never `403`. The listing is
+`tenant` and `principal` are required. The principal is the run namespace:
+`oauth:<sub>` or `key:<client_id>`. A run under another tenant or principal is
+`404`, never `403`. The listing is
 oldest-first and keyset-paged by `seq`; pass the previous page's `next_cursor` back as
 `cursor`. `audit:read` is a global admin scope: the `tenant` parameter scopes the query,
 not the credential. Tenant-scoped admin roles remain future work (ADR 0002).
@@ -399,6 +401,33 @@ Shedding is the intended behaviour. Check whether the cause is traffic (raise
 `SIGTERM` stops accepting connections and drains for `SHUTDOWN_DRAIN_SECS` (25 s default).
 Orchestrators must allow a matching grace period; the compose file uses 30 s. A drain
 timeout logs `drain timed out; exiting with connections still open` and exits 0.
+
+## Runtime
+
+The agent runtime (`runtime/`) is a separate service with its own database and metrics.
+It validates tokens itself against the IdP's JWKS; the gateway does not proxy job traffic.
+
+- **Cold start / JWKS outage.** `/ready` returns 503 until one key set has loaded. A
+  background warmup retries every 5 s, so an IdP outage keeps replicas out of rotation
+  rather than serving 503s. A stale set is served through an outage while one throttled
+  refresh runs; an unknown `kid` is rejected until the cooldown allows a fetch. Check
+  `runtime_api_requests_total{status="503"}` and the pod logs for `JWKS`.
+- **Database outage.** `/ready` also depends on the store ping. Statements are bounded by
+  `statement_timeout` 15 s and `lock_timeout` 5 s; a stuck pool shows `runtime_store_errors_total`.
+- **Shutdown.** `SIGTERM` stops the listener, signals workers immediately, and shares one
+  `RUNTIME_SHUTDOWN_DRAIN_MS` budget across HTTP drain and in-flight jobs. A job that
+  outlives it recovers by lease; its next claim increments `attempts`. A deploy can
+  therefore consume one attempt, and `runtime_jobs_failed_total{code="max_attempts"}`
+  means a job survived too many deploys without completing.
+- **Evidence.** One raw JSON envelope per stdout line, independent of `RUST_LOG`. A log
+  pipeline that drops stdout loses evidence; watch `runtime_evidence_emitted_total` against
+  expected job volume.
+- **Retention.** `RUNTIME_JOB_RETENTION_DAYS` deletes terminal jobs and their idempotency
+  keys. A replay after retention starts a new job by design.
+- **Cancellation.** `DELETE /jobs/{id}` is tenant-scoped and idempotent. It marks the job
+  cancelled; a connector already running is not interrupted in v1.
+- **Migration.** Runtime migrations apply on boot from `runtime/migrations`; the runtime
+  never reads the gateway database.
 
 ## Deploy checklist
 

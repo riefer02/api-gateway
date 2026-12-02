@@ -43,13 +43,18 @@ runtime executes and proves.
 - Authenticates the caller and resolves tenant, subject, and client.
 - Enforces route and user scopes.
 - Enforces ingress tool policy for traffic that enters the gateway.
-- At job admission, exchanges the caller's token for a runtime-audience token
-  and a job-scoped delegated token: `sub` = user, `act` = runtime, a data
-  audience ceiling, and a refresh token.
+- At job admission, exchanges the caller's token for a runtime-audience token;
+  the job-scoped delegated token (`sub` = user, `act` = runtime, a data audience
+  ceiling, and a refresh token) is the target contract, not yet implemented.
 - Records admission evidence and ingress metrics.
 - Proxies the control-plane job API. It does not interpret job state.
 
 ### The runtime
+
+v1 implements validation, the job state machine, queue, workers, leases, admission-time
+cancellation, and evidence. Token refresh, persisted delegated tokens, checkpoints
+(`progress`), approvals, and direct authenticated calls to internal systems are specified
+here but are not wired yet; the first connector defines the persisted token contract.
 
 - Validates the token itself. It never trusts a forwarded identity header.
 - Owns the job state machine, queue, workers, retries, checkpoints, and
@@ -79,8 +84,10 @@ lifetime of every job and make it authorization-server-adjacent. The gateway is
 the door for *who may get what*, not the pipe for every refresh.
 
 Revocation is part of the contract, not an assumption. A job whose user is
-revoked must stop: the runtime checks revocation at refresh and at step
-boundaries, and the test suite proves the stop within a defined window.
+revoked must stop. v1 validates the access token at admission and treats its
+expiry as the revocation SLA; step-boundary checks are not implemented and are
+the gap to close before write tools. ADR 0010 records the admission-time
+decision.
 
 If the IdP cannot express `act`, an audience ceiling, and a refresh token on the
 delegated grant, the gateway must broker every exchange. That is a fallback with

@@ -73,6 +73,7 @@ paths:
     get:
       operationId: getJob
       summary: Read a job's status, progress, and outcome.
+      description: Jobs are visible to every caller in the same tenant.
       responses:
         "200":
           description: The current job.
@@ -94,8 +95,10 @@ paths:
       operationId: cancelJob
       summary: Request cancellation.
       description: |
-        Cancellation is cooperative. A terminal job is returned unchanged.
-        The runtime stops at the next checkpoint boundary.
+        Cancellation is idempotent: a terminal job is returned unchanged and
+        does not emit a second event. It marks the job cancelled; a connector
+        already running is not interrupted in v1, and its terminal write loses
+        the lease fence.
       responses:
         "202":
           description: Cancellation recorded.
@@ -157,7 +160,7 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
     Forbidden:
-      description: The caller may not act on this job or customer.
+      description: The caller may not act on this job (tenant, customer grant, or scope).
       content:
         application/json:
           schema:

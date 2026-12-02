@@ -8,8 +8,9 @@ A production-shaped HTTP API gateway in Rust: authenticates API keys, resolves r
 Postgres, enforces per-route scopes and per-tenant limits, and proxies to allowlisted
 upstreams with streaming bodies, strict header hygiene, tracing, and metrics.
 
-**At a glance:** ~24k lines of Rust, 327 tests, one binary, a distroless image with no
-shell, and a measured +0.33 ms p50 over a direct call at 77k req/s.
+**At a glance:** two independently deployable Rust binaries — the gateway and the agent
+runtime, each with its own workspace and lockfile — distroless images with no shell, and a
+measured +0.33 ms p50 over a direct call at 77k req/s for the gateway.
 
 Built on axum 0.8, sqlx 0.9, reqwest 0.13, and OpenTelemetry 0.33. Designed to be cloned
 and adapted — see [Using this as a template](#using-this-as-a-template).
@@ -117,9 +118,10 @@ client
 request id → CORS/Origin → metrics → trace → panic guard → deadline → body limit
   │
   ▼
-route pipeline: reject malformed paths → IP limit → authenticate → tenant limit
-                → user limit → resolve route → authorize scopes → MCP policy
-                → upstream auth → breakers → proxy → audit
+route pipeline: reject malformed paths → IP limit → authenticate → resolve route
+                → tenant/user/tool limits → authorize scopes → MCP policy
+                → run sequence/ledger → upstream auth → bulkhead → breakers
+                → proxy → audit
   │
   ▼
 allowlisted upstream
@@ -338,9 +340,9 @@ With a caller-supplied `X-Run-Id`, the gateway evaluates `max_calls`,
 the call rather than leaving no evidence.
 
 ```bash
-curl -s "$ADMIN/v1/runs/$RUN_ID/ledger?tenant=acme&limit=100" \
+curl -s "$ADMIN/v1/runs/$RUN_ID/ledger?tenant=acme&principal=oauth:user-1&limit=100" \
   -H "Authorization: Bearer $AUDITOR_TOKEN"
-api-gateway admin ledger verify --tenant acme --run "$RUN_ID"
+api-gateway admin ledger verify --tenant acme --principal oauth:user-1 --run "$RUN_ID"
 ```
 
 Without a `sequence` block, or without `X-Run-Id`, the route behaves exactly as before:
@@ -802,7 +804,7 @@ direction.
 - [`schemas/evidence-event.v1.json`](schemas/evidence-event.v1.json) — the
   language-neutral envelope, with a
   [joined gateway/runtime example](schemas/evidence-event.v1.example.jsonl); [`deploy/otel-collector.example.yaml`](deploy/otel-collector.example.yaml)
-  shows the sampled-trace/unsampled-evidence split
+  shows the trace and metric pipelines (evidence still needs a filelog receiver)
 - [`docs/runbook.md`](docs/runbook.md) — rotation, revocation, outages, deploy checklist
 - [`docs/openapi.yaml`](docs/openapi.yaml) — control-plane API
 - [`deploy/alerts.yml`](deploy/alerts.yml) — Prometheus rules

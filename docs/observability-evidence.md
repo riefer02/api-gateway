@@ -30,7 +30,7 @@ are evidence and are never sampled. The same identifiers must appear in both.
 | Identifier | Minted by | Lifetime | Trust |
 |---|---|---|---|
 | `request_id` | Gateway | One HTTP request | Opaque; echoed; never caller-authoritative |
-| `run_id` | Caller (optional) | Caller-defined, tenant-scoped | Correlation hint and budget key; never proof of identity |
+| `run_id` | Caller (optional) | Caller-defined, unique inside `(tenant, principal)` | Correlation hint and budget key; never proof of identity |
 | `job_id` | Agent runtime | The job's lifetime | Runtime-owned; used for status, cancel, and idempotency |
 | `trace_id` / `span_id` | Tracing system (W3C format) | One trace/span | Causal join only; may be sampled out |
 | `event_id` | Emitting service (gateway: the data-audit row id) | Permanent | Unique event identity for deduplication |
@@ -42,8 +42,8 @@ Rules:
   identifier. A runtime uses its own durable event id.
 - The gateway mints `request_id` and forwards it upstream. A runtime persists it as
   `parent_request_id` when it accepts a detached job.
-- `run_id` is a caller hint. Validate it, namespace it by tenant, and never use it as an
-  authorization key. A caller may start a fresh one.
+- `run_id` is a caller hint. Validate it, namespace it by `(tenant, principal)`, and never
+  use it as an authorization key. A caller may start a fresh one.
 - The runtime mints `job_id`. Return it to the caller in `Location` or an explicit job
   header, not in `X-Run-Id` on the response: the gateway owns that response header.
 - A retry gets a new `request_id`; an idempotent job keeps its `job_id`. Use an
@@ -78,9 +78,11 @@ run_id
 job_id
 ```
 
-A worker that starts detached work **creates a new trace root linked to the parent**.
-Continuing one trace across hours and fan-out produces an enormous, partially sampled trace
-that looks authoritative but is not. A short job may continue the parent trace.
+A worker that starts detached work should create a new trace root linked to the parent for
+each detached step; continuing one trace across hours and fan-out produces an enormous,
+partially sampled trace that looks authoritative but is not. The current runtime continues
+the admission trace for its single `runtime.job` span, which has no fan-out; a future
+multi-step worker should link a new root per step instead.
 
 Inbound trace headers are trusted only from a trusted proxy. The gateway already strips
 them from untrusted callers and injects its own context upstream; the runtime must do the
@@ -172,7 +174,8 @@ must never be the only evidence that something did not happen.
 - Retention is a product decision per event class: admission, execution, and record access
   may have different legal and operational windows. Whole-run deletion is a retention
   action and must be distinguishable from tampering.
-- Reading audit is itself an audited action.
+- Reading audit should itself be audited; the current admin read path does not
+  yet write an access event.
 
 ## Verification
 
@@ -231,7 +234,7 @@ The gateway is the reference producer for `gateway.admission`:
 The runtime is a separate producer (service name `api-runtime`). Its job record
 persists `parent_request_id`, `parent_trace_id`, `parent_span_id`,
 `parent_trace_flags`, and `job_id`; its evidence uses the same schema and `runtime.*`
-event types. It emits evidence as JSON lines on stdout, not OTLP. When
+event types. It writes one raw envelope per stdout line (not a tracing field), not OTLP. When
 `OTEL_EXPORTER_OTLP_ENDPOINT` is set, it also exports a `runtime.job` span parented to
 the admission trace; evidence keeps the parent IDs, so the admission join works without
 span export. The gateway does not need to parse the runtime's events. The full
@@ -248,6 +251,15 @@ api-gateway admin audit data --format evidence --tenant tenant-a
 The test suite validates the schema against the view and joins the example gateway and
 runtime events in
 [`schemas/evidence-event.v1.example.jsonl`](../schemas/evidence-event.v1.example.jsonl).
+
+## Known gaps
+
+- The data-audit row and the evidence envelope do not carry the ledger
+  `principal`. Join an audit row to a run through the gateway ledger, where the
+  run key is `(tenant, principal, run_id)`.
+- Reading audit is not itself audited yet.
+- Runtime evidence is written directly to stdout, not to durable storage; a
+  crash between commit and emit loses that event.
 
 ## Open questions
 
