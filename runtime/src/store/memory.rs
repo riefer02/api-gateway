@@ -150,8 +150,10 @@ impl JobStore for InMemoryJobStore {
     async fn claim_next(
         &self,
         worker_id: &str,
-        lease_expires_at: OffsetDateTime,
+        lease: Duration,
     ) -> Result<Option<Job>, StoreError> {
+        let lease_expires_at = OffsetDateTime::now_utc()
+            + time::Duration::milliseconds(i64::try_from(lease.as_millis()).unwrap_or(i64::MAX));
         let mut jobs = self.jobs.lock().await;
         let next = jobs
             .values()
@@ -188,7 +190,8 @@ impl JobStore for InMemoryJobStore {
         Ok(Some(stored.job.clone()))
     }
 
-    async fn requeue_expired(&self, now: OffsetDateTime) -> Result<u64, StoreError> {
+    async fn requeue_expired(&self) -> Result<u64, StoreError> {
+        let now = OffsetDateTime::now_utc();
         let mut jobs = self.jobs.lock().await;
         let mut requeued = 0;
 
@@ -234,7 +237,7 @@ impl JobStore for InMemoryJobStore {
         &self,
         tenant_id: &str,
         id: Uuid,
-        expires_at: OffsetDateTime,
+        lease: Duration,
         claim: &Claim,
     ) -> Result<(), StoreError> {
         let mut jobs = self.jobs.lock().await;
@@ -248,7 +251,12 @@ impl JobStore for InMemoryJobStore {
         {
             return Err(StoreError::LeaseLost);
         }
-        stored.lease_expires_at = Some(expires_at);
+        stored.lease_expires_at = Some(
+            OffsetDateTime::now_utc()
+                + time::Duration::milliseconds(
+                    i64::try_from(lease.as_millis()).unwrap_or(i64::MAX),
+                ),
+        );
         #[cfg(test)]
         self.renewals
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -418,10 +426,7 @@ mod tests {
 
     async fn claim(store: &InMemoryJobStore) -> Job {
         store
-            .claim_next(
-                "worker-1",
-                OffsetDateTime::now_utc() + time::Duration::seconds(30),
-            )
+            .claim_next("worker-1", std::time::Duration::from_secs(30))
             .await
             .expect("claim")
             .expect("queued job")
@@ -458,13 +463,17 @@ mod tests {
             worker_id: "worker-1".to_owned(),
             lease_id: claimed.lease_id,
         };
-        let extended = OffsetDateTime::now_utc() + time::Duration::seconds(120);
+        let before = OffsetDateTime::now_utc();
         store
-            .renew_claimed("acme", job.id, extended, &claim)
+            .renew_claimed("acme", job.id, std::time::Duration::from_secs(120), &claim)
             .await
             .expect("renew");
         let stored = store.jobs.lock().await;
-        assert_eq!(stored[&job.id].lease_expires_at, Some(extended));
+        let extended = stored[&job.id]
+            .lease_expires_at
+            .expect("lease");
+        assert!(extended >= before + time::Duration::seconds(119));
+        assert!(extended <= before + time::Duration::seconds(121));
         drop(stored);
 
         let stale = Claim {
@@ -473,7 +482,7 @@ mod tests {
         };
         assert!(matches!(
             store
-                .renew_claimed("acme", job.id, extended, &stale)
+                .renew_claimed("acme", job.id, std::time::Duration::from_secs(120), &stale)
                 .await,
             Err(StoreError::LeaseLost)
         ));
@@ -501,10 +510,7 @@ mod tests {
 
         assert!(
             store
-                .claim_next(
-                    "worker-1",
-                    OffsetDateTime::now_utc() + time::Duration::seconds(30),
-                )
+                .claim_next("worker-1", std::time::Duration::from_secs(30),)
                 .await
                 .expect("empty")
                 .is_none()
@@ -575,10 +581,7 @@ mod tests {
         assert!(cancelled.transitioned);
         assert!(
             store
-                .claim_next(
-                    "worker-1",
-                    OffsetDateTime::now_utc() + time::Duration::seconds(30),
-                )
+                .claim_next("worker-1", std::time::Duration::from_secs(30),)
                 .await
                 .expect("claim")
                 .is_none()
@@ -594,17 +597,14 @@ mod tests {
             .expect("create");
 
         let claimed = store
-            .claim_next(
-                "worker-1",
-                OffsetDateTime::now_utc() - time::Duration::seconds(1),
-            )
+            .claim_next("worker-1", std::time::Duration::ZERO)
             .await
             .expect("claim")
             .expect("job");
         assert_eq!(claimed.id, job.id);
 
         let requeued = store
-            .requeue_expired(OffsetDateTime::now_utc())
+            .requeue_expired()
             .await
             .expect("requeue");
         assert_eq!(requeued, 1);
@@ -623,22 +623,16 @@ mod tests {
             .expect("create");
 
         let stale = store
-            .claim_next(
-                "worker-a",
-                OffsetDateTime::now_utc() - time::Duration::seconds(1),
-            )
+            .claim_next("worker-a", std::time::Duration::ZERO)
             .await
             .expect("claim")
             .expect("job");
         store
-            .requeue_expired(OffsetDateTime::now_utc())
+            .requeue_expired()
             .await
             .expect("sweep");
         let live = store
-            .claim_next(
-                "worker-b",
-                OffsetDateTime::now_utc() + time::Duration::seconds(30),
-            )
+            .claim_next("worker-b", std::time::Duration::from_secs(30))
             .await
             .expect("claim")
             .expect("job");
@@ -693,7 +687,7 @@ mod tests {
         claim(&store).await;
 
         let requeued = store
-            .requeue_expired(OffsetDateTime::now_utc())
+            .requeue_expired()
             .await
             .expect("sweep");
         assert_eq!(requeued, 0);
@@ -815,7 +809,7 @@ mod tests {
             .expect("succeed");
 
         let requeued = store
-            .requeue_expired(OffsetDateTime::now_utc() + time::Duration::hours(1))
+            .requeue_expired()
             .await
             .expect("sweep");
         assert_eq!(requeued, 0);

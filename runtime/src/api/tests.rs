@@ -62,8 +62,8 @@ fn app_with_sink() -> (Router, Arc<crate::evidence::RecordingSink>) {
     app_with_heartbeat(Heartbeat::new())
 }
 
-fn app_with_heartbeat(heartbeat: Heartbeat) -> (Router, Arc<crate::evidence::RecordingSink>) {
-    let tokens = StaticValidator::new([
+fn test_tokens() -> Arc<dyn TokenValidator> {
+    Arc::new(StaticValidator::new([
         ("alpha".to_owned(), claims("acme", "user-1")),
         ("beta".to_owned(), claims("other", "user-2")),
         ("gamma".to_owned(), claims("acme", "user-3")),
@@ -79,9 +79,15 @@ fn app_with_heartbeat(heartbeat: Heartbeat) -> (Router, Arc<crate::evidence::Rec
             "scoped".to_owned(),
             claims_with("acme", "user-5", &[], &["data:read"]),
         ),
-    ]);
+    ]))
+}
 
-    app_with_validator(Arc::new(tokens), heartbeat)
+fn state_with_sink() -> (AppState, Arc<crate::evidence::RecordingSink>) {
+    state_with_policy(test_tokens(), Heartbeat::new(), ApprovalPolicy::default())
+}
+
+fn app_with_heartbeat(heartbeat: Heartbeat) -> (Router, Arc<crate::evidence::RecordingSink>) {
+    app_with_validator(test_tokens(), heartbeat)
 }
 
 fn app_with_validator(
@@ -96,9 +102,18 @@ fn app_with_policy(
     heartbeat: Heartbeat,
     policy: ApprovalPolicy,
 ) -> (Router, Arc<crate::evidence::RecordingSink>) {
+    let (state, evidence) = state_with_policy(tokens, heartbeat, policy);
+    (router(state), evidence)
+}
+
+fn state_with_policy(
+    tokens: Arc<dyn TokenValidator>,
+    heartbeat: Heartbeat,
+    policy: ApprovalPolicy,
+) -> (AppState, Arc<crate::evidence::RecordingSink>) {
     let evidence = Arc::new(crate::evidence::RecordingSink::new());
 
-    let app = router(AppState {
+    let state = AppState {
         store: Arc::new(InMemoryJobStore::new()),
         approvals: Arc::new(crate::store::InMemoryApprovalStore::new()),
         admission: None,
@@ -110,9 +125,9 @@ fn app_with_policy(
         metrics: test_metrics(),
         heartbeat,
         worker_stale: Duration::from_secs(60),
-    });
+    };
 
-    (app, evidence)
+    (state, evidence)
 }
 
 fn post_job(token: Option<&str>) -> Request<Body> {
@@ -383,6 +398,38 @@ async fn a_repeated_cancellation_does_not_duplicate_evidence() {
 }
 
 #[tokio::test]
+async fn operational_endpoints_are_not_on_the_job_api_router() {
+    let (state, _) = state_with_sink();
+    let api = api_router(state.clone());
+    let ops = ops_router(state);
+
+    for path in ["/health", "/ready", "/metrics", "/dashboard"] {
+        let response = api
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("api response");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path} leaked");
+    }
+
+    let response = ops
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("ops response");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn approval_export_requires_an_approver_role() {
     let (app, _) = app_with_sink();
     let denied = app
@@ -399,6 +446,7 @@ async fn approval_export_requires_an_approver_role() {
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 
     let allowed = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/approvals/export?limit=10")
@@ -409,6 +457,40 @@ async fn approval_export_requires_an_approver_role() {
         .await
         .expect("allowed");
     assert_eq!(allowed.status(), StatusCode::OK);
+
+    let orphan_cursor = app
+        .oneshot(
+            Request::builder()
+                .uri("/approvals/export?after_id=00000000-0000-0000-0000-000000000001")
+                .header("authorization", "Bearer approver")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("orphan cursor");
+    assert_eq!(orphan_cursor.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_malformed_decision_body_uses_the_error_envelope() {
+    let (app, _) = app_with_sink();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/approvals/00000000-0000-0000-0000-000000000001/decision")
+                .header("authorization", "Bearer approver")
+                .body(Body::from("not json"))
+                .unwrap(),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 16_384)
+        .await
+        .expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(body["code"], "bad_request");
 }
 
 #[tokio::test]
@@ -932,6 +1014,37 @@ async fn an_idempotency_key_is_scoped_to_the_principal() {
     let second_body: serde_json::Value = serde_json::from_slice(&second_body).expect("json");
 
     assert_ne!(first_body["id"], second_body["id"]);
+}
+
+#[tokio::test]
+async fn a_job_is_not_readable_by_another_subject_in_the_same_tenant() {
+    let app = app();
+    let created = app
+        .clone()
+        .oneshot(post_job(Some("alpha")))
+        .await
+        .expect("response");
+    let body = to_bytes(created.into_body(), 16_384)
+        .await
+        .expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    let id = body["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    let other = app
+        .clone()
+        .oneshot(get_job("gamma", &id))
+        .await
+        .expect("other");
+    assert_eq!(other.status(), StatusCode::NOT_FOUND);
+
+    let approver = app
+        .oneshot(get_job("approver", &id))
+        .await
+        .expect("approver");
+    assert_eq!(approver.status(), StatusCode::OK);
 }
 
 #[tokio::test]

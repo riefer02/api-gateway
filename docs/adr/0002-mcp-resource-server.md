@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-18
-- **Deciders:** maintainer, client platform/security
+- **Deciders:** maintainer, platform/security review
 - **Related:** [MCP gateway analysis](../mcp-gateway.md), [threat model](../threat-model.md), [ADR 0001](0001-replicas-and-ci.md)
 
 > Implementation note (2026-11-18): the resource server, protected-resource

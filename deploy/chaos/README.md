@@ -1,7 +1,8 @@
 # Local chaos stack
 
 A self-contained local stack for the gateway, runtime, mock IdP, fault upstream,
-Prometheus, and an extra runtime replica.
+Prometheus, and an extra runtime replica. It composes on top of the root file and
+therefore needs the same `.env` as `docker compose up` (copy `.env.example` first).
 
 ```bash
 just chaos-up
@@ -15,7 +16,8 @@ Ports:
 | Service | Host port | Purpose |
 |---|---|---|
 | gateway | 8080 | data plane and `/agent` proxy |
-| runtime | 8081 | job/approval API and `/dashboard` |
+| runtime | 8081 | job/approval API |
+| runtime ops | 8082 | probes, metrics, and `/dashboard` |
 | runtime-expiry | 18083 | short-TTL approval/expiry test API |
 | mock IdP | 8099 | password tokens and RFC 8693 exchange |
 | fault upstream | 18080 | connector target and `/__chaos` control |

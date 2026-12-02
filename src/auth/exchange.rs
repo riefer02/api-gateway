@@ -41,6 +41,10 @@ pub(crate) struct TokenExchange {
     client_secret: SecretString,
     client_auth: ClientAuth,
     cache: Mutex<HashMap<CacheKey, CachedToken>>,
+    /// One lock per in-flight cache key, so a burst for the same user and
+    /// audience makes one request to the authorization server, not one per
+    /// caller.
+    flights: Mutex<HashMap<CacheKey, std::sync::Arc<Mutex<()>>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -77,6 +81,7 @@ impl TokenExchange {
             client_secret: config.client_secret.clone(),
             client_auth: config.client_auth,
             cache: Mutex::new(HashMap::new()),
+            flights: Mutex::new(HashMap::new()),
         })
     }
 
@@ -102,6 +107,25 @@ impl TokenExchange {
             return Ok(token);
         }
 
+        let flight = self.flight(&key).await;
+        let _guard = flight.lock().await;
+        // Another caller may have populated the cache while this one waited on
+        // the key lock.
+        if let Some(token) = self.cached(&key).await {
+            return Ok(token);
+        }
+
+        self.exchange_uncached(subject_token, audience, scope, key)
+            .await
+    }
+
+    async fn exchange_uncached(
+        &self,
+        subject_token: &str,
+        audience: &str,
+        scope: Option<&str>,
+        key: CacheKey,
+    ) -> Result<SecretString, ExchangeError> {
         let mut form = vec![
             (
                 "grant_type",
@@ -149,7 +173,18 @@ impl TokenExchange {
         }
 
         if !status.is_success() {
-            return Err(ExchangeError::Denied);
+            // A throttled or unavailable authorization server is not a verdict
+            // on the caller's token; surface it as a retryable outage.
+            return Err(
+                if status.is_server_error()
+                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                {
+                    ExchangeError::Unavailable
+                } else {
+                    ExchangeError::Denied
+                },
+            );
         }
 
         let body: ExchangeResponse = response
@@ -184,6 +219,21 @@ impl TokenExchange {
             .await;
 
         Ok(token)
+    }
+
+    async fn flight(&self, key: &CacheKey) -> std::sync::Arc<Mutex<()>> {
+        let mut flights = self.flights.lock().await;
+
+        if flights.len() >= MAX_CACHE_ENTRIES {
+            // Drop idle key locks; one held by a caller or waiter stays until
+            // it finishes.
+            flights.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+        }
+
+        flights
+            .entry(key.clone())
+            .or_insert_with(|| std::sync::Arc::new(Mutex::new(())))
+            .clone()
     }
 
     async fn cached(&self, key: &CacheKey) -> Option<SecretString> {
@@ -323,6 +373,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_cache_key_uses_one_flight_lock() {
+        let server = MockServer::start().await;
+        let exchange = exchange_for(&server).await;
+        let key = CacheKey {
+            tenant: "tenant".to_owned(),
+            subject: "user".to_owned(),
+            audience: "aud".to_owned(),
+            scope: None,
+            token_fingerprint: "fingerprint".to_owned(),
+        };
+
+        let first = exchange.flight(&key).await;
+        let second = exchange.flight(&key).await;
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+    }
+
+    #[tokio::test]
+    async fn the_flight_map_keeps_an_active_lock_at_its_cap() {
+        let server = MockServer::start().await;
+        let exchange = exchange_for(&server).await;
+        let active_key = CacheKey {
+            tenant: "active".to_owned(),
+            subject: "user".to_owned(),
+            audience: "aud".to_owned(),
+            scope: None,
+            token_fingerprint: "fingerprint".to_owned(),
+        };
+        let active = exchange.flight(&active_key).await;
+
+        let mut held = Vec::with_capacity(MAX_CACHE_ENTRIES - 1);
+        for index in 1..MAX_CACHE_ENTRIES {
+            let key = CacheKey {
+                tenant: format!("tenant-{index}"),
+                subject: "user".to_owned(),
+                audience: "aud".to_owned(),
+                scope: None,
+                token_fingerprint: "fingerprint".to_owned(),
+            };
+            held.push(exchange.flight(&key).await);
+        }
+        drop(held);
+
+        let fresh = CacheKey {
+            tenant: "fresh".to_owned(),
+            subject: "user".to_owned(),
+            audience: "aud".to_owned(),
+            scope: None,
+            token_fingerprint: "fingerprint".to_owned(),
+        };
+        let _ = exchange.flight(&fresh).await;
+
+        assert!(
+            exchange
+                .flights
+                .lock()
+                .await
+                .contains_key(&active_key),
+            "an active flight must survive an eviction pass"
+        );
+        drop(active);
+    }
+
+    #[tokio::test]
+    async fn the_flight_map_evicts_idle_locks_at_its_cap() {
+        let server = MockServer::start().await;
+        let exchange = exchange_for(&server).await;
+
+        let mut held = Vec::with_capacity(MAX_CACHE_ENTRIES);
+        for index in 0..MAX_CACHE_ENTRIES {
+            let key = CacheKey {
+                tenant: format!("tenant-{index}"),
+                subject: "user".to_owned(),
+                audience: "aud".to_owned(),
+                scope: None,
+                token_fingerprint: "fingerprint".to_owned(),
+            };
+            held.push(exchange.flight(&key).await);
+        }
+        // Release every caller so the entries are idle when the next key
+        // crosses the cap.
+        drop(held);
+
+        let fresh = CacheKey {
+            tenant: "fresh".to_owned(),
+            subject: "user".to_owned(),
+            audience: "aud".to_owned(),
+            scope: None,
+            token_fingerprint: "fingerprint".to_owned(),
+        };
+        let _ = exchange.flight(&fresh).await;
+
+        assert!(
+            exchange.flights.lock().await.len() <= MAX_CACHE_ENTRIES,
+            "an idle flight map must not grow past its cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_for_one_key_share_one_exchange() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(100))
+                    .set_body_json(serde_json::json!({
+                        "access_token": "upstream-token",
+                        "token_type": "Bearer",
+                        "expires_in": 300
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let exchange = std::sync::Arc::new(exchange_for(&server).await);
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let exchange = std::sync::Arc::clone(&exchange);
+            tasks.push(tokio::spawn(async move {
+                exchange
+                    .exchange("tenant", "user", "subject", "https://mcp", None)
+                    .await
+                    .map(|token| token.expose().to_owned())
+            }));
+        }
+
+        for task in tasks {
+            assert_eq!(
+                task.await
+                    .expect("task")
+                    .expect("exchange"),
+                "upstream-token"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn rejects_a_non_access_token_issued_type() {
         let server = MockServer::start().await;
 
@@ -426,6 +614,20 @@ mod tests {
 
         assert!(matches!(
             exchange_for(&unavailable)
+                .await
+                .exchange("tenant", "user", "token", "aud", None)
+                .await,
+            Err(ExchangeError::Unavailable)
+        ));
+
+        let throttled = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&throttled)
+            .await;
+
+        assert!(matches!(
+            exchange_for(&throttled)
                 .await
                 .exchange("tenant", "user", "token", "aud", None)
                 .await,

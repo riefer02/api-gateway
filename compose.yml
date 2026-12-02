@@ -75,7 +75,7 @@ services:
     environment:
       <<: *gateway-env
     ports:
-      - "127.0.0.1:${GATEWAY_B_PORT:-8081}:8080"
+      - "127.0.0.1:${GATEWAY_B_PORT:-18081}:8080"
       - "127.0.0.1:${GATEWAY_B_ADMIN_PORT:-9091}:9090"
 
   runtime-db-init:
@@ -93,22 +93,46 @@ services:
         -c 'CREATE DATABASE api_runtime' || true
     restart: "no"
 
+  # Development-only IdP so the runtime can pass readiness locally.
+  mock-idp:
+    build:
+      context: ./runtime
+      dockerfile: Dockerfile.mock-idp
+    restart: unless-stopped
+    environment:
+      APP_ENV: development
+      MOCK_IDP_ALLOW_REMOTE: "true"
+      MOCK_IDP_ISSUER: http://mock-idp:8099
+      MOCK_IDP_RUNTIME_AUDIENCE: runtime
+      MOCK_IDP_GATEWAY_AUDIENCE: http://gateway:8080/mcp
+      MOCK_IDP_SCOPE: "runtime:jobs data:read"
+      MOCK_IDP_ROLES: approver
+      MOCK_IDP_TENANT: acme
+      MOCK_IDP_CUSTOMER: customer-1
+    ports:
+      - "127.0.0.1:8099:8099"
+
   runtime:
     build:
       context: ./runtime
     restart: unless-stopped
+    # The runtime drain budget defaults to 25s.
+    stop_grace_period: 30s
     depends_on:
       runtime-db-init:
         condition: service_completed_successfully
+      mock-idp:
+        condition: service_started
     env_file:
       - .env
     environment:
       APP_ENV: ${APP_ENV:-development}
       RUNTIME_BIND: 0.0.0.0:8081
+      RUNTIME_OPS_BIND: 0.0.0.0:8082
       RUNTIME_DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/api_runtime
       RUNTIME_AUDIENCE: ${RUNTIME_AUDIENCE:-runtime}
-      RUNTIME_ISSUER: ${RUNTIME_ISSUER:-http://host.docker.internal:8099}
-      RUNTIME_JWKS_URL: ${RUNTIME_JWKS_URL:-http://host.docker.internal:8099/jwks}
+      RUNTIME_ISSUER: ${RUNTIME_ISSUER:-http://mock-idp:8099}
+      RUNTIME_JWKS_URL: ${RUNTIME_JWKS_URL:-http://mock-idp:8099/jwks}
       RUNTIME_APPROVER_ROLE: ${RUNTIME_APPROVER_ROLE:-approver}
       RUNTIME_APPROVAL_TYPES: ${RUNTIME_APPROVAL_TYPES:-}
       RUNTIME_ACTION_SCOPES: ${RUNTIME_ACTION_SCOPES:-}
@@ -117,6 +141,7 @@ services:
       - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:${RUNTIME_PORT:-8081}:8081"
+      - "127.0.0.1:${RUNTIME_OPS_PORT:-8082}:8082"
 
 volumes:
   postgres_data:

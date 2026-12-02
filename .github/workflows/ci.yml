@@ -95,6 +95,52 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-targets --locked
 
+  gateway-migrations:
+    name: gateway migrations
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: api_gateway
+          POSTGRES_USER: api_gateway
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U api_gateway -d api_gateway"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://api_gateway:ci-only-password@127.0.0.1:5432/api_gateway
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./scripts/check-gateway-migrations.sh
+
+  manifests:
+    name: manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install --disable-pip-version-check -r scripts/requirements-ci.txt
+      - name: Parse Kubernetes manifests
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import yaml
+          for path in sorted(Path("deploy/k8s").glob("*.yaml")):
+              list(yaml.safe_load_all(path.read_text()))
+              print(f"{path}: ok")
+          PY
+      - name: Validate Compose files
+        run: |
+          cp .env.example .env
+          docker compose -f compose.yml -f deploy/chaos/compose.yml config -q
+
   deny:
     name: deny
     runs-on: ubuntu-latest

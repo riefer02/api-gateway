@@ -99,7 +99,7 @@ schema version.
   "schema_version": 1,
   "event_id": "01J...",
   "occurred_at": "2026-12-01T15:04:05.123456Z",
-  "service": {"name": "api-runtime", "version": "0.2.0"},
+  "service": {"name": "api-runtime", "version": "0.2.1"},
   "environment": "production",
   "tenant_id": "tenant-a",
   "subject": "user-123",
@@ -192,9 +192,9 @@ must never be the only evidence that something did not happen.
   external anchor when the threat model includes a database writer.
 - Retention is a product decision per event class: admission, execution, and record access
   may have different legal and operational windows. Whole-run deletion is a retention
-  action and must be distinguishable from tampering. Approval records currently cascade
-  with job retention, so they need an independent retention or export before production
-  write tools.
+  action and must be distinguishable from tampering. Approval records have their own
+  retention window and an export endpoint, but no durable evidence writer; archive the
+  export before production write tools.
 - Reading audit should itself be audited; the current admin read path does not
   yet write an access event.
 
@@ -281,9 +281,10 @@ runtime events in
 - Reading audit is not itself audited yet.
 - Runtime evidence is written directly to stdout, not to durable storage; a
   crash between commit and emit loses that event.
-- Approval records live in the runtime database with append-only triggers but
-  cascade from job retention. They have no independent retention, export, or
-  evidence writer yet; write tools stay disabled until they do.
+- Approval records live in the runtime database with append-only triggers and a
+  configurable retention window, and `GET /approvals/export` can page them into an
+  append-only sink. They still lack a durable evidence writer, so write tools stay
+  disabled until one exists.
 
 ## Open questions
 

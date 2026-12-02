@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::auth::store::{ApiKeyStore, AuditIntent, KeyPage, KeySummary, NewApiKey, StoreError};
-use crate::auth::{AccountStatus, ApiKeyId, ClientId, Credential};
+use crate::auth::{AccountStatus, ApiKeyId, ClientId, Credential, SecretVerifier};
 
 /// Postgres channel used to tell every replica that a key was revoked.
 pub(crate) const REVOCATION_CHANNEL: &str = "api_key_revoked";
@@ -222,6 +222,22 @@ impl CachedApiKeyStore {
 
 #[async_trait::async_trait]
 impl ApiKeyStore for CachedApiKeyStore {
+    async fn upgrade_verifier(
+        &self,
+        key_id: &ApiKeyId,
+        verifier: SecretVerifier,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .upgrade_verifier(key_id, verifier)
+            .await?;
+        // A read that raced the upgrade must not put the old row back.
+        self.generation
+            .fetch_add(1, Ordering::AcqRel);
+        self.cache.invalidate(key_id);
+
+        Ok(())
+    }
+
     async fn find_by_key_id(&self, key_id: &ApiKeyId) -> Result<Option<Credential>, StoreError> {
         if self.tombstones.get(key_id).is_some() {
             metrics::counter!(crate::metric_names::AUTH_CACHE_TOTAL, "result" => "revoked")

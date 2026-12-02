@@ -542,7 +542,13 @@ impl JwksCache {
         }
 
         // An unknown `kid` usually means the issuer rotated keys. There is no
-        // cached key to serve, so this one has to wait; the cooldown bounds it.
+        // cached key to serve, so this one has to wait. If a fetch just ran and
+        // still does not have the key, report a retryable outage instead of
+        // telling the client its token is invalid.
+        if self.has_keys() && self.recently_attempted() {
+            return Err(OAuthError::Unavailable);
+        }
+
         self.refresh(true).await?;
 
         self.find(kid)
@@ -1196,6 +1202,35 @@ IBtZQ7lereVwJCPn4Be5FQ==
         assert!(matches!(
             oauth.authenticate(&token).await,
             Err(OAuthError::Invalid)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_key_during_the_refresh_cooldown_is_unavailable() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(JwkSet {
+                keys: vec![jwk("test-key")],
+            }))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let oauth = oauth(&server).await;
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("rotated-key".to_owned());
+        let token = encode(&header, &valid_claims(), &encoding()).unwrap();
+        assert!(matches!(
+            oauth.authenticate(&token).await,
+            Err(OAuthError::Invalid)
+        ));
+
+        header.kid = Some("another-key".to_owned());
+        let token = encode(&header, &valid_claims(), &encoding()).unwrap();
+        assert!(matches!(
+            oauth.authenticate(&token).await,
+            Err(OAuthError::Unavailable)
         ));
     }
 

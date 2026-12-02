@@ -194,7 +194,7 @@ pub(crate) async fn forward(
                 )
                 .increment(1);
 
-                let response = match into_gateway_response(response, options).await {
+                let mut response = match into_gateway_response(response, options).await {
                     Ok(response) => response,
                     Err(error) => {
                         // Response-too-large and unparseable policy responses
@@ -203,6 +203,7 @@ pub(crate) async fn forward(
                         return Err(error);
                     }
                 };
+                rewrite_location(&mut response, route);
 
                 return Ok(guard_breaker(response, breaker));
             }
@@ -221,8 +222,15 @@ pub(crate) async fn forward(
                 }
 
                 breaker.record_failure();
+                let error = upstream_error(error);
+                metrics::counter!(
+                    crate::metric_names::UPSTREAM_REQUESTS_TOTAL,
+                    "upstream" => upstream_id.to_owned(),
+                    "status" => error.status().as_u16().to_string(),
+                )
+                .increment(1);
 
-                return Err(upstream_error(error));
+                return Err(error);
             }
             Err(_) => {
                 if attempt < retry.max_attempts && replayable && retry.try_retry(upstream_id) {
@@ -238,6 +246,12 @@ pub(crate) async fn forward(
                     upstream = upstream_id,
                     "upstream did not return headers in time"
                 );
+                metrics::counter!(
+                    crate::metric_names::UPSTREAM_REQUESTS_TOTAL,
+                    "upstream" => upstream_id.to_owned(),
+                    "status" => "504",
+                )
+                .increment(1);
 
                 return Err(AppError::UpstreamTimeout);
             }
@@ -707,6 +721,67 @@ where
             Poll::Pending => Poll::Pending,
         }
     }
+}
+
+/// Rewrite an upstream's absolute-path `Location`/`Content-Location` back into
+/// the client-facing mount. An upstream behind `/agent` returns `/jobs/1`; a
+/// client must follow `/agent/jobs/1`, not the gateway's own 404.
+fn rewrite_location(response: &mut Response, route: &CompiledRoute) {
+    for name in [header::LOCATION, header::CONTENT_LOCATION] {
+        let Some(value) = response
+            .headers()
+            .get(&name)
+            .and_then(|value| value.to_str().ok())
+        else {
+            continue;
+        };
+        let Some(rewritten) =
+            client_location(value, &route.path_prefix, route.rewrite_prefix.as_deref())
+        else {
+            continue;
+        };
+        if let Ok(rewritten) = HeaderValue::from_str(&rewritten) {
+            response
+                .headers_mut()
+                .insert(name, rewritten);
+        }
+    }
+}
+
+/// Returns the client-facing path for an upstream absolute-path reference, or
+/// `None` when the value is not a same-origin path we can map.
+fn client_location(value: &str, prefix: &str, rewrite: Option<&str>) -> Option<String> {
+    if !value.starts_with('/') || value.starts_with("//") {
+        return None;
+    }
+    // A query or fragment is part of the reference; only the path is mapped.
+    let split = value
+        .find(['?', '#'])
+        .unwrap_or(value.len());
+    let (path, suffix) = value.split_at(split);
+
+    let mapped = match rewrite {
+        Some(rewrite) => {
+            let rewrite = rewrite.trim_end_matches('/');
+            let rest = path.strip_prefix(rewrite)?;
+            join_prefix(prefix, rest)
+        }
+        None if path == prefix
+            || path.starts_with(&format!("{}/", prefix.trim_end_matches('/'))) =>
+        {
+            path.to_owned()
+        }
+        None => join_prefix(prefix, path),
+    };
+
+    Some(format!("{mapped}{suffix}"))
+}
+
+fn join_prefix(prefix: &str, path: &str) -> String {
+    if prefix == "/" || prefix.is_empty() {
+        return path.to_owned();
+    }
+    format!("{}{}", prefix.trim_end_matches('/'), path)
 }
 
 fn inbound_headers(headers: &HeaderMap) -> HeaderMap {
@@ -1453,5 +1528,34 @@ mod property_tests {
             );
             prop_assert_eq!(headers.get("x-keep-me").and_then(|v| v.to_str().ok()), Some("yes"));
         }
+    }
+
+    #[test]
+    fn a_proxied_location_is_rewritten_under_the_mount() {
+        assert_eq!(
+            client_location("/jobs/1", "/agent", None).as_deref(),
+            Some("/agent/jobs/1")
+        );
+        assert_eq!(
+            client_location("/jobs/1?wait=1#top", "/agent", None).as_deref(),
+            Some("/agent/jobs/1?wait=1#top")
+        );
+        assert_eq!(
+            client_location("/agent/jobs/1", "/agent", None).as_deref(),
+            Some("/agent/jobs/1")
+        );
+        assert_eq!(
+            client_location("/v1/jobs/1", "/agent", Some("/v1")).as_deref(),
+            Some("/agent/jobs/1")
+        );
+        assert_eq!(
+            client_location("https://idp.example/jobs/1", "/agent", None),
+            None
+        );
+        assert_eq!(client_location("//evil.example/x", "/agent", None), None);
+        assert_eq!(
+            client_location("/jobs/1", "/", None).as_deref(),
+            Some("/jobs/1")
+        );
     }
 }

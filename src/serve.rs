@@ -239,12 +239,16 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
 
     log_startup(config, &routes);
 
+    // Reserve part of the shutdown budget for the audit writers before the
+    // HTTP drain can spend all of it on long-lived streams.
+    let (http_drain, _) = shutdown_budgets(config.server.shutdown_drain);
+
     let outcome = run_server(
         listener,
         app,
         config.server.header_read_timeout,
         config.server.max_connections,
-        config.server.shutdown_drain,
+        http_drain,
         wait_for_shutdown_signal(),
     )
     .await;
@@ -455,6 +459,15 @@ async fn seed_development_key(
     Ok(())
 }
 
+/// Split the single shutdown budget so the HTTP drain cannot spend the time the
+/// audit writers need. Returns `(connections, audit reserve)`.
+fn shutdown_budgets(budget: std::time::Duration) -> (std::time::Duration, std::time::Duration) {
+    let reserve = (budget / 5)
+        .max(std::time::Duration::from_secs(1))
+        .min(budget);
+    (budget.saturating_sub(reserve), reserve)
+}
+
 /// Serves one listener with a bounded connection count, a header-read timeout,
 /// and graceful drain. Returns the instant `shutdown` resolved, after every
 /// connection has finished or the drain budget expires.
@@ -624,6 +637,17 @@ fn stale_after(config: &Config) -> std::time::Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shutdown_budget_reserves_time_for_audit() {
+        let (http, audit) = shutdown_budgets(std::time::Duration::from_secs(25));
+        assert_eq!(audit, std::time::Duration::from_secs(5));
+        assert_eq!(http, std::time::Duration::from_secs(20));
+
+        let (http, audit) = shutdown_budgets(std::time::Duration::from_millis(500));
+        assert_eq!(audit, std::time::Duration::from_millis(500));
+        assert!(http.is_zero());
+    }
 
     #[test]
     fn the_staleness_window_covers_the_credential_cache() {

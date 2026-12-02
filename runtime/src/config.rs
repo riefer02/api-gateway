@@ -69,6 +69,9 @@ impl std::fmt::Debug for ConnectorConfig {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: SocketAddr,
+    /// Separate listener for `/health`, `/ready`, `/metrics`, and the
+    /// dashboard. `None` keeps the single-listener layout for local runs.
+    pub ops_bind: Option<SocketAddr>,
     pub database_url: DatabaseUrl,
     pub runtime_audience: String,
     pub issuer: String,
@@ -147,6 +150,16 @@ impl Config {
             .unwrap_or_else(|| "127.0.0.1:8081".to_owned())
             .parse()
             .map_err(|_| ConfigError::Invalid("RUNTIME_BIND"))?;
+        let ops_bind = get("RUNTIME_OPS_BIND")
+            .map(|value| {
+                value
+                    .parse()
+                    .map_err(|_| ConfigError::Invalid("RUNTIME_OPS_BIND"))
+            })
+            .transpose()?;
+        if ops_bind == Some(bind) {
+            return Err(ConfigError::Invalid("RUNTIME_OPS_BIND"));
+        }
 
         let runtime_audience = required(&get, "RUNTIME_AUDIENCE")?;
         let issuer = required(&get, "RUNTIME_ISSUER")?;
@@ -309,6 +322,7 @@ impl Config {
 
         Ok(Self {
             bind,
+            ops_bind,
             database_url: DatabaseUrl(database_url),
             runtime_audience,
             issuer,

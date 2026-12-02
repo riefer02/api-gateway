@@ -170,8 +170,11 @@ break too. It does not detect a writer with database write access who
 recomputes the suffix, and it cannot distinguish whole-run retention from
 deletion of a whole run. `run_tools` is policy state rather than evidence; the
 table itself is not chained, but verification reconstructs its membership and
-first `seq` from the ledger rows and reports a mismatch. Export the ledger to an
-append-only sink if the threat includes a database writer.
+first `seq` from the ledger rows and reports a mismatch. New rows use hash material
+version 2, which includes the run key's `principal`, so relocating a run to another
+principal breaks the chain. Rows written before the upgrade remain version 1 and verify
+under their original material. Export the ledger to an append-only sink if the threat
+includes a database writer.
 
 Whole-run retention is deliberate: a partial prune would leave a chain that
 cannot be verified from its start. The price is that the oldest runs disappear

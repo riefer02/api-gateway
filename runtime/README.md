@@ -56,7 +56,8 @@ this database.
 | Variable | Default | Notes |
 |---|---|---|
 | `RUNTIME_DATABASE_URL` | required | The runtime database; must be `postgres://` or `postgresql://`. There is no fallback to the gateway's `DATABASE_URL`. |
-| `RUNTIME_BIND` | `127.0.0.1:8081` | HTTP listener |
+| `RUNTIME_BIND` | `127.0.0.1:8081` | Job/approval API listener |
+| `RUNTIME_OPS_BIND` | unset | Separate listener for `/health`, `/ready`, `/metrics`, and `/dashboard`; keep it off the API prefix |
 | `RUNTIME_AUDIENCE` | required | Audience the access token must carry |
 | `RUNTIME_ISSUER` | required | Expected `iss` |
 | `RUNTIME_JWKS_URL` | required | `https://` or `http://` JWKS endpoint |
@@ -118,20 +119,22 @@ lease before running the connector, records an append-only outcome, and emits
 default.
 
 Expiry, revocation, and outcomes are append-only events. An approver can revoke a
-request; a waiting or queued job fails with `approval_revoked`. An expiry sweep fails
-`awaiting_approval` jobs whose request expired. `RUNTIME_APPROVAL_RETENTION_DAYS`
+request; a waiting or queued job fails with `approval_revoked`. Revoking a request whose
+job is already running records the event but returns `409` and cannot stop the
+connector. An expiry sweep fails `awaiting_approval` jobs whose request expired; a
+consume that finds an approved request expired records `expired` and fails the job with
+`approval_expired`. `RUNTIME_APPROVAL_RETENTION_DAYS`
 keeps approval rows after the job would otherwise be pruned.
 
-`GET /approvals/export` returns approval history oldest first with a bounded page
-and a `before` cursor. It is an export path, not a retention substitute; send it to
-an append-only sink for a longer audit policy.
+`GET /approvals/export` returns approval history oldest first with a bounded page and an
+`after`/`after_id` cursor pair. It is an export path, not a retention substitute; send
+it to an append-only sink for a longer audit policy.
 
-`GET /dashboard` serves a dependency-free console over the same JSON endpoints. It
-prompts for a bearer token and keeps it only in page memory; it is a read model plus
-the decision/revoke actions, not a second source of truth. With gateway token
-exchange configured, `just runtime-route` proxies `/agent/*` to this listener; the
-dashboard is then at `/agent/dashboard` and uses the gateway token, which the route
-exchanges for the runtime audience.
+`GET /dashboard` on the operations listener serves a dependency-free console over the
+same JSON endpoints. It prompts for a bearer token and keeps it only in page memory; it
+is a read model plus the decision/revoke actions, not a second source of truth. With
+`RUNTIME_OPS_BIND` set, `just runtime-route` proxies only the job API under `/agent`;
+the dashboard stays on the private operations port and never crosses the gateway.
 
 Per-item manifest decisions are available at
 `POST /approvals/{id}/items/{actionId}/decision`; the request decision remains the
@@ -236,7 +239,8 @@ connector. The provider survey behind that decision is in
 ## Telemetry and lifecycle
 
 - `/health` is liveness; `/ready` checks the store, the worker heartbeat, and
-  that a JWKS key set has loaded; `/metrics` is Prometheus.
+  that a JWKS key set has loaded; `/metrics` is Prometheus. With
+  `RUNTIME_OPS_BIND` set, these and `/dashboard` are served only on that listener.
 - Metric names live in `src/metric_names.rs` with the `runtime_` prefix.
 - Evidence is one raw JSON envelope per stdout line; `RUST_LOG` cannot silence
   it. When `OTEL_EXPORTER_OTLP_ENDPOINT` is set, the runtime also exports a

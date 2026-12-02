@@ -154,7 +154,7 @@ audience TEXT,                 -- RFC 8693 audience
 exchange_scope TEXT,
 
 -- routes
-tenant_id TEXT REFERENCES tenants(id) ON DELETE CASCADE,
+tenant_id TEXT REFERENCES tenants(id) ON DELETE RESTRICT,
 request_timeout_ms INTEGER,
 max_response_bytes BIGINT,
 tool_policy JSONB NOT NULL DEFAULT '{"mode":"off","roles":{}}',
@@ -399,20 +399,20 @@ These are the integration failures that actually block a connector:
   `https://chatgpt.com/connector_platform_oauth_redirect`, and grant `email`
   and `offline_access` or the token request fails with `invalid_scope`.
 
-## 11. Questions to settle with the client
+## 11. Deployment-readiness questions
 
-1. Which assistants and plan tiers? Is a legacy custom GPT still in use before the
-   December 2026 retirement?
+1. Which MCP clients and versions must work, and do they support the advertised
+   authorization metadata?
 2. Which IdP, and does it support PKCE metadata, CIMD/DCR, resource indicators, and
    token exchange?
 3. Which data sources, and do they offer per-user OAuth or only a service account?
 4. Read-only or write tools? Which actions need approval?
 5. Compliance: SOC 2, HIPAA, GDPR, residency, retention, SIEM export.
-6. How many users, peak concurrency, tool calls per day, largest expected response?
-7. Who administers tools, and what does "install" mean to them?
+6. Expected users, peak concurrency, tool calls per day, and largest response.
+7. Who administers tools, and what does "install" mean operationally?
 8. Existing gateway, zero-trust proxy, or egress controls to fit behind.
-9. Is the MCP server ours, theirs, or a vendor's? Who owns row-level authz?
-10. Success criteria and pilot group; what would make them turn it off?
+9. Is the MCP server operated here or by a vendor? Who owns row-level authorization?
+10. What is the rollback criterion if the deployment must be withdrawn?
 
 ---
 

@@ -24,7 +24,7 @@ api-gateway/
 ├── runtime/                # api-runtime binary, separate deployable
 │   ├── migrations/         # runtime database only
 │   └── src/
-│       ├── api.rs          # job API; the gateway does not proxy it yet
+│       ├── api.rs          # job API; also reachable through a configured /agent route
 │       ├── auth.rs         # TokenValidator trait + honest placeholders
 │       ├── config.rs       # every setting, validated and tested
 │       ├── engine.rs       # Connector trait + executor
@@ -51,8 +51,9 @@ The first slice uses a Postgres-backed state machine, not Temporal or Restate.
 - Transitions use compare-and-swap (`AND state = $current`) so a concurrent
   writer loses rather than overwrites.
 - A claim is a lease (`claimed_by`, `lease_expires_at`). `requeue_expired`
-  returns abandoned jobs to the queue; the execution timeout is validated below
-  the lease so a hung connector fails before another worker can claim the job.
+  returns abandoned jobs to the queue. The worker renews the lease while a
+  connector runs, so the execution timeout may exceed the lease; a crash is
+  recovered after lease expiry, and fencing rejects the stale writer.
 - Admission is idempotent when the caller supplies `Idempotency-Key`: the same
   key and canonical request hash returns the original job; a different request
   is `409`. The key is scoped to `(tenant, subject)`, not the tenant alone, so
@@ -80,10 +81,10 @@ before.
 ### Job API
 
 `POST /jobs`, `GET /jobs/{id}`, `DELETE /jobs/{id}`, and `GET /health`. The
-runtime validates the token itself and scopes every read by `tenant_id`. The API is
-currently exposed on the runtime's own listener and called directly; the gateway does
-not proxy these routes yet, and when it does it will not interpret the state machine or
-the payload. The wire contract is
+runtime validates the token itself and scopes every read by `tenant_id` and job
+subject (approvers may read across the tenant). The API is exposed on the runtime's own
+listener and may be proxied by the gateway as a configured `/agent` upstream route; the
+gateway does not interpret the state machine or the payload. The wire contract is
 [`schemas/job-api.v1.yaml`](../../schemas/job-api.v1.yaml).
 
 ## Consequences

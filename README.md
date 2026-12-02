@@ -20,7 +20,7 @@ and adapted — see [Using this as a template](#using-this-as-a-template).
 
 ## Status
 
-Deployed and operating as a reference implementation. The gateway data plane and control
+A reference implementation, not a hosted service. The gateway data plane and control
 plane are complete: API-key and OAuth 2.1 resource-server authentication with a
 bounded-staleness credential cache, a Postgres-backed route table with live reload, a
 streaming proxy with strict header hygiene, MCP tool policy with argument validation,
@@ -84,7 +84,7 @@ The fastest path is the container stack:
 
 ```bash
 cp .env.example .env          # set a local Postgres password
-docker compose up -d --build  # gateway + Postgres
+docker compose up -d --build  # gateway, runtime, mock IdP, Postgres, and the runtime DB
 ```
 
 Or run the binary against a local database:
@@ -177,13 +177,12 @@ gateway can proxy it as a configured `/agent` upstream route with OAuth exchange
 does not interpret job state. First-class gateway admission and a runtime-audience token
 grant remain the planned boundary in ADR 0008.
 
-`docker compose up -d --build` starts Postgres, the gateway, and the runtime; the
-runtime creates its own `api_runtime` database and serves the approval console at
-`http://127.0.0.1:8081/dashboard` (port overridable with `RUNTIME_PORT`). Kubernetes
-manifests for both services live in `deploy/k8s/`. With OAuth token exchange
-configured, `just runtime-route` puts the runtime behind `/agent` on the gateway,
-including the dashboard at `/agent/dashboard`; callers use the runtime API directly
-otherwise. `just smoke-runtime-proxy` exercises that path against the mock IdP.
+`docker compose up -d --build` starts Postgres, the gateway, the runtime, and a
+development IdP; the runtime creates its own `api_runtime` database. The job API listens
+on `8081` (`RUNTIME_PORT`); probes, metrics, and the approval console listen on `8082`
+(`RUNTIME_OPS_PORT`), separately. Kubernetes manifests for both services live in
+`deploy/k8s/`. With OAuth token exchange configured, `just runtime-route` puts the job
+API behind `/agent` on the gateway; operational endpoints stay off that prefix. `just smoke-runtime-proxy` exercises that path against the mock IdP.
 [`docs/chaos.md`](docs/chaos.md) and `just chaos-up` start the local multi-service
 fault stack.
 
@@ -605,7 +604,7 @@ The image is a multi-stage distroless build running as non-root:
 
 ```bash
 just docker          # build
-just up              # compose stack (gateway + Postgres)
+just up              # compose stack (gateway, runtime, Postgres)
 ```
 
 `stop_grace_period` is 30 s against a 25 s drain budget. The image ships a `HEALTHCHECK`
@@ -647,7 +646,7 @@ rather than growing with the history of the control plane.
 Prove the interesting half locally, with no cluster:
 
 ```bash
-just replicas        # two containers, one database
+just replicas        # two gateway containers, one database
 ```
 
 This is intentionally not part of CI — see
@@ -824,9 +823,10 @@ api-gateway admin route put mcp \
   deliberate seam, not a silent fallback.
 - A static upstream credential store. Token exchange is the supported path; a
   service credential is a documented residual risk, not a default.
-- Drift alerts for a pinned schema, and a real write connector (admission, decisions,
-  per-item decisions, revocation, expiry, outcomes, dashboard, retention, and the
-  checkpoint are wired; see ADR 0012).
+- Drift alerts for a pinned schema.
+- A real write connector. The approval lifecycle (admission, decisions, per-item
+  decisions, revocation, expiry, outcomes, dashboard, retention, and the checkpoint) is
+  wired; the write connector itself is not (ADR 0012).
 - DLP/PII inspection of tool output.
 - Virtual MCP aggregation across multiple upstream servers.
 - Multi-tenant admin and shared deployments. v1 is one organization per deployment.
@@ -866,6 +866,7 @@ direction.
 | `just test` | Gateway tests; Postgres tests run only when `DATABASE_URL` is set |
 | `just test-db` | Gateway tests with Postgres enforced; loads `.env` and fails when `DATABASE_URL` is missing |
 | `just test-db-runtime` | Runtime tests against `RUNTIME_DATABASE_URL`; the explicit database run the fast gate skips |
+| `just test-migrations` | Applies, reverses, and re-applies every gateway migration in a throwaway schema |
 | `just test-migrations-runtime` | Applies, reverses, and re-applies every runtime migration in a throwaway schema |
 | `just mock-idp` | Development-only IdP: discovery, JWKS, user tokens, and RFC 8693 exchange (no scope ceiling or audience grant; never deploy) |
 | `just evidence-demo` | Joins the gateway/runtime example from `schemas/evidence-event.v1.example.jsonl` |

@@ -46,7 +46,8 @@ Each one asserts a behaviour and prints the numbers it measured.
 
 - **The N × rate limit is real.** `just cluster-limit` sends one tenant's
   requests through the balancer with a 6/minute limit and three replicas, and
-  shows more than 6 accepted. With `STICKY=true` the same run shows 6. That is
+  shows more than 6 accepted. With `STICKY=true` the same run allows 5 (the
+  warm-up consumes one of the 6 tokens). That is
   the whole argument for sticky routing, measured rather than asserted.
 - **Failover.** `docker compose … kill gateway` removes a replica; Traefik
   stops routing to it and the remaining ones serve. Nothing in the gateway

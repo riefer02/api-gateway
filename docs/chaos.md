@@ -34,7 +34,7 @@ just alerts-check
 
 - **Recovery is lease-bound, but execution is renewed.** A live worker renews
   its lease while the connector runs, so the lease can be much shorter than the
-  job timeout. The chaos stack uses a 30-second lease to make crash recovery
+  job timeout. The chaos stack uses a 5-second lease to make crash recovery
   testable. Tune `RUNTIME_JOB_LEASE_MS` to the recovery SLO; the default is 60
   seconds. The smoke suite also runs a connector longer than its lease and
   asserts no duplicate effect.

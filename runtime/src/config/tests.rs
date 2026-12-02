@@ -24,6 +24,7 @@ fn base() -> Vec<(&'static str, &'static str)> {
 fn a_minimal_configuration_is_accepted() {
     let config = Config::from_source(source(&base())).expect("config");
     assert_eq!(config.bind.port(), 8081);
+    assert_eq!(config.ops_bind, None);
     assert_eq!(config.runtime_audience, "runtime");
     assert_eq!(config.environment, "development");
     assert!(config.connector.is_none());
@@ -60,6 +61,27 @@ fn a_minimal_configuration_is_accepted() {
     assert_eq!(config.worker_stale, Duration::from_secs(600));
     assert_eq!(config.otlp_endpoint, None);
     assert!(!config.worker_id.is_empty());
+}
+
+#[test]
+fn the_ops_listener_must_differ_from_the_api_listener() {
+    let mut values = base();
+    values.push(("RUNTIME_OPS_BIND", "0.0.0.0:8082"));
+    let config = Config::from_source(source(&values)).expect("config");
+    assert_eq!(
+        config
+            .ops_bind
+            .expect("ops bind")
+            .port(),
+        8082
+    );
+
+    let mut same = base();
+    same.push(("RUNTIME_OPS_BIND", "127.0.0.1:8081"));
+    assert_eq!(
+        Config::from_source(source(&same)).unwrap_err(),
+        ConfigError::Invalid("RUNTIME_OPS_BIND")
+    );
 }
 
 #[test]

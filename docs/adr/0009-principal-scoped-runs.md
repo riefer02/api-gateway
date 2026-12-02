@@ -39,13 +39,14 @@ Rows written before the migration are grouped under the sentinel principal
 one principal after the fact. The migration drops the column default after
 backfill, so a forgotten bind fails instead of silently inheriting the sentinel.
 
-## The principal is a key dimension, not hash material
+## The principal is now hash material (version 2)
 
-`chain_hash` is unchanged. Adding `principal` to the canonical material would
-invalidate every existing chain, and the chain is already unkeyed and does not
-claim to resist a database writer (ADR 0007). The principal scopes the chain
-and is stored on every row; binding it cryptographically is a later change, not
-a migration side effect.
+The original decision kept `chain_hash` unchanged: adding `principal` to the
+canonical material would invalidate every retained chain. The follow-up adds a
+per-row `hash_version` instead: rows written from that migration onward use
+version 2, which includes `principal`; earlier rows stay version 1 and verify
+under their original material. A writer that relocates a whole run to another
+principal therefore breaks the chain without a re-genesis.
 
 ## Consequences
 
@@ -71,12 +72,11 @@ a migration side effect.
 | **`(tenant, subject, run)`** | API keys have no subject; the client id is the real principal for them |
 | **Server-minted internal run key** | Smaller change to scope by principal; minting a new id changes the public correlation story |
 | **Reject a run id owned by another principal** | Separate namespaces are the intended semantics; rejection makes a legitimate retry harder without adding safety |
-| **Include principal in the hash material now** | Breaks every retained chain; a controlled re-genesis is a different decision |
+| **Include principal in the hash material without a version** | Breaks every retained chain; version 2 (`hash_version`) avoids the re-genesis |
 
 ## Revisit when
 
 - A retained chain must prove which principal wrote it without trusting the
-  database; then add the principal to the material with an explicit chain
-  version and a re-genesis plan.
+  database; version 2 now binds it, and version 1 rows remain read-only history.
 - Run ids become server-issued; the principal dimension can then be advisory
   rather than load-bearing.

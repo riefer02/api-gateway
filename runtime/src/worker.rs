@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     contract::JobEvidence,
-    domain::{ActionIntent, Actor, Decision, Job, JobState, Transition},
+    domain::{ActionIntent, Actor, Decision, Job, JobError, JobState, Transition},
     engine::{ConnectorError, ConnectorOutcome, Engine, PlannedAction},
     evidence::EvidenceSink,
     metric_names,
@@ -87,9 +87,8 @@ pub async fn process_one(
     evidence: &dyn EvidenceSink,
     config: &WorkerConfig,
 ) -> Result<bool, StoreError> {
-    let lease_expires_at = lease_deadline(config.lease);
     let Some(mut job) = store
-        .claim_next(&config.id, lease_expires_at)
+        .claim_next(&config.id, config.lease)
         .await?
     else {
         return Ok(false);
@@ -101,6 +100,11 @@ pub async fn process_one(
     };
     let started = std::time::Instant::now();
     metrics::counter!(metric_names::JOBS_CLAIMED_TOTAL).increment(1);
+
+    let mut renewal = tokio::time::interval(renewal_interval(config.lease));
+    renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the interval's immediate first tick.
+    renewal.tick().await;
 
     if job.attempts > config.max_attempts {
         finish(
@@ -124,26 +128,72 @@ pub async fn process_one(
         return Ok(true);
     }
 
-    let approval_use = match consume_approval(approvals, evidence, config, &job, &claim).await {
+    let approval_use = match drive_with_renewal(
+        store,
+        &job,
+        &claim,
+        config,
+        &mut renewal,
+        consume_approval(approvals, evidence, config, &job, &claim),
+    )
+    .await?
+    {
         Ok(used) => used,
         Err(ApprovalStoreError::LeaseLost) => {
             tracing::debug!(job_id = %job.id, "claim was lost before approval consumption");
             return Ok(true);
         }
+        Err(error) if approval_error_is_transient(&error) => {
+            tracing::warn!(job_id = %job.id, "approval store unavailable; retrying the job");
+            retry_claimed(
+                store,
+                evidence,
+                config,
+                &job,
+                &claim,
+                "approval_store_unavailable",
+                "approval store unavailable",
+            )
+            .await?;
+            return Ok(true);
+        }
         Err(error) => {
             tracing::warn!(%error, job_id = %job.id, "approval could not be consumed");
+            let code = if matches!(
+                error,
+                ApprovalStoreError::Approval(crate::domain::ApprovalError::Expired)
+            ) {
+                "approval_expired"
+            } else {
+                "approval_not_consumed"
+            };
             finish(
                 store,
                 evidence,
                 config,
                 &job,
                 &claim,
-                Transition::failed("approval_not_consumed", error.to_string()),
+                Transition::failed(code, error.to_string()),
             )
             .await?;
             return Ok(true);
         }
     };
+
+    // Consumption can involve many rows and transactions. Re-assert ownership
+    // immediately before the connector runs, so a consumption that outlived
+    // the lease cannot execute under a claim another replica already took.
+    match store
+        .renew_claimed(&job.tenant_id, job.id, config.lease, &claim)
+        .await
+    {
+        Ok(()) => {}
+        Err(StoreError::LeaseLost) => {
+            tracing::debug!(job_id = %job.id, "claim was lost after approval consumption");
+            return Ok(true);
+        }
+        Err(error) => return Err(error),
+    }
     let approved_actions: Vec<ActionIntent> = approval_use
         .iter()
         .map(|used| used.action.clone())
@@ -161,15 +211,11 @@ pub async fn process_one(
     // `Progress`; the worker persists it and calls the connector again under
     // the same claim, bounded by the job timeout.
     let deadline = started + config.timeout;
-    let mut renewal = tokio::time::interval(renewal_interval(config.lease));
-    renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Consume the interval's immediate first tick.
-    renewal.tick().await;
-
+    let outcome_won;
     let (succeeded, error_code) = 'execution: loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            finish(
+            outcome_won = finish(
                 store,
                 evidence,
                 config,
@@ -197,7 +243,7 @@ pub async fn process_one(
                 result = &mut execution_future => break result,
                 _ = renewal.tick() => {
                     match store
-                        .renew_claimed(&job.tenant_id, job.id, lease_deadline(config.lease), &claim)
+                        .renew_claimed(&job.tenant_id, job.id, config.lease, &claim)
                         .await
                     {
                         Ok(()) => {}
@@ -217,7 +263,7 @@ pub async fn process_one(
 
         match execution {
             Ok(Ok(Ok(ConnectorOutcome::Completed(outcome)))) => {
-                finish(
+                outcome_won = finish(
                     store,
                     evidence,
                     config,
@@ -249,7 +295,7 @@ pub async fn process_one(
             }
             Ok(Ok(Ok(ConnectorOutcome::NeedsApproval(plan)))) => {
                 if !approved_actions.is_empty() {
-                    finish(
+                    outcome_won = finish(
                         store,
                         evidence,
                         config,
@@ -270,7 +316,7 @@ pub async fn process_one(
                             return Ok(true);
                         }
                         Err(error) => {
-                            finish(
+                            outcome_won = finish(
                                 store,
                                 evidence,
                                 config,
@@ -285,35 +331,21 @@ pub async fn process_one(
                 }
             }
             Ok(Ok(Err(ConnectorError::Transient(error)))) => {
-                match store
-                    .retry_claimed(
-                        &job.tenant_id,
-                        job.id,
-                        retry_delay(job.attempts),
-                        crate::domain::JobError {
-                            code: "connector_transient".to_owned(),
-                            message: error.to_string(),
-                        },
-                        &claim,
-                    )
-                    .await
-                {
-                    Ok(retried) => {
-                        evidence.emit(&JobEvidence::for_job(
-                            "runtime.job.retry",
-                            &config.environment,
-                            &retried,
-                            "retrying",
-                        ));
-                        metrics::counter!(metric_names::JOBS_RETRIED_TOTAL).increment(1);
-                        break 'execution (false, Some("connector_transient".to_owned()));
-                    }
-                    Err(StoreError::LeaseLost) => return Ok(true),
-                    Err(error) => return Err(error),
-                }
+                let message = error.to_string();
+                outcome_won = retry_claimed(
+                    store,
+                    evidence,
+                    config,
+                    &job,
+                    &claim,
+                    "connector_transient",
+                    &message,
+                )
+                .await?;
+                break 'execution (false, Some("connector_transient".to_owned()));
             }
             Ok(Ok(Err(ConnectorError::Failed(error)))) => {
-                finish(
+                outcome_won = finish(
                     store,
                     evidence,
                     config,
@@ -325,7 +357,7 @@ pub async fn process_one(
                 break 'execution (false, Some("connector_failed".to_owned()));
             }
             Ok(Err(_)) => {
-                finish(
+                outcome_won = finish(
                     store,
                     evidence,
                     config,
@@ -340,7 +372,7 @@ pub async fn process_one(
                 break 'execution (false, Some("timeout".to_owned()));
             }
             Err(_) => {
-                finish(
+                outcome_won = finish(
                     store,
                     evidence,
                     config,
@@ -355,6 +387,9 @@ pub async fn process_one(
     };
 
     for used in &approval_use {
+        if !outcome_won {
+            break;
+        }
         record_outcome(
             approvals,
             evidence,
@@ -533,6 +568,74 @@ fn retry_delay(attempts: u32) -> Duration {
     Duration::from_secs(base + jitter)
 }
 
+/// An approval-store outage is infrastructure, not a policy decision. It must
+/// requeue the job rather than permanently failing an already-approved action.
+fn approval_error_is_transient(error: &ApprovalStoreError) -> bool {
+    matches!(error, ApprovalStoreError::Store(_))
+}
+
+/// Drives `future` while renewing the claim. If the lease is lost the future
+/// is dropped and `LeaseLost` is returned, so the connector cannot keep running
+/// under a claim another replica now owns.
+async fn drive_with_renewal<T>(
+    store: &dyn JobStore,
+    job: &Job,
+    claim: &Claim,
+    config: &WorkerConfig,
+    renewal: &mut tokio::time::Interval,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, StoreError> {
+    let mut future = Box::pin(future);
+    loop {
+        tokio::select! {
+            value = &mut future => return Ok(value),
+            _ = renewal.tick() => {
+                store
+                    .renew_claimed(&job.tenant_id, job.id, config.lease, claim)
+                    .await?;
+            }
+        }
+    }
+}
+
+/// Returns a claimed job to the queue with a bounded backoff. A lost claim is
+/// silent: another worker owns the outcome.
+async fn retry_claimed(
+    store: &dyn JobStore,
+    evidence: &dyn EvidenceSink,
+    config: &WorkerConfig,
+    job: &Job,
+    claim: &Claim,
+    code: &str,
+    message: &str,
+) -> Result<bool, StoreError> {
+    let retried = match store
+        .retry_claimed(
+            &job.tenant_id,
+            job.id,
+            retry_delay(job.attempts),
+            JobError {
+                code: code.to_owned(),
+                message: message.to_owned(),
+            },
+            claim,
+        )
+        .await
+    {
+        Ok(retried) => retried,
+        Err(StoreError::LeaseLost) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    evidence.emit(&JobEvidence::for_job(
+        "runtime.job.retry",
+        &config.environment,
+        &retried,
+        "retrying",
+    ));
+    metrics::counter!(metric_names::JOBS_RETRIED_TOTAL).increment(1);
+    Ok(true)
+}
+
 async fn record_outcome(
     approvals: &dyn ApprovalStore,
     evidence: &dyn EvidenceSink,
@@ -591,7 +694,7 @@ async fn finish(
     job: &Job,
     claim: &Claim,
     transition: Transition,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     let outcome = if transition.state == JobState::Succeeded {
         "succeeded"
     } else {
@@ -611,7 +714,7 @@ async fn finish(
             // writer owns the outcome; this attempt must stay silent.
             metrics::counter!(metric_names::LEASES_LOST_TOTAL).increment(1);
             tracing::debug!(job_id = %job.id, "claim was lost before the terminal write");
-            return Ok(());
+            return Ok(false);
         }
         Err(error) => return Err(error),
     };
@@ -629,7 +732,7 @@ async fn finish(
         outcome,
     ));
 
-    Ok(())
+    Ok(true)
 }
 
 /// The database checks constrain these fields. Clipping here keeps arbitrary
@@ -649,15 +752,10 @@ fn clip(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
 }
 
-/// The lease deadline uses milliseconds, not whole seconds, so a sub-second
+/// The renewal cadence uses milliseconds, not whole seconds, so a sub-second
 /// lease in a test or a specialized deployment is not silently truncated.
 fn renewal_interval(lease: Duration) -> Duration {
     (lease / 3).max(Duration::from_millis(1))
-}
-
-fn lease_deadline(lease: Duration) -> time::OffsetDateTime {
-    time::OffsetDateTime::now_utc()
-        + time::Duration::milliseconds(i64::try_from(lease.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// Jitter the idle sleep so a fleet of workers does not poll in lockstep.
@@ -787,10 +885,7 @@ pub async fn run_lease_sweep(
             _ = ticker.tick() => {}
         }
 
-        match store
-            .requeue_expired(time::OffsetDateTime::now_utc())
-            .await
-        {
+        match store.requeue_expired().await {
             Ok(0) => {}
             Ok(requeued) => {
                 metrics::counter!(metric_names::LEASES_REQUEUED_TOTAL).increment(requeued);

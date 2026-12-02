@@ -2,12 +2,14 @@ openapi: 3.1.0
 info:
   title: Agent Runtime Job API
   version: 1.0.0
-  summary: The runtime job API contract. Callers currently use the runtime listener directly; gateway proxying is planned.
+  summary: The runtime job API contract. Callers use the runtime listener directly or a configured gateway `/agent` upstream route; first-class admission and a job grant remain planned.
   description: |
-    The runtime owns every transition. Today this API is exposed on the runtime's
-    own listener and called directly; the gateway does not proxy it yet. When it
-    does, it will not interpret job state. This document is the language-neutral
-    source of truth for the boundary; see `docs/adr/0008-agent-runtime-boundary.md`.
+    The runtime owns every transition. The API is exposed on the runtime's own
+    listener and may also be proxied by the gateway as a configured `/agent`
+    upstream route; the gateway does not interpret job state. First-class
+    admission and a job-scoped grant remain target work. This document is the
+    language-neutral source of truth for the boundary; see
+    `docs/adr/0008-agent-runtime-boundary.md`.
 
     Coordinates:
     - `parent_request_id` is the gateway request that admitted the job.
@@ -232,7 +234,7 @@ paths:
       summary: Export approval history for archival.
       description: |
         Requires the configured approver role. Returns approval records oldest
-        first with an optional `before` cursor. Export is not a retention
+        first with an optional `after` cursor. Export is not a retention
         substitute; move the result to an append-only sink.
       parameters:
         - name: limit
@@ -243,13 +245,20 @@ paths:
             minimum: 1
             maximum: 500
             default: 100
-        - name: before
+        - name: after
           in: query
           required: false
-          description: RFC 3339 timestamp; return records created before it.
+          description: RFC 3339 timestamp; return records created after it.
           schema:
             type: string
             format: date-time
+        - name: after_id
+          in: query
+          required: false
+          description: Tie-breaker id for records sharing the `after` timestamp.
+          schema:
+            type: string
+            format: uuid
       responses:
         "200":
           description: Approval records for export.
@@ -348,9 +357,11 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: |
-        A runtime-audience token obtained by the gateway at admission. The
-        runtime validates issuer, audience, expiry, `act`, and the granted
-        ceiling. It never trusts a forwarded identity header.
+        A runtime-audience JWT issued by the IdP. In the current deployment the
+        caller obtains it directly (or through the gateway's OAuth exchange); the
+        gateway-minted job grant and its ceiling are target work. The runtime
+        validates issuer, audience, expiry, and optional `act`; it does not yet
+        enforce a grant ceiling and never trusts a forwarded identity header.
   parameters:
     JobId:
       name: jobId

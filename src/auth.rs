@@ -226,6 +226,26 @@ pub(crate) async fn verify_api_key(
         return Err(AuthError::Forbidden);
     }
 
+    // A pre-upgrade row is unpeppered. Replace it on the next successful use;
+    // a write failure must not reject a credential that already verified.
+    if credential.key.verifier_version < verifier::VERIFIER_VERSION {
+        let upgraded = verifier.verifier_for(secret);
+        match store
+            .upgrade_verifier(&credential.key.key_id, upgraded)
+            .await
+        {
+            Ok(()) => tracing::info!(
+                key_id = %credential.key.key_id.as_str(),
+                "upgraded a legacy credential verifier"
+            ),
+            Err(error) => tracing::warn!(
+                %error,
+                key_id = %credential.key.key_id.as_str(),
+                "could not upgrade a legacy credential verifier"
+            ),
+        }
+    }
+
     Ok(Principal {
         tenant_id: credential.tenant.id,
         client_id: credential.client.id,
@@ -498,6 +518,35 @@ mod tests {
         .expect("valid key");
 
         assert_eq!(identity.client_id, ClientId("client-test".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn upgrades_a_legacy_verifier_after_a_successful_login() {
+        use sha2::Digest as _;
+
+        let store = InMemoryApiKeyStore::default();
+        store
+            .insert_active(NewApiKey {
+                key_id: ApiKeyId(KEY_ID.to_owned()),
+                client_id: ClientId("client-test".to_owned()),
+                verifier: SecretVerifier(sha2::Sha256::digest(SECRET.as_bytes()).into()),
+                verifier_version: 1,
+                scopes: HashSet::new(),
+                expires_at: None,
+            })
+            .expect("insert");
+
+        verify_api_key(&store, &verifier(), &ApiKeyId(KEY_ID.to_owned()), SECRET)
+            .await
+            .expect("legacy key");
+
+        let upgraded = store
+            .find_by_key_id(&ApiKeyId(KEY_ID.to_owned()))
+            .await
+            .expect("read")
+            .expect("key");
+        assert_eq!(upgraded.key.verifier_version, verifier::VERIFIER_VERSION);
+        assert!(verifier().matches(&upgraded.key, SECRET));
     }
 
     #[tokio::test]

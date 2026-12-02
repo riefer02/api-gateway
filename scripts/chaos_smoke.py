@@ -34,6 +34,7 @@ COMPOSE = [
 # Isolate the chaos Postgres volume and host port from the normal dev stack.
 os.environ["DB_HOST_PORT"] = "15433"
 RUNTIME = "http://127.0.0.1:8081"
+RUNTIME_OPS = "http://127.0.0.1:8082"
 RUNTIME_EXPIRY = "http://127.0.0.1:18083"
 GATEWAY = "http://127.0.0.1:8080"
 IDP = "http://127.0.0.1:8099"
@@ -235,7 +236,7 @@ def main() -> int:
     )
     wait_for(f"{IDP}/jwks")
     wait_for(f"{UPSTREAM}/__stats")
-    wait_for(f"{RUNTIME}/ready")
+    wait_for(f"{RUNTIME_OPS}/ready")
     wait_for(f"{GATEWAY}/ready", timeout=120)
     wait_for(f"{PROMETHEUS}/-/ready", timeout=60)
 
@@ -322,7 +323,7 @@ def main() -> int:
         assert len(effects) == 1, effects
         compose("kill", "runtime", "runtime-b", "runtime-expiry")
         compose("start", "runtime", "runtime-b", "runtime-expiry")
-        wait_for(f"{RUNTIME}/ready", timeout=60)
+        wait_for(f"{RUNTIME_OPS}/ready", timeout=60)
         job = wait_job(user, job_id, {"succeeded", "failed"}, timeout=90)
         after = stats()["stats"]
         assert job["state"] == "succeeded", job
@@ -431,7 +432,11 @@ def main() -> int:
         )
         time.sleep(3)
         gateway_token = token("user-1", "http://gateway:8080/mcp")
-        status, body = http_raw(f"{GATEWAY}/agent/dashboard", gateway_token)
+        # Operational endpoints stay off the job API's prefix.
+        for path in ("/agent/dashboard", "/agent/metrics", "/agent/health", "/agent/ready"):
+            status, body = http_raw(f"{GATEWAY}{path}", gateway_token)
+            assert status == 404, (path, status, body[:200])
+        status, body = http_raw(f"{RUNTIME_OPS}/dashboard", None)
         assert status == 200 and "Runtime approvals" in body, (status, body[:200])
         status, value = http(
             "GET", f"{GATEWAY}/agent/approvals?limit=1", token=gateway_token
@@ -452,7 +457,7 @@ def main() -> int:
         time.sleep(0.5)  # let the checkpoint commit before killing the worker
         before = list(stats()["stats"]["pages"])
         compose("up", "-d", "--force-recreate", "runtime")
-        wait_for(f"{RUNTIME}/ready", timeout=60)
+        wait_for(f"{RUNTIME_OPS}/ready", timeout=60)
         job = wait_job(user, job_id, {"succeeded", "failed"}, timeout=90)
         after = stats()["stats"]["pages"]
         assert job["state"] == "succeeded", job

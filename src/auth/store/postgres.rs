@@ -22,6 +22,25 @@ impl PostgresApiKeyStore {
 
 #[async_trait]
 impl ApiKeyStore for PostgresApiKeyStore {
+    async fn upgrade_verifier(
+        &self,
+        key_id: &ApiKeyId,
+        verifier: SecretVerifier,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE api_keys
+             SET verifier = $2, verifier_version = 2
+             WHERE key_id = $1 AND verifier_version = 1",
+        )
+        .bind(key_id.as_str())
+        .bind(verifier.0.to_vec())
+        .execute(&self.pool)
+        .await
+        .map_err(unavailable)?;
+
+        Ok(())
+    }
+
     async fn find_by_key_id(&self, key_id: &ApiKeyId) -> Result<Option<Credential>, StoreError> {
         let row = sqlx::query(
             r#"

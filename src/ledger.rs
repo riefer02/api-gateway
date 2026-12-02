@@ -184,6 +184,9 @@ struct RunCounts {
 pub(crate) struct LedgerRow {
     pub(crate) occurred_at: OffsetDateTime,
     pub(crate) run: RunKey,
+    /// Hash material version. New rows use 2 (includes `principal`); rows
+    /// written before the upgrade verify under their stored version.
+    pub(crate) hash_version: i16,
     pub(crate) seq: i64,
     pub(crate) prev_hash: Vec<u8>,
     pub(crate) chain_hash: Vec<u8>,
@@ -427,6 +430,7 @@ async fn try_record(
         let mut row = LedgerRow {
             occurred_at,
             run: context.run.clone(),
+            hash_version: HASH_VERSION,
             seq,
             prev_hash: previous_hash.to_vec(),
             chain_hash: GENESIS_HASH.to_vec(),
@@ -527,10 +531,11 @@ async fn insert_rows(
 ) -> Result<(), sqlx::Error> {
     let mut query = QueryBuilder::new(
         "INSERT INTO call_ledger
-         (occurred_at, tenant_id, principal, run_id, seq, prev_hash, chain_hash, subject,
-          assistant, auth_method, mcp_method, route_id, tool_name, decision, rule,
-          units, unit_kind, cumulative_units, cost_micros, cumulative_cost_micros,
-          request_bytes, response_bytes, request_id, token_id, detail)
+         (occurred_at, tenant_id, principal, run_id, hash_version, seq, prev_hash,
+          chain_hash, subject, assistant, auth_method, mcp_method, route_id, tool_name,
+          decision, rule, units, unit_kind, cumulative_units, cost_micros,
+          cumulative_cost_micros, request_bytes, response_bytes, request_id, token_id,
+          detail)
          ",
     );
 
@@ -539,6 +544,7 @@ async fn insert_rows(
             .push_bind(&entry.run.tenant_id)
             .push_bind(&entry.run.principal)
             .push_bind(&entry.run.run_id)
+            .push_bind(entry.hash_version)
             .push_bind(entry.seq)
             .push_bind(entry.prev_hash.as_slice())
             .push_bind(entry.chain_hash.as_slice())
@@ -569,6 +575,9 @@ async fn insert_rows(
         .map(|_| ())
 }
 
+/// Current hash material version. Stored per row so old chains still verify.
+const HASH_VERSION: i16 = 2;
+
 /// Hash of one ledger row, including its predecessor.
 ///
 /// The material is a JSON object so field boundaries cannot be forged by
@@ -578,7 +587,7 @@ async fn insert_rows(
 fn hash_row(row: &LedgerRow) -> [u8; 32] {
     use sha2::Digest as _;
 
-    let material = serde_json::json!({
+    let mut material = serde_json::json!({
         "tenant_id": row.run.tenant_id,
         "run_id": row.run.run_id,
         "seq": row.seq,
@@ -602,6 +611,11 @@ fn hash_row(row: &LedgerRow) -> [u8; 32] {
         "token_id": row.token_id,
         "detail": row.detail,
     });
+    // Version 1 predates the principal-in-hash upgrade. Version 2 binds the
+    // run key's principal so a writer cannot relocate a whole run.
+    if row.hash_version >= 2 {
+        material["principal"] = serde_json::Value::String(row.run.principal.clone());
+    }
 
     let mut hasher = sha2::Sha256::new();
     hasher.update(&row.prev_hash);
@@ -637,8 +651,9 @@ where
     E: sqlx::Executor<'e, Database = Postgres>,
 {
     let rows = sqlx::query(
-        "SELECT occurred_at, tenant_id, principal, run_id, seq, prev_hash, chain_hash, subject,
-                assistant, auth_method, mcp_method, route_id, tool_name, decision, rule,
+        "SELECT occurred_at, tenant_id, principal, run_id, hash_version, seq, prev_hash,
+                chain_hash, subject, assistant, auth_method, mcp_method, route_id, tool_name,
+                decision, rule,
                 units, unit_kind, cumulative_units, cost_micros, cumulative_cost_micros,
                 request_bytes, response_bytes, request_id, token_id, detail
          FROM call_ledger
@@ -928,6 +943,9 @@ fn entry_from_row(row: sqlx::postgres::PgRow) -> Result<LedgerEntry, LedgerError
     Ok(LedgerEntry {
         occurred_at: row
             .try_get("occurred_at")
+            .map_err(LedgerError::Store)?,
+        hash_version: row
+            .try_get("hash_version")
             .map_err(LedgerError::Store)?,
         run: RunKey {
             tenant_id: row
@@ -1351,6 +1369,7 @@ mod tests {
         let row = LedgerRow {
             occurred_at: OffsetDateTime::UNIX_EPOCH,
             run: RunKey::new("acme", "user-1", "run-1"),
+            hash_version: HASH_VERSION,
             seq: 1,
             prev_hash: GENESIS_HASH.to_vec(),
             chain_hash: GENESIS_HASH.to_vec(),
@@ -1379,10 +1398,16 @@ mod tests {
 
         let mut moved = row.clone();
         moved.run.principal = "oauth:other".to_owned();
+        assert_ne!(base, hash_row(&moved), "version 2 binds the principal");
+
+        let mut old = row.clone();
+        old.hash_version = 1;
+        let old_base = hash_row(&old);
+        old.run.principal = "oauth:other".to_owned();
         assert_eq!(
-            base,
-            hash_row(&moved),
-            "principal is a key dimension, not chain material"
+            old_base,
+            hash_row(&old),
+            "version 1 keeps verifying with its original material"
         );
 
         let mut edited = row.clone();

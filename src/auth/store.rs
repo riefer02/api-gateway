@@ -77,6 +77,15 @@ pub(crate) struct KeyPage {
 pub(crate) trait ApiKeyStore: Send + Sync {
     async fn find_by_key_id(&self, key_id: &ApiKeyId) -> Result<Option<Credential>, StoreError>;
 
+    /// Replace a legacy verifier with the current derivation after a
+    /// successful authentication. Best effort: a failure must not reject an
+    /// otherwise valid credential.
+    async fn upgrade_verifier(
+        &self,
+        key_id: &ApiKeyId,
+        verifier: SecretVerifier,
+    ) -> Result<(), StoreError>;
+
     /// The control-plane status of an account, for auth methods that do not
     /// carry a credential row. An unknown account is `Active`: OAuth tenants
     /// may be asserted by the IdP before an operator creates a row, and the
@@ -281,6 +290,23 @@ mod memory {
             Ok(records
                 .get(key_id)
                 .map(|stored| stored.credential.clone()))
+        }
+
+        async fn upgrade_verifier(
+            &self,
+            key_id: &ApiKeyId,
+            verifier: SecretVerifier,
+        ) -> Result<(), StoreError> {
+            let mut records = self
+                .records
+                .write()
+                .map_err(|_| StoreError::Unavailable)?;
+            if let Some(stored) = records.get_mut(key_id) {
+                stored.credential.key.verifier = verifier;
+                stored.credential.key.verifier_version = crate::auth::verifier::VERIFIER_VERSION;
+            }
+
+            Ok(())
         }
 
         async fn account_status(

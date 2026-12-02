@@ -3,6 +3,37 @@
 Notable changes, newest first. Format loosely follows [Keep a Changelog](https://keepachangelog.com);
 versions follow [Semantic Versioning](https://semver.org).
 
+## [0.2.1] - 2026-12-02
+
+### Added
+
+- **Lease renewal.** Workers renew their claim while a connector executes; the
+  default lease is 60 seconds, the sweep interval is configurable, and crash
+  recovery is no longer tied to the job timeout. The chaos suite includes a job
+  that runs longer than its lease and asserts one effect.
+- **Connector credential provider seam.** Connectors resolve credentials per job
+  through `CredentialProvider`; the reference connector uses a redacted static
+  development token. Expired, revoked, unavailable, and invalid credentials are
+  tested, and ADR 0013 records the audience/egress-proxy contract.
+- **Runtime deployment policy.** The runtime has its own NetworkPolicy and HPA/PDB.
+  The gateway egress policy permits the runtime listener when `/agent` is enabled.
+- **Approval export cursor.** `after`/`after_id` walks the history forward without
+  dropping rows that share a timestamp.
+- **Versioned ledger hash.** New ledger rows use hash material version 2, which
+  includes the run principal; earlier rows verify under version 1.
+- **Single-flight token exchange.** Concurrent requests for one cache key make one
+  authorization-server call, and a throttled AS maps to a retryable outage.
+- **Split runtime operations listener.** `RUNTIME_OPS_BIND` serves probes, metrics, and
+  the dashboard separately from the job API, so an `/agent` prefix route cannot reach
+  them.
+- **Legacy verifier upgrade.** A successful API-key login rewrites a pre-v0.2
+  unpeppered verifier to the current HMAC-SHA256 derivation.
+
+### Changed
+
+- The reference connector asks the provider on every run instead of holding a
+  token at construction.
+
 ## [0.2.0] - 2026-12-02
 
 ### Changed
@@ -55,7 +86,8 @@ versions follow [Semantic Versioning](https://semver.org).
 - **The IdP refresh question is documented.** A provider survey (Keycloak,
   Auth0, Okta, Entra ID, Google, RFC 8693) shows refresh-on-exchange is opt-in,
   provider-specific, or absent, and Entra does not use the RFC 8693 grant at all.
-  v1 therefore uses a short-lived gateway-minted token with no refresh;
+  v1 therefore uses a short-lived runtime-audience token obtained by the caller
+  with no refresh (the gateway does not mint job tokens);
   [`docs/idp-token-exchange.md`](docs/idp-token-exchange.md) records the matrix
   and the open decisions for the first connector.
 - **CI validates the contracts and runtime down migrations.** A `schemas` job
@@ -85,15 +117,15 @@ versions follow [Semantic Versioning](https://semver.org).
   and in-memory), a `TokenValidator` seam, a `Connector` seam, a worker loop,
   the job API, and an evidence builder. It has its own database and migrations
   under `runtime/`; the gateway never shares them. See ADRs 0010 and 0011.
-  Token validation is deliberately `DenyAll` until JWKS lands, so authenticated
-  routes return `503` rather than trusting a header.
+  Token validation landed with JWKS in this release; before it, the placeholder
+  rejected every token with `503` rather than trusting a header.
 
 ### Changed
 
 - **Runtime claims are leases.** A worker claims a job under a lease; an
   abandoned lease returns the job to the queue instead of leaving it `running`
-  forever. The execution timeout is validated below the lease, so a hung
-  connector fails before another worker can claim the job.
+  forever. Lease renewal (0.2.1) later let the execution timeout exceed the
+  lease.
 
 - **The gateway and runtime are independent Cargo workspaces.** The root
   workspace is the gateway; `runtime/` has its own `Cargo.lock` and gate. The

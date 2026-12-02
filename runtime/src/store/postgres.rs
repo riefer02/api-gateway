@@ -198,7 +198,7 @@ impl JobStore for PgJobStore {
     async fn claim_next(
         &self,
         worker_id: &str,
-        lease_expires_at: OffsetDateTime,
+        lease: Duration,
     ) -> Result<Option<Job>, StoreError> {
         // One statement, so the row is selected and moved under the same lock.
         // `SKIP LOCKED` lets replicas claim different jobs instead of queueing.
@@ -207,7 +207,7 @@ impl JobStore for PgJobStore {
              SET state = 'running', claimed_by = $1,
                  attempts = attempts + 1,
                  lease_id = lease_id + 1,
-                 lease_expires_at = $2,
+                 lease_expires_at = now() + ($2::bigint * interval '1 millisecond'),
                  retry_at = NULL,
                  updated_at = now()
              WHERE id = (
@@ -221,7 +221,7 @@ impl JobStore for PgJobStore {
              RETURNING {COLUMNS}"
         )))
         .bind(worker_id)
-        .bind(lease_expires_at)
+        .bind(i64::try_from(lease.as_millis()).unwrap_or(i64::MAX))
         .fetch_optional(&self.pool)
         .await?;
 
@@ -231,16 +231,15 @@ impl JobStore for PgJobStore {
             .map_err(StoreError::from)
     }
 
-    async fn requeue_expired(&self, now: OffsetDateTime) -> Result<u64, StoreError> {
+    async fn requeue_expired(&self) -> Result<u64, StoreError> {
         let result = sqlx::query(
             "UPDATE jobs
              SET state = 'queued', claimed_by = NULL, lease_expires_at = NULL,
                  updated_at = now()
              WHERE state = 'running'
                AND lease_expires_at IS NOT NULL
-               AND lease_expires_at < $1",
+               AND lease_expires_at < now()",
         )
-        .bind(now)
         .execute(&self.pool)
         .await?;
 
@@ -261,18 +260,19 @@ impl JobStore for PgJobStore {
         &self,
         tenant_id: &str,
         id: Uuid,
-        expires_at: OffsetDateTime,
+        lease: Duration,
         claim: &Claim,
     ) -> Result<(), StoreError> {
         let result = sqlx::query(
             "UPDATE jobs
-             SET lease_expires_at = $3, updated_at = now()
+             SET lease_expires_at = now() + ($3::bigint * interval '1 millisecond'),
+                 updated_at = now()
              WHERE tenant_id = $1 AND id = $2 AND state = 'running'
                AND claimed_by = $4 AND lease_id = $5",
         )
         .bind(tenant_id)
         .bind(id)
-        .bind(expires_at)
+        .bind(i64::try_from(lease.as_millis()).unwrap_or(i64::MAX))
         .bind(&claim.worker_id)
         .bind(claim.lease_id)
         .execute(&self.pool)
@@ -386,7 +386,17 @@ impl JobStore for PgJobStore {
                    SELECT 1 FROM approval_requests r
                    WHERE r.job_id = jobs.id
                      AND ($2::bigint IS NULL
-                          OR r.created_at > now() - ($2::bigint * interval '1 second'))
+                          OR GREATEST(
+                              r.created_at,
+                              COALESCE((SELECT max(decided_at) FROM approval_decisions
+                                        WHERE approval_id = r.id), r.created_at),
+                              COALESCE((SELECT max(decided_at) FROM approval_item_decisions
+                                        WHERE approval_id = r.id), r.created_at),
+                              COALESCE((SELECT max(happened_at) FROM approval_events
+                                        WHERE approval_id = r.id), r.created_at),
+                              COALESCE((SELECT max(consumed_at) FROM approval_consumptions
+                                        WHERE approval_id = r.id), r.created_at)
+                          ) > now() - ($2::bigint * interval '1 second'))
                )",
         )
         .bind(i64::try_from(seconds).unwrap_or(i64::MAX))
@@ -793,10 +803,7 @@ mod tests {
         );
 
         let claimed = jobs
-            .claim_next(
-                "test-worker",
-                OffsetDateTime::now_utc() + time::Duration::seconds(30),
-            )
+            .claim_next("test-worker", std::time::Duration::from_secs(30))
             .await
             .expect("claim")
             .expect("approved job");
@@ -918,13 +925,10 @@ mod tests {
             1
         );
         assert!(
-            jobs.claim_next(
-                "worker",
-                OffsetDateTime::now_utc() + time::Duration::seconds(30)
-            )
-            .await
-            .expect("claim")
-            .is_none(),
+            jobs.claim_next("worker", std::time::Duration::from_secs(30))
+                .await
+                .expect("claim")
+                .is_none(),
             "an awaiting job must not be claimable"
         );
         let records = approvals
@@ -974,13 +978,10 @@ mod tests {
         );
         assert_eq!(resumed.state, JobState::Queued);
         assert!(
-            jobs.claim_next(
-                "worker",
-                OffsetDateTime::now_utc() + time::Duration::seconds(30)
-            )
-            .await
-            .expect("claim")
-            .is_some(),
+            jobs.claim_next("worker", std::time::Duration::from_secs(30))
+                .await
+                .expect("claim")
+                .is_some(),
             "an approved job is claimable"
         );
 
@@ -1126,10 +1127,7 @@ mod tests {
             .await
             .expect("create");
         let claimed = store
-            .claim_next(
-                "worker",
-                OffsetDateTime::now_utc() + time::Duration::seconds(30),
-            )
+            .claim_next("worker", std::time::Duration::from_secs(30))
             .await
             .expect("claim")
             .expect("job");
@@ -1137,9 +1135,9 @@ mod tests {
             worker_id: "worker".to_owned(),
             lease_id: claimed.lease_id,
         };
-        let extended = OffsetDateTime::now_utc() + time::Duration::seconds(120);
+        let before = OffsetDateTime::now_utc();
         store
-            .renew_claimed(&tenant, job.id, extended, &claim)
+            .renew_claimed(&tenant, job.id, std::time::Duration::from_secs(120), &claim)
             .await
             .expect("renew");
         let lease: OffsetDateTime =
@@ -1149,8 +1147,8 @@ mod tests {
                 .await
                 .expect("lease");
         assert!(
-            lease >= extended - time::Duration::seconds(1)
-                && lease <= extended + time::Duration::seconds(1)
+            lease >= before + time::Duration::seconds(119)
+                && lease <= before + time::Duration::seconds(121)
         );
 
         let stale = Claim {
@@ -1159,7 +1157,7 @@ mod tests {
         };
         assert!(matches!(
             store
-                .renew_claimed(&tenant, job.id, extended, &stale)
+                .renew_claimed(&tenant, job.id, std::time::Duration::from_secs(120), &stale)
                 .await,
             Err(StoreError::LeaseLost)
         ));
@@ -1180,10 +1178,7 @@ mod tests {
             .await
             .expect("create");
         let claimed = store
-            .claim_next(
-                "worker",
-                OffsetDateTime::now_utc() + time::Duration::seconds(30),
-            )
+            .claim_next("worker", std::time::Duration::from_secs(30))
             .await
             .expect("claim")
             .expect("job");
@@ -1242,10 +1237,7 @@ mod tests {
             .await
             .expect("create");
         let claimed = jobs
-            .claim_next(
-                "worker",
-                OffsetDateTime::now_utc() + time::Duration::seconds(30),
-            )
+            .claim_next("worker", std::time::Duration::from_secs(30))
             .await
             .expect("claim")
             .expect("job");
@@ -1285,13 +1277,10 @@ mod tests {
         assert_eq!(record.items.len(), 1);
         assert_eq!(record.items[0].action.id, action.id);
         assert!(
-            jobs.claim_next(
-                "worker-2",
-                OffsetDateTime::now_utc() + time::Duration::seconds(30)
-            )
-            .await
-            .expect("claim")
-            .is_none(),
+            jobs.claim_next("worker-2", std::time::Duration::from_secs(30))
+                .await
+                .expect("claim")
+                .is_none(),
             "a parked job must not be claimable"
         );
 
@@ -1460,10 +1449,7 @@ mod tests {
             .expect("item decision");
 
         let claimed = jobs
-            .claim_next(
-                "worker",
-                OffsetDateTime::now_utc() + time::Duration::seconds(30),
-            )
+            .claim_next("worker", std::time::Duration::from_secs(30))
             .await
             .expect("claim")
             .expect("job");
@@ -1519,10 +1505,7 @@ mod tests {
         // The state machine only allows `running -> succeeded`. A test that
         // skipped the claim hid an illegal transition until the DB path ran.
         let claimed = store
-            .claim_next(
-                "test-worker",
-                OffsetDateTime::now_utc() + time::Duration::seconds(30),
-            )
+            .claim_next("test-worker", std::time::Duration::from_secs(30))
             .await
             .expect("claim")
             .expect("queued job");
@@ -1767,6 +1750,74 @@ mod tests {
             Err(StoreError::NotFound)
         ));
         assert!(jobs.get(&tenant, job.id).await.is_ok());
+
+        // A late decision is recent activity; the request's age alone must not
+        // prune the job and its decision.
+        let late_job = jobs
+            .create(new_job(&tenant))
+            .await
+            .expect("create late");
+        jobs.cancel(&tenant, late_job.id)
+            .await
+            .expect("cancel late");
+        let late_action = ActionIntent::new(
+            late_job.id,
+            "job",
+            0,
+            "invoice.update",
+            serde_json::json!({"invoice": 3}),
+            None,
+            vec![RiskClass::ArtifactWrite],
+            "policy-1",
+            now - time::Duration::days(100),
+        )
+        .expect("late action");
+        let late = approvals
+            .create(NewApproval {
+                job_id: late_job.id,
+                tenant_id: tenant.clone(),
+                customer_id: None,
+                mode: ApprovalMode::Single,
+                actions: vec![late_action],
+                requested_by: Actor {
+                    sub: "user-1".to_owned(),
+                    iss: None,
+                },
+                created_at: now - time::Duration::days(100),
+                expires_at: now + time::Duration::hours(1),
+            })
+            .await
+            .expect("late approval");
+        approvals
+            .decide(
+                &tenant,
+                late.request.id,
+                OffsetDateTime::now_utc(),
+                Actor {
+                    sub: "approver-1".to_owned(),
+                    iss: None,
+                },
+                Decision::Allow,
+                None,
+            )
+            .await
+            .expect("late decision");
+        sqlx::query("UPDATE jobs SET updated_at = now() - interval '60 days' WHERE id = $1")
+            .bind(late_job.id)
+            .execute(&pool)
+            .await
+            .expect("age the late job");
+        jobs.prune_terminal(
+            Duration::from_secs(30 * 86_400),
+            Some(Duration::from_secs(90 * 86_400)),
+        )
+        .await
+        .expect("prune with a recent decision");
+        assert!(
+            jobs.get(&tenant, late_job.id)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -1785,26 +1836,20 @@ mod tests {
             .expect("create");
 
         let claimed = store
-            .claim_next(
-                "worker-1",
-                OffsetDateTime::now_utc() - time::Duration::seconds(1),
-            )
+            .claim_next("worker-1", std::time::Duration::ZERO)
             .await
             .expect("claim")
             .expect("queued job");
         assert_eq!(claimed.id, job.id);
 
         let requeued = store
-            .requeue_expired(OffsetDateTime::now_utc())
+            .requeue_expired()
             .await
             .expect("requeue");
         assert_eq!(requeued, 1);
 
         let reclaimed = store
-            .claim_next(
-                "worker-2",
-                OffsetDateTime::now_utc() + time::Duration::seconds(30),
-            )
+            .claim_next("worker-2", std::time::Duration::from_secs(30))
             .await
             .expect("claim")
             .expect("queued job");
@@ -1834,26 +1879,20 @@ mod tests {
             .expect("create");
 
         let stale = store
-            .claim_next(
-                "worker-a",
-                OffsetDateTime::now_utc() - time::Duration::seconds(1),
-            )
+            .claim_next("worker-a", std::time::Duration::ZERO)
             .await
             .expect("claim")
             .expect("queued job");
         assert_eq!(
             store
-                .requeue_expired(OffsetDateTime::now_utc())
+                .requeue_expired()
                 .await
                 .expect("requeue"),
             1
         );
 
         let live = store
-            .claim_next(
-                "worker-b",
-                OffsetDateTime::now_utc() + time::Duration::seconds(30),
-            )
+            .claim_next("worker-b", std::time::Duration::from_secs(30))
             .await
             .expect("claim")
             .expect("queued job");

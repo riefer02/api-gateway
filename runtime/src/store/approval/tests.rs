@@ -51,6 +51,42 @@ fn approver() -> Actor {
 }
 
 #[tokio::test]
+async fn export_pages_forward_across_equal_timestamps() {
+    let store = InMemoryApprovalStore::new();
+    let job = Uuid::new_v4();
+    let created_at = now();
+    let mut created = Vec::new();
+    for amount in 0..3 {
+        let mut new = new_approval(job, vec![action(job, 0, 10 + amount)]);
+        new.created_at = created_at;
+        created.push(store.create(new).await.expect("create"));
+    }
+    created.sort_by_key(|record| record.request.id);
+
+    let first = store
+        .export("acme", None, None, 1)
+        .await
+        .expect("first page");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].request.id, created[0].request.id);
+
+    let second = store
+        .export(
+            "acme",
+            Some(first[0].request.created_at),
+            Some(first[0].request.id),
+            10,
+        )
+        .await
+        .expect("second page");
+    let ids: Vec<_> = second
+        .iter()
+        .map(|record| record.request.id)
+        .collect();
+    assert_eq!(ids, vec![created[1].request.id, created[2].request.id]);
+}
+
+#[tokio::test]
 async fn a_request_round_trips_and_appears_in_the_queue() {
     let store = InMemoryApprovalStore::new();
     let job = Uuid::new_v4();
@@ -505,6 +541,16 @@ async fn an_expired_request_cannot_be_decided_consumed_or_listed() {
             .await,
         Err(ApprovalStoreError::Approval(ApprovalError::Expired))
     ));
+    assert!(
+        store
+            .get("acme", created.request.id)
+            .await
+            .expect("approval")
+            .events
+            .iter()
+            .any(|event| event.kind == ApprovalEventKind::Expired),
+        "consumption after expiry records the expired event"
+    );
     assert!(
         store
             .pending("acme", OffsetDateTime::now_utc(), 10)

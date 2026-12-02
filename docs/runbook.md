@@ -123,7 +123,9 @@ api-gateway admin route put billing-v1 \
 ```
 
 A replica that fails to load a new table keeps serving the last good snapshot and logs
-`route table refresh failed`.
+`route table refresh failed`. One invalid row rejects the whole snapshot, so remove or
+disable the routes that reference a host before removing it from `UPSTREAM_ALLOW_HOSTS`,
+and apply an `UPSTREAM_REQUIRE_HTTPS` change after the stored URLs satisfy it.
 
 When editing an upstream over HTTP, omit the fields you do not mean to change.
 `PUT /v1/upstreams/{id}` preserves the stored `timeout_ms`, `audience`, and
@@ -217,11 +219,11 @@ so a burst of parallel calls with the same `x-run-id` queues instead of exhausti
 the optimistic retry budget; the database CAS remains the cross-replica guard.
 
 Runtime approvals are not in the gateway database. Migration `0010_approvals` rejects
-updates, but every approval row references `jobs` with `ON DELETE CASCADE`, so the only
-delete path is job retention. `RUNTIME_JOB_RETENTION_DAYS` therefore deletes approvals
-with the job after `RUNTIME_APPROVAL_RETENTION_DAYS` (default 90, `0` keeps them
-forever). Export or archive approvals for a longer audit policy before production write
-tools. The runtime has admission, decisions, per-item decisions, revocation, expiry,
+updates, and every approval row references `jobs` with `ON DELETE CASCADE`. A terminal
+job is kept until both `RUNTIME_JOB_RETENTION_DAYS` and `RUNTIME_APPROVAL_RETENTION_DAYS`
+(from the latest approval activity; default 90, `0` keeps them forever) have elapsed, then the
+approval rows cascade. Export or archive approvals for a longer audit policy before
+production write tools. The runtime has admission, decisions, per-item decisions, revocation, expiry,
 outcomes, a dashboard, worker consumption, and the connector checkpoint (ADR 0012).
 
 ## Roll back a tool policy
@@ -381,6 +383,42 @@ legacy hashed row, verifies its contents, and continues. A row with **no hash** 
 chain has started is still a break — that is the shape a blanked hash produces. Finish the
 rollout so new rows carry the marker, and run `admin audit verify` afterwards.
 
+## Back up and restore
+
+Back up Postgres on a schedule and test a restore into an empty database before relying on
+it. The gateway and runtime databases are independent: a gateway restore does not restore
+jobs or approvals, and vice versa.
+
+- Gateway: `data_audit_events`, `audit_events`, `api_keys`, `clients`, `tenants`,
+  `upstreams`, `routes`, and, when a route opts into a sequence policy, `call_ledger`,
+  `run_state`, and `run_tools` must be in the same snapshot. A ledger restored without its
+  `run_state` cannot verify the chain.
+- Runtime: jobs, approvals, approval events, consumptions, and checkpoints share one
+  database. Restore them together; a job without its approval row becomes ungated.
+- After a restore, run `api-gateway admin ledger verify --tenant <id>` for every tenant
+  with sequence routes and compare the restored audit head with the last exported row.
+- Point-in-time recovery is preferable to a logical dump for the ledger and approvals: a
+  logical dump can reorder rows, and the ordering is part of the chain.
+
+## Rotate an admin token
+
+`ADMIN_TOKENS` is read at boot. Add the new `name:token` entry alongside the old one,
+roll the fleet, switch callers, then remove the old entry and roll again. A token removed
+from the list stops working only after the process restarts; revoke any credential the old
+token could reach in the same window. The audit actor is the entry's name, so keep names
+stable across a rotation.
+
+## Recover a stuck approval queue
+
+`GET /approvals?limit=...` is the pending queue; `/dashboard` is the same read model.
+Check `runtime_approvals_requested_total` against `runtime_approvals_consumed_total` and
+`runtime_jobs_failed_total{code="approval_expired"}`.
+The expiry sweep fails `awaiting_approval` jobs once the request TTL passes and emits
+`runtime.job.approval_expired`. If a request was decided but its job did not resume, look
+for a lost lease (`runtime_leases_lost_total`) or a failed `decide_and_resume`; the
+approval decision is committed once, so retry the decision endpoint only after reading the
+record. Archive with `GET /approvals/export?after=...&after_id=...`; it pages oldest first.
+
 ## Database outage
 
 Symptoms: `/ready` returns 503, authenticated requests return `503 service_unavailable`,
@@ -414,7 +452,14 @@ timeout logs `drain timed out; exiting with connections still open` and exits 0.
 
 The agent runtime (`runtime/`) is a separate service with its own database and metrics.
 It validates tokens itself against the IdP's JWKS. Its API is exposed on its own
-listener and called directly today; the gateway does not proxy job traffic yet.
+listener; the gateway can proxy it as a configured `/agent` upstream route with OAuth
+exchange. The gateway does not interpret job state.
+
+The job API and the operations surface are separate listeners. `RUNTIME_BIND` carries
+`/jobs` and `/approvals`; `RUNTIME_OPS_BIND` carries `/health`, `/ready`, `/metrics`, and
+`/dashboard`. Only the API listener is reachable through `/agent`, and the operations
+service/policy should be private to monitoring and operators. On a single-listener local
+run, leave `RUNTIME_OPS_BIND` unset.
 
 - **Cold start / JWKS outage.** `/ready` returns 503 until one key set has loaded. A
   background warmup retries every 5 s, so an IdP outage keeps replicas out of rotation
@@ -423,6 +468,10 @@ listener and called directly today; the gateway does not proxy job traffic yet.
   `runtime_api_requests_total{status="503"}` and the pod logs for `JWKS`.
 - **Database outage.** `/ready` also depends on the store ping. Statements are bounded by
   `statement_timeout` 15 s and `lock_timeout` 5 s; a stuck pool shows `runtime_store_errors_total`.
+- **Leases.** The default lease is 60 s and the worker renews it every 20 s while a
+  connector runs; the sweep runs every 30 s. A crashed worker is recovered after the
+  lease expires, so recovery is bounded by lease + sweep. `RUNTIME_JOB_LEASE_MS` and
+  `RUNTIME_LEASE_SWEEP_MS` tune that SLO.
 - **Shutdown.** `SIGTERM` stops the listener, signals workers immediately, and shares one
   `RUNTIME_SHUTDOWN_DRAIN_MS` budget across HTTP drain and in-flight jobs. A job that
   outlives it recovers by lease; its next claim increments `attempts`. A deploy can
@@ -445,7 +494,7 @@ listener and called directly today; the gateway does not proxy job traffic yet.
 
 ## Deploy checklist
 
-1. `just check` is green.
+1. `just check-all` is green (gateway, runtime, and schemas).
 2. Migrations run on `serve` boot, or explicitly with `api-gateway admin migrate`;
    a failed migration aborts startup. Other admin commands do not migrate.
 3. `AUTH_PEPPER`, `ADMIN_TOKENS`, and `METRICS_TOKEN` come from the secret store, never
@@ -473,8 +522,15 @@ listener and called directly today; the gateway does not proxy job traffic yet.
 11. `DATA_AUDIT_ENABLED` is true and the data-audit tables are in the backup set. If any
     route uses a `sequence` policy, include `call_ledger`, `run_state`, and `run_tools`
     in the backup set too, and schedule `admin ledger verify` at least as often as the
-    retention window. If approvals will be used, back up the runtime approval tables
-    and export them independently before enabling a write tool; today they cascade with
-    job retention.
+    retention window.
 12. Tool policies are `off` or an explicit allow-list; a route left in `off` mode
     is a deliberate decision, not an oversight.
+13. The runtime has its own database and migrations. Run `just test-migrations-runtime`
+    before deploying, set `RUNTIME_DATABASE_URL` independently of `DATABASE_URL`, and
+    allow egress to the IdP's JWKS URL and the connector host from the runtime pod.
+    `RUNTIME_APPROVAL_TYPES` is empty until an approval policy is configured.
+14. Back up the runtime job and approval tables and page `GET /approvals/export` into an
+    append-only sink before enabling a write connector. Approval rows cascade after both
+    retention windows; the export is not a backup substitute.
+15. `RUNTIME_CONNECTOR_ALLOW_STATIC_TOKEN` stays false in production; a static token is
+    for the reference connector only.

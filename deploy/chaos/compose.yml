@@ -11,6 +11,7 @@ x-runtime-env: &runtime-env
   APP_ENV: development
   RUNTIME_DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/api_runtime
   RUNTIME_AUDIENCE: runtime
+  RUNTIME_OPS_BIND: 0.0.0.0:8082
   RUNTIME_ISSUER: http://mock-idp:8099
   RUNTIME_JWKS_URL: http://mock-idp:8099/jwks
   RUNTIME_CONNECTOR_BASE_URL: http://chaos-upstream:8080
@@ -26,7 +27,8 @@ x-runtime-env: &runtime-env
   RUNTIME_WORKER_CONCURRENCY: "2"
   RUNTIME_MAX_ATTEMPTS: "3"
   # Short enough that a killed worker returns from its lease during a local
-  # chaos run, still above the job timeout.
+  # chaos run. The worker renews the lease while the connector runs, so this
+  # can stay below the job timeout.
   RUNTIME_JOB_TIMEOUT_MS: "20000"
   RUNTIME_JOB_LEASE_MS: "5000"
   RUNTIME_LEASE_SWEEP_MS: "2000"
@@ -88,6 +90,7 @@ services:
     environment:
       <<: *runtime-env
       RUNTIME_BIND: 0.0.0.0:8082
+      RUNTIME_OPS_BIND: 0.0.0.0:8092
       RUNTIME_WORKER_ID: runtime-b
 
   runtime-expiry:
@@ -104,6 +107,7 @@ services:
     environment:
       <<: *runtime-env
       RUNTIME_BIND: 0.0.0.0:8083
+      RUNTIME_OPS_BIND: 0.0.0.0:8093
       RUNTIME_WORKER_ID: runtime-expiry
       RUNTIME_WORKER_CONCURRENCY: "1"
       RUNTIME_APPROVAL_TTL_SECS: "1"

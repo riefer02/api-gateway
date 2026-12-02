@@ -240,7 +240,7 @@ is a policy/UI choice, not a second data model.
 
 ## Implementation status
 
-v1 of this ADR is being built in slices:
+The lifecycle is wired; the remaining slices are listed at the end:
 
 - **Landed:** the immutable action intent and canonical hash (with the hash in
   the action id), risk classes, approval request/decision/consumption records,

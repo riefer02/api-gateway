@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Enforces the two dependency rules that the module layout relies on and that
-# a reviewer would otherwise have to remember. Both are greps, deliberately:
+# Enforces the dependency rules that the module layout relies on and that a
+# reviewer would otherwise have to remember. They are greps, deliberately:
 # a violation is a line in the diff, not a judgement call, and a proc-macro or
 # an extra crate would be more machinery than the rule is worth.
 

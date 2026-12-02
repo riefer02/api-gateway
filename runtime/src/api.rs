@@ -148,14 +148,18 @@ impl FromRequestParts<AppState> for Authenticated {
     }
 }
 
+/// Combined router for a single listener. Production runs `api_router` and
+/// `ops_router` on separate ports so a prefix proxy cannot reach health,
+/// metrics, or the dashboard.
 pub fn router(state: AppState) -> Router {
+    api_router(state.clone()).merge(ops_router(state))
+}
+
+/// The authenticated job/approval API. It never serves operational endpoints.
+pub fn api_router(state: AppState) -> Router {
     let max_body_bytes = state.max_body_bytes;
 
     Router::new()
-        .route("/dashboard", get(crate::dashboard::page))
-        .route("/health", get(health))
-        .route("/ready", get(ready))
-        .route("/metrics", get(metrics_endpoint))
         .route("/jobs", post(create_job))
         .route("/jobs/{id}", get(get_job).delete(cancel_job))
         .route("/jobs/{id}/approvals", get(job_approvals))
@@ -169,6 +173,17 @@ pub fn router(state: AppState) -> Router {
         )
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(middleware::from_fn(observe))
+        .with_state(state)
+}
+
+/// Probes, metrics, and the read/decision dashboard. Bind this listener to a
+/// private interface; it is not part of the job API's trust boundary.
+pub fn ops_router(state: AppState) -> Router {
+    Router::new()
+        .route("/dashboard", get(crate::dashboard::page))
+        .route("/health", get(health))
+        .route("/ready", get(ready))
+        .route("/metrics", get(metrics_endpoint))
         .with_state(state)
 }
 
@@ -227,21 +242,7 @@ async fn create_job(
     headers: HeaderMap,
     body: Result<Json<CreateJob>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = body.map_err(|rejection| {
-        // The contract documents 400 and 413 only. Extractor rejections also
-        // carry 415/422; collapsing them keeps the published surface honest.
-        let status = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            StatusCode::PAYLOAD_TOO_LARGE
-        } else {
-            StatusCode::BAD_REQUEST
-        };
-        let code = if status == StatusCode::PAYLOAD_TOO_LARGE {
-            "payload_too_large"
-        } else {
-            "bad_request"
-        };
-        ApiError::new(status, code, rejection.body_text())
-    })?;
+    let body = json_body(body)?;
     validate(&body)?;
 
     // The token's customer is the grant; the body may narrow it but never
@@ -416,7 +417,9 @@ struct ExportQuery {
     #[serde(default = "default_export_limit")]
     limit: u32,
     #[serde(default)]
-    before: Option<String>,
+    after: Option<String>,
+    #[serde(default)]
+    after_id: Option<Uuid>,
 }
 
 fn default_export_limit() -> u32 {
@@ -429,18 +432,23 @@ async fn export_approvals(
     Query(query): Query<ExportQuery>,
 ) -> Result<Json<Vec<crate::domain::ApprovalRecord>>, ApiError> {
     require_approver(&state, &claims)?;
-    let before = query
-        .before
+    let after = query
+        .after
         .as_deref()
         .map(|value| {
             time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
-                .map_err(|_| ApiError::bad_request("`before` must be RFC 3339"))
+                .map_err(|_| ApiError::bad_request("`after` must be RFC 3339"))
         })
         .transpose()?;
+    if after.is_none() && query.after_id.is_some() {
+        return Err(ApiError::bad_request(
+            "`after_id` requires an `after` timestamp",
+        ));
+    }
     Ok(Json(
         state
             .approvals
-            .export(&claims.tenant_id, before, query.limit)
+            .export(&claims.tenant_id, after, query.after_id, query.limit)
             .await?,
     ))
 }
@@ -456,8 +464,9 @@ async fn decide_approval(
     State(state): State<AppState>,
     Authenticated(claims): Authenticated,
     Path(id): Path<String>,
-    Json(body): Json<DecisionRequest>,
+    body: Result<Json<DecisionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let body = json_body(body)?;
     require_approver(&state, &claims)?;
     let id = parse_id(&id)?;
     let decision = Decision::parse(&body.decision)
@@ -517,8 +526,9 @@ async fn decide_item(
     State(state): State<AppState>,
     Authenticated(claims): Authenticated,
     Path((id, action_id)): Path<(String, String)>,
-    Json(body): Json<DecisionRequest>,
+    body: Result<Json<DecisionRequest>, JsonRejection>,
 ) -> Result<Json<crate::domain::ApprovalRecord>, ApiError> {
+    let body = json_body(body)?;
     require_approver(&state, &claims)?;
     let id = parse_id(&id)?;
     let action_id = crate::domain::ActionId::try_from(action_id)
@@ -585,8 +595,9 @@ async fn revoke_approval(
     State(state): State<AppState>,
     Authenticated(claims): Authenticated,
     Path(id): Path<String>,
-    Json(body): Json<RevokeRequest>,
+    body: Result<Json<RevokeRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let body = json_body(body)?;
     require_approver(&state, &claims)?;
     let id = parse_id(&id)?;
     let admission = state
@@ -618,7 +629,50 @@ async fn revoke_approval(
     );
     metrics::counter!(metric_names::APPROVALS_REVOKED_TOTAL).increment(1);
 
+    // Revocation is only a release gate before consumption. Once the worker is
+    // executing, the event is recorded but it cannot stop the connector.
+    let stopped = job.state == crate::domain::JobState::Failed
+        && job
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == "approval_revoked");
+    if !stopped {
+        return Err(ApiError::conflict(
+            "the approval was revoked, but the job is already executing",
+        ));
+    }
+
     Ok((StatusCode::ACCEPTED, Json(JobView::from(job))).into_response())
+}
+
+/// Extractors reject missing content types and malformed bodies with plain
+/// text and 415/422. The published contract is the JSON error envelope with a
+/// 400, so normalize every rejection through one place.
+fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+    body.map(|Json(value)| value)
+        .map_err(|rejection| {
+            let status = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            let code = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                "payload_too_large"
+            } else {
+                "bad_request"
+            };
+            ApiError::new(status, code, rejection.body_text())
+        })
+}
+
+/// A tenant is not an authorization boundary for job reads. The requester and
+/// approvers may see a job; everyone else gets the same 404 as a missing row.
+fn require_job_access(state: &AppState, claims: &Claims, job: &Job) -> Result<(), ApiError> {
+    if state.policy.is_approver(claims) || job.subject.as_deref() == Some(claims.subject.as_str()) {
+        Ok(())
+    } else {
+        Err(ApiError::not_found())
+    }
 }
 
 fn require_approver(state: &AppState, claims: &Claims) -> Result<(), ApiError> {
@@ -639,6 +693,7 @@ async fn get_job(
         .store
         .get(&claims.tenant_id, id)
         .await?;
+    require_job_access(&state, &claims, &job)?;
 
     Ok(Json(JobView::from(job)))
 }
@@ -649,6 +704,11 @@ async fn cancel_job(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
+    let job = state
+        .store
+        .get(&claims.tenant_id, id)
+        .await?;
+    require_job_access(&state, &claims, &job)?;
     let cancellation = state
         .store
         .cancel(&claims.tenant_id, id)

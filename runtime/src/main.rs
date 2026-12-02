@@ -179,7 +179,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ))
     });
 
-    let app = api::router(api::AppState {
+    let state = api::AppState {
         store: jobs,
         approvals,
         admission,
@@ -191,10 +191,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         metrics,
         heartbeat,
         worker_stale: config.worker_stale,
-    });
+    };
+    let (api_app, ops_app) = match config.ops_bind {
+        Some(_) => (api::api_router(state.clone()), Some(api::ops_router(state))),
+        None => (api::router(state), None),
+    };
 
-    let listener = tokio::net::TcpListener::bind(config.bind).await?;
-    tracing::info!(bind = %config.bind, "runtime listening");
+    let api_listener = tokio::net::TcpListener::bind(config.bind).await?;
+    tracing::info!(bind = %config.bind, "runtime API listening");
 
     let shutdown_at = std::sync::Arc::new(std::sync::OnceLock::new());
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -216,7 +220,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut stop_rx = stop_rx;
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+    let api_server = axum::serve(api_listener, api_app).with_graceful_shutdown(async move {
         let _ = stop_rx.wait_for(|stop| *stop).await;
     });
 
@@ -229,15 +233,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::sleep(drain).await;
     };
 
-    tokio::select! {
-        result = server => match result {
-            Ok(()) => {}
-            Err(error) => tracing::error!(%error, "runtime HTTP server stopped with an error"),
-        },
-        _ = drain_deadline => tracing::warn!(
-            "runtime HTTP drain timed out after {} ms; closing open connections",
-            config.shutdown_drain.as_millis()
-        ),
+    match (config.ops_bind, ops_app) {
+        (Some(ops_bind), Some(ops_app)) => {
+            let ops_listener = tokio::net::TcpListener::bind(ops_bind).await?;
+            tracing::info!(bind = %ops_bind, "runtime operations listening");
+            let mut ops_stop = stop_tx.subscribe();
+            let ops_server =
+                axum::serve(ops_listener, ops_app).with_graceful_shutdown(async move {
+                    let _ = ops_stop.wait_for(|stop| *stop).await;
+                });
+
+            tokio::select! {
+                result = api_server => match result {
+                    Ok(()) => {}
+                    Err(error) => tracing::error!(%error, "runtime API server stopped with an error"),
+                },
+                result = ops_server => match result {
+                    Ok(()) => {}
+                    Err(error) => tracing::error!(%error, "runtime operations server stopped with an error"),
+                },
+                _ = drain_deadline => tracing::warn!(
+                    "runtime HTTP drain timed out after {} ms; closing open connections",
+                    config.shutdown_drain.as_millis()
+                ),
+            }
+        }
+        _ => {
+            tokio::select! {
+                result = api_server => match result {
+                    Ok(()) => {}
+                    Err(error) => tracing::error!(%error, "runtime HTTP server stopped with an error"),
+                },
+                _ = drain_deadline => tracing::warn!(
+                    "runtime HTTP drain timed out after {} ms; closing open connections",
+                    config.shutdown_drain.as_millis()
+                ),
+            }
+        }
     }
     // Also covers a serve error before any signal arrived.
     let _ = shutdown_tx.send(true);

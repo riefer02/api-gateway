@@ -46,7 +46,7 @@ wait_ready() {
 
 echo "starting two replicas…"
 ADMIN_TOKENS="ops:${ADMIN_TOKEN}" \
-  docker compose --profile replicas up -d --build >/dev/null
+  docker compose --profile replicas up -d --build gateway gateway-b >/dev/null
 
 wait_ready "$A" "replica a"
 wait_ready "$B" "replica b"

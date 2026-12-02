@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    domain::{ActionIntent, Actor, ApprovalMode, Decision, Job, NewJob, RiskClass},
+    domain::{ActionIntent, Actor, ApprovalMode, ApprovalRecord, Decision, Job, NewJob, RiskClass},
     engine::{Connector, ConnectorError, EchoConnector, UnconfiguredConnector},
     evidence::RecordingSink,
     store::{InMemoryApprovalStore, NewApproval, memory::InMemoryJobStore},
@@ -21,16 +21,6 @@ fn new_job() -> NewJob {
         parent_trace_flags: None,
         idempotency: None,
     }
-}
-
-#[test]
-fn lease_deadlines_keep_sub_second_precision() {
-    let before = time::OffsetDateTime::now_utc();
-    let deadline = lease_deadline(Duration::from_millis(1_500));
-    let delta = deadline - before;
-
-    assert!(delta >= time::Duration::milliseconds(1_499));
-    assert!(delta <= time::Duration::milliseconds(2_000));
 }
 
 fn config() -> WorkerConfig {
@@ -215,6 +205,134 @@ async fn an_approved_job_consumes_its_approval_before_running() {
     );
 }
 
+/// Fails every approval read the way an unavailable database does. The job
+/// must be requeued, not failed, because the approval may still be valid.
+struct UnavailableApprovalStore;
+
+#[async_trait]
+impl ApprovalStore for UnavailableApprovalStore {
+    async fn create(&self, _: NewApproval) -> Result<ApprovalRecord, ApprovalStoreError> {
+        panic!("not used")
+    }
+    async fn get(&self, _: &str, _: Uuid) -> Result<ApprovalRecord, ApprovalStoreError> {
+        panic!("not used")
+    }
+    async fn decide(
+        &self,
+        _: &str,
+        _: Uuid,
+        _: time::OffsetDateTime,
+        _: Actor,
+        _: Decision,
+        _: Option<String>,
+    ) -> Result<ApprovalRecord, ApprovalStoreError> {
+        panic!("not used")
+    }
+    async fn decide_item(
+        &self,
+        _: &str,
+        _: Uuid,
+        _: &crate::domain::ActionId,
+        _: time::OffsetDateTime,
+        _: Actor,
+        _: Decision,
+        _: Option<String>,
+    ) -> Result<ApprovalRecord, ApprovalStoreError> {
+        panic!("not used")
+    }
+    async fn consume(
+        &self,
+        _: &str,
+        _: Uuid,
+        _: time::OffsetDateTime,
+        _: &ActionIntent,
+        _: u32,
+        _: &Claim,
+    ) -> Result<crate::domain::ApprovalConsumption, ApprovalStoreError> {
+        panic!("not used")
+    }
+    async fn revoke(
+        &self,
+        _: &str,
+        _: Uuid,
+        _: time::OffsetDateTime,
+        _: Actor,
+        _: Option<String>,
+    ) -> Result<ApprovalRecord, ApprovalStoreError> {
+        panic!("not used")
+    }
+    async fn record_outcome(
+        &self,
+        _: &str,
+        _: Uuid,
+        _: &ActionIntent,
+        _: u32,
+        _: bool,
+        _: Option<String>,
+        _: time::OffsetDateTime,
+    ) -> Result<crate::domain::ApprovalEvent, ApprovalStoreError> {
+        panic!("not used")
+    }
+    async fn pending(
+        &self,
+        _: &str,
+        _: time::OffsetDateTime,
+        _: u32,
+    ) -> Result<Vec<crate::domain::ApprovalSummary>, ApprovalStoreError> {
+        panic!("not used")
+    }
+    async fn for_job(&self, _: &str, _: Uuid) -> Result<Vec<ApprovalRecord>, ApprovalStoreError> {
+        Err(ApprovalStoreError::Store(sqlx::Error::RowNotFound))
+    }
+    async fn export(
+        &self,
+        _: &str,
+        _: Option<time::OffsetDateTime>,
+        _: Option<Uuid>,
+        _: u32,
+    ) -> Result<Vec<ApprovalRecord>, ApprovalStoreError> {
+        panic!("not used")
+    }
+}
+
+#[tokio::test]
+async fn a_transient_approval_store_failure_requeues_the_job() {
+    let store = InMemoryJobStore::new();
+    let job = store
+        .create(new_job())
+        .await
+        .expect("job");
+    let engine = Engine::new(Arc::new(EchoConnector));
+    let evidence = RecordingSink::new();
+
+    assert!(
+        process_one(
+            &store,
+            &UnavailableApprovalStore,
+            None,
+            &engine,
+            &evidence,
+            &config(),
+        )
+        .await
+        .expect("processed")
+    );
+
+    let retried = store
+        .get("acme", job.id)
+        .await
+        .expect("job");
+    assert_eq!(retried.state, JobState::Queued);
+    let error = retried.error.expect("error");
+    assert_eq!(error.code, "approval_store_unavailable");
+    assert_eq!(error.message, "approval store unavailable");
+    assert!(
+        evidence
+            .event_types()
+            .contains(&"runtime.job.retry".to_owned())
+    );
+}
+
 #[tokio::test]
 async fn an_unapproved_job_does_not_reach_the_connector() {
     let store = InMemoryJobStore::new();
@@ -288,10 +406,7 @@ async fn a_denied_manifest_item_is_not_consumed_or_executed() {
         .await
         .expect("job");
     let claimed = store
-        .claim_next(
-            "worker-test",
-            time::OffsetDateTime::now_utc() + time::Duration::seconds(30),
-        )
+        .claim_next("worker-test", std::time::Duration::from_secs(30))
         .await
         .expect("claim")
         .expect("job");
@@ -579,15 +694,12 @@ async fn a_job_over_the_attempt_cap_fails_without_executing() {
     // Two abandoned attempts: claim and requeue each time.
     for _ in 0..2 {
         store
-            .claim_next(
-                "dead-worker",
-                time::OffsetDateTime::now_utc() - time::Duration::seconds(1),
-            )
+            .claim_next("dead-worker", std::time::Duration::ZERO)
             .await
             .expect("claim")
             .expect("job");
         store
-            .requeue_expired(time::OffsetDateTime::now_utc())
+            .requeue_expired()
             .await
             .expect("requeue");
     }

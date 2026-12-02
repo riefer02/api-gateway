@@ -5,6 +5,7 @@ metadata:
 data:
   APP_ENV: production
   RUNTIME_BIND: 0.0.0.0:8081
+  RUNTIME_OPS_BIND: 0.0.0.0:8082
   RUNTIME_AUDIENCE: runtime
   RUNTIME_ISSUER: https://issuer.example
   RUNTIME_JWKS_URL: https://issuer.example/.well-known/jwks.json
@@ -28,7 +29,6 @@ data:
   RUNTIME_WORKER_CONCURRENCY: "4"
   RUNTIME_DB_MAX_CONNECTIONS: "10"
   RUNTIME_JOB_RETENTION_DAYS: "30"
-  LOG_FORMAT: json
 ---
 apiVersion: v1
 kind: Secret
@@ -69,26 +69,34 @@ spec:
           type: RuntimeDefault
       containers:
         - name: runtime
-          image: ghcr.io/example/api-runtime:0.2.0
+          image: ghcr.io/example/api-runtime:0.2.1
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
               containerPort: 8081
+            - name: ops
+              containerPort: 8082
           envFrom:
             - configMapRef:
                 name: api-runtime
             - secretRef:
                 name: api-runtime
+          startupProbe:
+            httpGet:
+              path: /health
+              port: ops
+            periodSeconds: 5
+            failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /ready
-              port: http
+              port: ops
             periodSeconds: 5
             failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /health
-              port: http
+              port: ops
             periodSeconds: 10
             failureThreshold: 3
           resources:
@@ -132,5 +140,66 @@ spec:
     app.kubernetes.io/name: api-runtime
   ports:
     - name: metrics
-      port: 8081
-      targetPort: http
+      port: 8082
+      targetPort: ops
+---
+# Default-deny the runtime, then allow the gateway and monitoring to reach the
+# job/approval API. Adjust namespace labels for your deployment.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-runtime
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: api-runtime
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Same namespace by default. Use a namespaceSelector if the gateway runs in
+    # a different namespace.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: api-gateway
+      ports:
+        - protocol: TCP
+          port: 8081
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8082
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: data
+      ports:
+        - protocol: TCP
+          port: 5432
+    # In-cluster services and the OTLP collector.
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 4317
+    # The IdP's JWKS and any external connector. Replace the placeholder with
+    # their CIDRs; a public issuer is not a pod IP and is otherwise denied, so
+    # `/ready` never leaves 503.
+    # - to:
+    #     - ipBlock:
+    #         cidr: 203.0.113.0/24
+    #   ports:
+    #     - protocol: TCP
+    #       port: 443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53

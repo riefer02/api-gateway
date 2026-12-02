@@ -43,9 +43,9 @@ runtime executes and proves.
 | External egress policy | — | Routes through the proxy | Proxy owns |
 
 The table is the target ownership. v1 does not implement refresh, persisted delegated
-tokens, or gateway job-API proxying; the approval lifecycle and progress checkpoint are
-implemented, and the gateway runtime route is a configured upstream rather than a
-control-plane feature. See "The runtime" below.
+tokens, or a first-class gateway admission/grant; the approval lifecycle and progress
+checkpoint are implemented, and the gateway can proxy the runtime API as a configured
+upstream route rather than a control-plane feature. See "The runtime" below.
 
 ### The gateway
 

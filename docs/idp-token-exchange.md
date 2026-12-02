@@ -33,8 +33,9 @@ Sources:
 ## What this means for the contract
 
 None of the admission-time grant below is implemented yet: the runtime API is called
-directly today, and the gateway neither mints nor proxies job tokens. This is the target
-contract referenced by [ADR 0008](adr/0008-agent-runtime-boundary.md).
+directly today, the gateway does not mint job tokens or enforce a ceiling, and a
+configured `/agent` upstream route only proxies the call. This is the target contract
+referenced by [ADR 0008](adr/0008-agent-runtime-boundary.md).
 
 **v1 should not depend on refresh.** The only portable contract is:
 

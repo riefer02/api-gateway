@@ -1,8 +1,8 @@
 # ADR 0013 — Job-scoped connector credentials
 
-Status: proposed · 2026-12-02 · the `CredentialProvider` seam and the static development
-provider are implemented; the production adapter is waiting on the first IdP/write
-connector.
+Status: accepted · 2026-12-02 · the `CredentialProvider` seam, static development
+provider, and redaction/failure tests are implemented. The production adapter waits on
+the first IdP/write connector.
 
 ## Context
 

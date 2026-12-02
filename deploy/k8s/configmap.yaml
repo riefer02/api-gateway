@@ -16,15 +16,18 @@ data:
   ADMIN_TIMEOUT_SECS: "10"
   AUDIT_RETENTION_DAYS: "90"
   AUTH_CACHE_TTL_SECS: "30"
-  UPSTREAM_ALLOW_HOSTS: billing.internal,swapi.dev
+  # External hosts need an egress rule in networkpolicy.yaml; the demo
+  # upstream belongs in a local overlay, not this production sample.
+  UPSTREAM_ALLOW_HOSTS: billing.internal
   # Internal services may be HTTP; set this to false only when the network is
   # the boundary. The default in production is true.
   UPSTREAM_REQUIRE_HTTPS: "true"
   ROUTE_REFRESH_INTERVAL_MS: "2000"
   RATE_LIMIT_BACKEND: local
-  # Approximation for the two-replica baseline. HPA can scale above this, and
-  # a shared limiter is still the real fix.
-  RATE_LIMIT_REPLICAS: "2"
+  # Per-replica limits are divided by this value. Match the HPA maximum so the
+  # cluster-wide ceiling is never above the configured rate; a shared limiter
+  # is still the real fix.
+  RATE_LIMIT_REPLICAS: "5"
   RATE_LIMIT_IP_PER_MINUTE: "600"
   RATE_LIMIT_TENANT_PER_MINUTE: "6000"
   RATE_LIMIT_USER_PER_MINUTE: "600"
@@ -39,7 +42,9 @@ data:
   STREAM_IDLE_TIMEOUT_SECS: "60"
   HEADER_READ_TIMEOUT_SECS: "10"
   MAX_CONNECTIONS: "1024"
-  # Your ingress controller's pod CIDR; empty trusts nobody.
+  # Set this to the ingress controller's pod CIDR, or every client shares the
+  # ingress pod's rate-limit bucket. Empty trusts no forwarding header, which
+  # means the gateway sees the ingress as the caller.
   TRUSTED_PROXIES: ""
   # Exact browser origins; leave empty for server-to-server connectors.
   CORS_ALLOWED_ORIGINS: ""

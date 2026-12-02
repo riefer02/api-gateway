@@ -137,14 +137,14 @@ async fn request_deadline_uses_the_envelope() {
         .await
         .unwrap();
 
-    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
 
     let body = to_bytes(response.into_body(), 4096)
         .await
         .unwrap();
     let body = String::from_utf8(body.to_vec()).unwrap();
 
-    assert!(body.contains("\"code\":\"request_timeout\""));
+    assert!(body.contains("\"code\":\"upstream_timeout\""));
 }
 
 #[tokio::test]

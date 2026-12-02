@@ -16,7 +16,6 @@ pub use approval::{
 use std::time::Duration;
 
 use async_trait::async_trait;
-use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::{Job, JobState, Transition};
@@ -57,17 +56,14 @@ pub trait JobStore: Send + Sync {
     async fn get(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError>;
     async fn cancel(&self, tenant_id: &str, id: Uuid) -> Result<Cancellation, StoreError>;
     /// The oldest queued job, moved to `running` under a lease. At most one
-    /// caller wins. `lease_expires_at` is computed by the caller so the claim
-    /// and the sweep use one clock.
-    async fn claim_next(
-        &self,
-        worker_id: &str,
-        lease_expires_at: OffsetDateTime,
-    ) -> Result<Option<Job>, StoreError>;
+    /// caller wins. The store computes the deadline from its own clock, so the
+    /// claim and the sweep cannot disagree because of replica skew.
+    async fn claim_next(&self, worker_id: &str, lease: Duration)
+    -> Result<Option<Job>, StoreError>;
 
     /// Returns running jobs whose lease expired to the queue. A crashed worker
     /// must not strand a job in `running`.
-    async fn requeue_expired(&self, now: OffsetDateTime) -> Result<u64, StoreError>;
+    async fn requeue_expired(&self) -> Result<u64, StoreError>;
 
     async fn transition(
         &self,
@@ -82,7 +78,7 @@ pub trait JobStore: Send + Sync {
         &self,
         tenant_id: &str,
         id: Uuid,
-        expires_at: OffsetDateTime,
+        lease: Duration,
         claim: &Claim,
     ) -> Result<(), StoreError>;
 

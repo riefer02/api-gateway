@@ -273,8 +273,14 @@ async fn handle(
             state
                 .breakers
                 .record_failure(&route.upstream.id);
+            metrics::counter!(
+                crate::metric_names::UPSTREAM_REQUESTS_TOTAL,
+                "upstream" => route.upstream.id.clone(),
+                "status" => "504",
+            )
+            .increment(1);
 
-            Err(AppError::RequestTimeout)
+            Err(AppError::UpstreamTimeout)
         }
     }
 }

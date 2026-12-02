@@ -39,13 +39,15 @@ durable identity; it does not reuse the gateway's `run_id`.
     covers the runtime job table and the gateway `run_state`.
   - Approval request and decision timestamps are supplied by the caller and covered
     by the record hash, truncated to microseconds before hashing so the stored row
-    verifies. They are retention-cascaded from the job, not swept on their own clock.
-  - Application-generated `occurred_at` (gateway data audit, ledger rows) uses
-    the replica clock, and retention for those rows compares against the replica
-    clock.
-  - The runtime lease deadline is computed from the replica clock, stored, and
-    compared to the replica clock; the fencing token, not the timestamp, decides
-    ownership.
+    verifies. Retention is measured from request `created_at`; approval rows are not
+    swept on their own clock and cascade when the parent job is pruned.
+  - Gateway data audit uses the application-generated `occurred_at`, and retention for
+    those rows compares against the replica clock.
+  - Gateway ledger retention uses the database-written `run_state.updated_at` and
+    database `now()`, even though the ledger's own `occurred_at` is hashed material.
+  - The runtime lease deadline is computed and compared by the store that owns the
+    row (`now()` in Postgres), so replica clock skew cannot expire a live lease or
+    keep a dead one alive; the fencing token, not the timestamp, decides ownership.
 - **Precision is microseconds.** Postgres `timestamptz` stores microseconds; the
   ledger truncates `occurred_at` before hashing, and the runtime truncates
   evidence `occurred_at` before emitting. Nanosecond values would not round-trip
@@ -159,7 +161,8 @@ triggers. A configured job type is admitted as `awaiting_approval`; an approver 
 decides, or revokes; an expiry sweep fails overdue requests; the worker consumes the
 exact approved action under its lease before executing and records an append-only
 outcome. Approval events are emitted for requested/granted/denied/consumed/revoked/
-expired/outcome. `/dashboard` is a thin client over these JSON endpoints. Per-item
+expired/outcome. `/dashboard` on the operations listener is a thin client over these
+JSON endpoints. Per-item
 manifest decisions and the connector checkpoint are wired
 ([ADR 0012](adr/0012-action-bound-approvals.md)).
 
@@ -184,17 +187,17 @@ on `job_id`. A `DELETE` on a job that is already terminal does not emit a
 | Gateway call ledger | Gateway | `DATA_AUDIT_RETENTION_DAYS`; whole runs |
 | Gateway control audit | Gateway | `AUDIT_RETENTION_DAYS`; append-only chain |
 | Runtime jobs | Runtime | `RUNTIME_JOB_RETENTION_DAYS`; `0` keeps forever |
-| Runtime approvals | Runtime | cascade with the parent job; not an independent audit policy |
+| Runtime approvals | Runtime | `RUNTIME_APPROVAL_RETENTION_DAYS`; then cascade with the parent job |
 
 Gateway ledger retention removes whole runs so a retained chain starts at
 `seq = 1`. Runtime retention removes terminal jobs; a reused idempotency key
 after retention starts a new job by design.
 
 Approval records (`action_intents`, requests, decisions, consumptions) reference `jobs`
-with `ON DELETE CASCADE`. They disappear with the terminal job under
-`RUNTIME_JOB_RETENTION_DAYS`, which is acceptable for the current slice but not a
-production approval-audit policy: export them or give them independent retention before
-enabling write tools.
+with `ON DELETE CASCADE`, but the parent job is kept until both its own retention window
+and `RUNTIME_APPROVAL_RETENTION_DAYS` from the latest approval activity have elapsed. The rows then
+disappear with the job. `GET /approvals/export` is the path to a longer append-only
+archive.
 
 ### Shutdown
 
@@ -229,7 +232,8 @@ enabling write tools.
   `OTEL_EXPORTER_OTLP_ENDPOINT` is set; the example collector still needs a
   filelog receiver for evidence.
 - `runtime.job.progress` is emitted when the connector checkpoints.
-- `expired` is reserved and not emitted.
+- The job state `expired` is reserved; approval expiry emits
+  `runtime.job.approval_expired`.
 - The runtime validates access tokens against a cached JWKS; issuer, audience,
   leeway, and claim names are configuration. The read-only reference connector is
   enabled by configuration; the egress proxy is not wired.

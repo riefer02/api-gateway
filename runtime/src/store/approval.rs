@@ -167,12 +167,14 @@ pub trait ApprovalStore: Send + Sync {
         tenant_id: &str,
         job_id: Uuid,
     ) -> Result<Vec<ApprovalRecord>, ApprovalStoreError>;
-    /// Oldest-first audit export with a `before` cursor. The caller bounds the
-    /// page; export is a read model, not a retention substitute.
+    /// Oldest-first audit export with an `after` cursor. Pair `after` with
+    /// `after_id` to page rows that share a timestamp; export is a read model,
+    /// not a retention substitute.
     async fn export(
         &self,
         tenant_id: &str,
-        before: Option<OffsetDateTime>,
+        after: Option<OffsetDateTime>,
+        after_id: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<ApprovalRecord>, ApprovalStoreError>;
 }
@@ -874,9 +876,9 @@ impl ApprovalStore for PgApprovalStore {
         }
 
         insert_approval_records(&mut transaction, &request, &new.actions).await?;
+        let record = record_for(&mut transaction, request).await?;
         transaction.commit().await?;
-        self.get(&request.tenant_id, request.id)
-            .await
+        Ok(record)
     }
 
     async fn get(&self, tenant_id: &str, id: Uuid) -> Result<ApprovalRecord, ApprovalStoreError> {
@@ -901,6 +903,23 @@ impl ApprovalStore for PgApprovalStore {
         let request = request_by_id(&mut transaction, tenant_id, id, true).await?;
 
         if now >= request.expires_at {
+            if blocking_event(&mut transaction, id)
+                .await?
+                .is_none()
+            {
+                let event = ApprovalEvent::new(
+                    id,
+                    None,
+                    ApprovalEventKind::Expired,
+                    None,
+                    None,
+                    None,
+                    None,
+                    now,
+                )?;
+                insert_event(&mut transaction, &event).await?;
+            }
+            transaction.commit().await?;
             return Err(ApprovalError::Expired.into());
         }
         if let Some(kind) = blocking_event(&mut transaction, id).await? {
@@ -940,8 +959,9 @@ impl ApprovalStore for PgApprovalStore {
         .execute(&mut *transaction)
         .await?;
 
+        let record = record_for(&mut transaction, request).await?;
         transaction.commit().await?;
-        self.get(tenant_id, id).await
+        Ok(record)
     }
 
     async fn decide_item(
@@ -1012,8 +1032,9 @@ impl ApprovalStore for PgApprovalStore {
         .execute(&mut *transaction)
         .await?;
 
+        let record = record_for(&mut transaction, request).await?;
         transaction.commit().await?;
-        self.get(tenant_id, id).await
+        Ok(record)
     }
 
     async fn consume(
@@ -1079,7 +1100,8 @@ impl ApprovalStore for PgApprovalStore {
         let claimed: Option<i32> = sqlx::query_scalar(
             "SELECT 1 FROM jobs
              WHERE tenant_id = $1 AND id = $2 AND state = 'running'
-               AND claimed_by = $3 AND lease_id = $4",
+               AND claimed_by = $3 AND lease_id = $4
+             FOR SHARE",
         )
         .bind(tenant_id)
         .bind(request.job_id)
@@ -1342,7 +1364,8 @@ impl ApprovalStore for PgApprovalStore {
     async fn export(
         &self,
         tenant_id: &str,
-        before: Option<OffsetDateTime>,
+        after: Option<OffsetDateTime>,
+        after_id: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<ApprovalRecord>, ApprovalStoreError> {
         let limit = i64::from(limit.clamp(1, 500));
@@ -1350,12 +1373,15 @@ impl ApprovalStore for PgApprovalStore {
         let rows = sqlx::query(
             "SELECT id FROM approval_requests
              WHERE tenant_id = $1
-               AND ($2::timestamptz IS NULL OR created_at < $2)
+               AND ($2::timestamptz IS NULL
+                    OR created_at > $2
+                    OR (created_at = $2 AND $3::uuid IS NOT NULL AND id > $3))
              ORDER BY created_at, id
-             LIMIT $3",
+             LIMIT $4",
         )
         .bind(tenant_id)
-        .bind(before)
+        .bind(after)
+        .bind(after_id)
         .bind(limit)
         .fetch_all(&mut *transaction)
         .await?;
@@ -1402,9 +1428,10 @@ impl ApprovalStore for PgApprovalStore {
             now,
         )?;
         insert_event(&mut transaction, &event).await?;
+        let record = record_for(&mut transaction, request).await?;
         transaction.commit().await?;
 
-        self.get(tenant_id, id).await
+        Ok(record)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1616,8 +1643,8 @@ impl AdmissionStore for PgApprovalStore {
         };
         let job = row_to_job(&row)?;
 
+        let record = record_for(&mut transaction, request).await?;
         transaction.commit().await?;
-        let record = self.get(tenant_id, approval_id).await?;
 
         Ok((record, job))
     }
@@ -1693,11 +1720,9 @@ impl AdmissionStore for PgApprovalStore {
         .await?
         .ok_or(StoreError::LeaseLost)?;
         let job = row_to_job(&row)?;
+        let record = record_for(&mut transaction, request).await?;
         transaction.commit().await?;
 
-        let record = self
-            .get(&job.tenant_id, request.id)
-            .await?;
         Ok((job, record))
     }
 
@@ -1760,8 +1785,8 @@ impl AdmissionStore for PgApprovalStore {
             }
         };
 
+        let record = record_for(&mut transaction, request).await?;
         transaction.commit().await?;
-        let record = self.get(tenant_id, approval_id).await?;
 
         Ok((record, job))
     }
@@ -1821,21 +1846,15 @@ impl AdmissionStore for PgApprovalStore {
             .fetch_optional(&mut *transaction)
             .await?;
             if let Some(job_row) = job_row {
-                updated.push((approval_id, row_to_job(&job_row)?));
+                let job = row_to_job(&job_row)?;
+                let request =
+                    request_by_id(&mut transaction, &tenant_id, approval_id, false).await?;
+                updated.push((record_for(&mut transaction, request).await?, job));
             }
         }
         transaction.commit().await?;
 
-        let mut records = Vec::with_capacity(updated.len());
-        for (approval_id, job) in updated {
-            records.push((
-                self.get(&job.tenant_id, approval_id)
-                    .await?,
-                job,
-            ));
-        }
-
-        Ok(records)
+        Ok(updated)
     }
 }
 
@@ -1929,6 +1948,23 @@ impl ApprovalStore for InMemoryApprovalStore {
             .ok_or(ApprovalError::NotFound)?;
 
         if now >= record.request.expires_at {
+            if !record
+                .events
+                .iter()
+                .any(|event| event.kind == ApprovalEventKind::Expired)
+            {
+                let event = ApprovalEvent::new(
+                    id,
+                    None,
+                    ApprovalEventKind::Expired,
+                    None,
+                    None,
+                    None,
+                    None,
+                    now,
+                )?;
+                record.events.push(event);
+            }
             return Err(ApprovalError::Expired.into());
         }
         if record
@@ -2102,7 +2138,8 @@ impl ApprovalStore for InMemoryApprovalStore {
     async fn export(
         &self,
         tenant_id: &str,
-        before: Option<OffsetDateTime>,
+        after: Option<OffsetDateTime>,
+        after_id: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<ApprovalRecord>, ApprovalStoreError> {
         let mut records: Vec<ApprovalRecord> = self
@@ -2112,7 +2149,11 @@ impl ApprovalStore for InMemoryApprovalStore {
             .values()
             .filter(|record| {
                 record.request.tenant_id == tenant_id
-                    && before.is_none_or(|before| record.request.created_at < before)
+                    && after.is_none_or(|after| {
+                        record.request.created_at > after
+                            || (record.request.created_at == after
+                                && after_id.is_some_and(|after_id| record.request.id > after_id))
+                    })
             })
             .cloned()
             .collect();
@@ -2240,10 +2281,12 @@ impl ApprovalStore for InMemoryApprovalStore {
                 record.request.tenant_id == tenant_id
                     && record.decision.is_none()
                     && record.request.expires_at > now
-                    && !record
-                        .events
-                        .iter()
-                        .any(|event| event.kind == ApprovalEventKind::Revoked)
+                    && !record.events.iter().any(|event| {
+                        matches!(
+                            event.kind,
+                            ApprovalEventKind::Revoked | ApprovalEventKind::Expired
+                        )
+                    })
             })
             .map(ApprovalRecord::summary)
             .collect();

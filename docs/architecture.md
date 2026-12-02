@@ -67,7 +67,8 @@ hashes, and `store/approval.rs` owns `action_intents`, `approval_requests`,
 `approval_request_items`, `approval_decisions`, and `approval_consumptions`. The job
 state machine has `awaiting_approval`; `AdmissionStore` provides atomic admission and
 decision transactions. The API gates configured job types, exposes pending/per-job read endpoints to an
-approver role, serves a dependency-free dashboard at `/dashboard`, records
+approver role, serves a dependency-free dashboard at `/dashboard` on its operations
+listener (never the job API prefix), records
 revocation/expiry/outcome events, per-item manifest decisions, and the worker consumes
 the approved action under its lease before executing. A connector can return
 `NeedsApproval`; the worker parks the job and resumes with the consumed actions.
@@ -98,7 +99,7 @@ Tests may import anything.
    └──► routing  (route compilation rules)
 ```
 
-Rules that are checked by `scripts/check-architecture.sh`:
+Rules checked by `scripts/check-architecture.sh`:
 
 - **`state` is the composition root, and nothing it composes imports it.** `auth`,
   `proxy`, `routing`, `limits`, `retry`, `net`, `mcp` and `error` must not name
@@ -115,6 +116,8 @@ Rules that are checked by `scripts/check-architecture.sh`:
 - **`evidence` is a read-only projection.** It maps the audit read model into the
   cross-service envelope; it owns no state, writes nothing, and may read `audit`. The CLI
   is its only production caller; it must not grow into a second audit store.
+
+The last two are review rules, not automated checks: keep them true in review.
 
 `config` is a leaf and a hub at once: it may only depend on `net` (for egress parsing),
 and everyone may depend on it. That is what lets a new setting be added in one file.
@@ -247,14 +250,17 @@ here.
   caller (ADR 0007).
 - **The JWKS and exchange caches are per replica.** An IdP outage is absorbed per replica
   and a cold replica re-fetches on first use.
-- **Approval records cascade with job retention.** `action_intents`, requests, decisions,
-  and consumptions reference `jobs` with `ON DELETE CASCADE`. That is acceptable for the
-  current slice but it is not a production audit policy; export approvals or give them
-  independent retention before write tools ship (ADR 0012).
+- **Approvals have their own retention window, then cascade.** A terminal job is kept
+  until both `RUNTIME_JOB_RETENTION_DAYS` and `RUNTIME_APPROVAL_RETENTION_DAYS` (measured
+  from the latest approval activity) elapse; `action_intents`, requests, decisions, and consumptions
+  then cascade with the job. `GET /approvals/export` exists for a longer append-only
+  archive; without one, the database rows remain the only record (ADR 0012).
 
 ## Enforcement
 
-`just check` runs everything CI runs:
+`just check` is the gateway gate; `just check-all` adds the runtime workspace and the
+JSON Schema/OpenAPI check. CI also runs migration round-trips, alert parsing, actionlint,
+and image builds, which no single local recipe covers.
 
 | Check | Catches |
 |---|---|
@@ -285,7 +291,7 @@ make them wrong:
 - 0010 runtime substrate and repository layout (separate service, Postgres state machine)
 - 0011 independent Cargo workspaces per service (separate lockfiles and gates)
 - 0012 action-bound human approvals (admission, decisions, per-item decisions, revocation/expiry/outcomes, dashboard, retention, checkpoint wired)
-- 0013 job-scoped connector credentials (proposed; blocks the first write connector)
+- 0013 job-scoped connector credentials (accepted; the production provider waits on the first write connector)
 
 Cross-service correlation and the evidence envelope are specified in
 [observability-evidence.md](observability-evidence.md).

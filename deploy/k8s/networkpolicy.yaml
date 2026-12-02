@@ -46,6 +46,10 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+        # The runtime listener when the /agent route is enabled. Keep this
+        # narrow; the runtime is not generally reachable from the gateway.
+        - protocol: TCP
+          port: 8081
         - protocol: TCP
           port: 4317
     # External identity provider and upstreams. Replace the placeholder with

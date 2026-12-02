@@ -15,7 +15,7 @@ FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=builder /app/target/release/api-runtime /usr/local/bin/api-runtime
 
 USER nonroot:nonroot
-EXPOSE 8081
+EXPOSE 8081 8082
 
 # The bare default is loopback for `cargo run`; a container must accept traffic
 # on its pod interface or probes and service traffic never arrive.

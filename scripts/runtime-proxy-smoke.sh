@@ -68,9 +68,9 @@ wait_for() {
 PIDS+=("$!")
 wait_for http://127.0.0.1:8099/jwks 30
 
-(cd runtime && cargo run --bin api-runtime > /tmp/runtime-proxy-runtime.log 2>&1) &
+(cd runtime && RUNTIME_OPS_BIND=127.0.0.1:8082 cargo run --bin api-runtime > /tmp/runtime-proxy-runtime.log 2>&1) &
 PIDS+=("$!")
-wait_for http://127.0.0.1:8081/ready 60
+wait_for http://127.0.0.1:8082/ready 60
 
 cargo run --quiet -- serve > /tmp/runtime-proxy-gateway.log 2>&1 &
 PIDS+=("$!")

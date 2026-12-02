@@ -27,7 +27,7 @@ test-db:
 
 # Dependency, license, and advisory policy
 deny:
-    cargo deny check
+    cargo deny --all-features check
 
 # Validate JSON Schema and OpenAPI documents (cached venv under .local/).
 schema-check:
@@ -75,13 +75,18 @@ test-db-runtime:
     cd runtime && cargo test --all-targets --all-features --locked
 
 # Apply, reverse, and re-apply every runtime migration in a throwaway schema.
+test-migrations:
+    @set -a; if [ -f .env ]; then . ./.env; fi; set +a; \
+    : "${DATABASE_URL:?DATABASE_URL is not set: point it at the gateway database}"; \
+    ./scripts/check-gateway-migrations.sh
+
 test-migrations-runtime:
     @set -a; if [ -f .env ]; then . ./.env; fi; set +a; \
     : "${RUNTIME_DATABASE_URL:?RUNTIME_DATABASE_URL is not set: point it at the runtime database}"; \
     ./scripts/check-runtime-migrations.sh
 
 deny-runtime:
-    cd runtime && cargo deny --config ../deny.toml check
+    cd runtime && cargo deny --all-features --config ../deny.toml check
 
 # Runtime gate; independent of the gateway's.
 check-runtime: fmt-check-runtime architecture-runtime clippy-runtime test-runtime deny-runtime

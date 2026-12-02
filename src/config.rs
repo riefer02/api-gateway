@@ -1545,7 +1545,7 @@ fn validate_cors_origin(raw: &str, environment: &AppEnvironment, problems: &mut 
 fn claim_names(value: Option<String>, problems: &mut Vec<String>) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
 
-    for raw in csv(value) {
+    for raw in csv_preserve(value) {
         let name = raw.trim();
 
         if name.is_empty() {
@@ -2492,6 +2492,17 @@ mod tests {
             oauth.audit_claims,
             vec!["https://acme.example/project_id".to_owned()]
         );
+    }
+
+    #[test]
+    fn audit_claim_names_preserve_case() {
+        let mut values = oauth_environment();
+        values.insert("AUDIT_CLAIMS".to_owned(), "ProjectId,X-Org".to_owned());
+
+        let config = Config::from_source(&values).expect("valid config");
+        let oauth = config.oauth.expect("oauth configured");
+
+        assert_eq!(oauth.audit_claims, vec!["ProjectId", "X-Org"]);
     }
 
     #[test]
