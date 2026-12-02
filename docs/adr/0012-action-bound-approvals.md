@@ -146,7 +146,7 @@ A configured job type is admitted directly into `awaiting_approval` with its
 pending action intent, so no worker holds a lease while a human decides. Approval
 moves the job to `queued`; the worker claims it and consumes the exact action
 before executing. A connector that plans new work mid-run will use the same
-primitive through a future checkpoint that returns "needs approval".
+primitive through the connector checkpoint, which returns "needs approval".
 
 An approval expires. Expiry, denial, cancellation, and revocation are terminal
 for that action and emit an event; they never silently allow.
@@ -206,7 +206,7 @@ is a policy/UI choice, not a second data model.
 ## Consequences
 
 - The job state machine gains `awaiting_approval` and a resume path; the
-  connector contract gains "needs approval" and a checkpoint.
+  connector contract has "needs approval" and a durable progress checkpoint.
 - A worker must release its lease while waiting, so approval latency does not
   consume workers or attempts.
 - New runtime tables, approval routes, a dashboard read model, retention, and

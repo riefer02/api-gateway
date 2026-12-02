@@ -77,7 +77,8 @@ Event vocabulary and envelope: [observability-evidence.md](observability-evidenc
 The runtime emits `runtime.job.accepted`, `started`, `succeeded`, `failed`, and
 `cancelled`, plus the ADR 0012 approval family (`approval_requested`,
 `approval_granted`, `approval_denied`, `approval_consumed`, `approval_revoked`,
-`approval_expired`, `approval_outcome`). `progress` is still future.
+`approval_expired`, `approval_outcome`), plus `runtime.job.progress` for connector
+checkpoints.
 
 Metric names live in one module per service:
 
@@ -225,7 +226,7 @@ enabling write tools.
   field and not OTLP, so `RUST_LOG` cannot silence it. Job spans are OTLP when
   `OTEL_EXPORTER_OTLP_ENDPOINT` is set; the example collector still needs a
   filelog receiver for evidence.
-- `runtime.job.progress` is a future event.
+- `runtime.job.progress` is emitted when the connector checkpoints.
 - `expired` is reserved and not emitted.
 - The runtime validates access tokens against a cached JWKS; issuer, audience,
   leeway, and claim names are configuration. The connector is unconfigured and the

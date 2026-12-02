@@ -170,8 +170,9 @@ proxying, including a runtime-audience token grant, are the planned boundary in 
 runtime creates its own `api_runtime` database and serves the approval console at
 `http://127.0.0.1:8081/dashboard` (port overridable with `RUNTIME_PORT`). Kubernetes
 manifests for both services live in `deploy/k8s/`. With OAuth token exchange
-configured, `just runtime-route` puts the runtime behind `/agent` on the gateway;
-callers use the runtime API directly otherwise.
+configured, `just runtime-route` puts the runtime behind `/agent` on the gateway,
+including the dashboard at `/agent/dashboard`; callers use the runtime API directly
+otherwise.
 
 The first connector is expected to call internal systems directly with a job-scoped
 delegated token, with external calls going through a separate egress proxy; neither is

@@ -42,8 +42,10 @@ runtime executes and proves.
 | Customer and record authorization | Never | Never | Owns |
 | External egress policy | — | Routes through the proxy | Proxy owns |
 
-The table is the target ownership. v1 does not implement refresh, checkpoints, or an
-approval workflow; see "The runtime" below.
+The table is the target ownership. v1 does not implement refresh, persisted delegated
+tokens, or gateway job-API proxying; the approval lifecycle and progress checkpoint are
+implemented, and the gateway runtime route is a configured upstream rather than a
+control-plane feature. See "The runtime" below.
 
 ### The gateway
 
@@ -62,10 +64,10 @@ approval workflow; see "The runtime" below.
 ### The runtime
 
 v1 implements validation, the job state machine, queue, workers, leases, admission-time
-cancellation, evidence, the approval lifecycle, and the connector checkpoint. Token
-refresh, persisted delegated tokens, `progress` checkpoints, and direct authenticated
-calls to internal systems remain future work; the first connector defines the persisted
-token contract.
+cancellation, evidence, the approval lifecycle, progress checkpoints, and the connector
+checkpoint. Token refresh, persisted delegated tokens, and direct authenticated calls to
+internal systems remain future work; the first connector defines the persisted token
+contract.
 
 - Validates the token itself. It never trusts a forwarded identity header.
 - Owns the job state machine, queue, workers, lease-based retries, and

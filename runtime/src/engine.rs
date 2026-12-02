@@ -8,7 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::domain::{ActionIntent, Job, RiskClass};
+use crate::domain::{ActionIntent, Job, Progress, RiskClass};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectorError {
@@ -34,6 +34,12 @@ pub struct PlannedAction {
 #[derive(Debug)]
 pub enum ConnectorOutcome {
     Completed(String),
+    /// Persist progress and resume the connector in the same claim. The
+    /// checkpoint is the durable resume point if the process dies.
+    Progress {
+        progress: Progress,
+        checkpoint: Value,
+    },
     NeedsApproval(Vec<PlannedAction>),
 }
 
@@ -129,6 +135,7 @@ mod tests {
             input: serde_json::json!({"secret": "not evidence"}),
             attempts: 0,
             lease_id: 0,
+            checkpoint: None,
         }
     }
 
@@ -146,7 +153,9 @@ mod tests {
                     "report.generate:00000000-0000-0000-0000-000000000000"
                 );
             }
-            ConnectorOutcome::NeedsApproval(_) => panic!("echo must complete"),
+            ConnectorOutcome::NeedsApproval(_) | ConnectorOutcome::Progress { .. } => {
+                panic!("echo must complete")
+            }
         }
     }
 

@@ -14,7 +14,7 @@ use crate::domain::{Actor, Job, JobError, JobState, NewJob, Progress, Transition
 pub(crate) const COLUMNS: &str = "id, tenant_id, job_type, state, customer_id, subject, actor, \
      parent_request_id, parent_trace_id, parent_span_id, parent_trace_flags, input, \
      outcome, error_code, error_message, progress, created_at, updated_at, attempts, \
-     lease_id";
+     lease_id, checkpoint";
 
 #[derive(Clone)]
 pub struct PgJobStore {
@@ -255,6 +255,36 @@ impl JobStore for PgJobStore {
             .await
     }
 
+    async fn checkpoint_claimed(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        progress: Progress,
+        checkpoint: serde_json::Value,
+        claim: &Claim,
+    ) -> Result<Job, StoreError> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE jobs
+             SET progress = $3, checkpoint = $4, updated_at = now()
+             WHERE tenant_id = $1 AND id = $2 AND state = 'running'
+               AND claimed_by = $5 AND lease_id = $6
+             RETURNING {COLUMNS}"
+        )))
+        .bind(tenant_id)
+        .bind(id)
+        .bind(Json(progress))
+        .bind(Json(checkpoint))
+        .bind(&claim.worker_id)
+        .bind(claim.lease_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref()
+            .map(row_to_job)
+            .transpose()?
+            .ok_or(StoreError::LeaseLost)
+    }
+
     async fn transition_claimed(
         &self,
         tenant_id: &str,
@@ -448,6 +478,9 @@ pub(crate) fn row_to_job(row: &PgRow) -> Result<Job, sqlx::Error> {
         input,
         attempts: u32::try_from(row.try_get::<i32, _>("attempts")?).unwrap_or(0),
         lease_id: row.try_get::<i64, _>("lease_id")?,
+        checkpoint: row
+            .try_get::<Option<Json<serde_json::Value>>, _>("checkpoint")?
+            .map(|Json(value)| value),
     })
 }
 
@@ -1010,6 +1043,67 @@ mod tests {
                 .events[0]
                 .kind,
             crate::domain::ApprovalEventKind::Expired
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_is_fenced_to_the_current_claim() {
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
+            return;
+        };
+
+        let store = PgJobStore::new(pool.clone());
+        let tenant = format!("runtime-checkpoint-{}", Uuid::new_v4());
+        let job = store
+            .create(new_job(&tenant))
+            .await
+            .expect("create");
+        let claimed = store
+            .claim_next(
+                "worker",
+                OffsetDateTime::now_utc() + time::Duration::seconds(30),
+            )
+            .await
+            .expect("claim")
+            .expect("job");
+        let claim = Claim {
+            worker_id: "worker".to_owned(),
+            lease_id: claimed.lease_id,
+        };
+        let updated = store
+            .checkpoint_claimed(
+                &tenant,
+                job.id,
+                Progress {
+                    steps_completed: 1,
+                    steps_total: Some(2),
+                    current_step: Some("fetch".to_owned()),
+                },
+                serde_json::json!({"page": 2}),
+                &claim,
+            )
+            .await
+            .expect("checkpoint");
+        assert_eq!(updated.progress.steps_completed, 1);
+        assert_eq!(updated.checkpoint, Some(serde_json::json!({"page": 2})));
+
+        let stale = Claim {
+            worker_id: "worker".to_owned(),
+            lease_id: claim.lease_id - 1,
+        };
+        assert!(matches!(
+            store
+                .checkpoint_claimed(
+                    &tenant,
+                    job.id,
+                    Progress::default(),
+                    serde_json::json!({"stale": true}),
+                    &stale,
+                )
+                .await,
+            Err(StoreError::LeaseLost)
         ));
     }
 

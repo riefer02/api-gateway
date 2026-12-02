@@ -76,6 +76,17 @@ pub trait JobStore: Send + Sync {
         next: Transition,
     ) -> Result<Job, StoreError>;
 
+    /// Persist connector progress and an opaque checkpoint under the current
+    /// claim. The job stays `running`; the connector is called again.
+    async fn checkpoint_claimed(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        progress: crate::domain::Progress,
+        checkpoint: serde_json::Value,
+        claim: &Claim,
+    ) -> Result<Job, StoreError>;
+
     /// The worker's transition. Fails with `LeaseLost` if another worker has
     /// claimed the job since this one did.
     async fn transition_claimed(

@@ -161,8 +161,8 @@ runtime emits requested/granted/denied/item-granted/item-denied/consumed/revoked
 `approval_id`, `job_id`, `action_id`, `step_id`, `tool_name`, decision, approver
 identity, and `payload_hash` — never the payload.
 
-`progress` and a generic `terminal` event are not emitted in v1; the runtime
-emits the specific terminal event. A future heartbeat event must not replace the
+`runtime.job.progress` is emitted for connector checkpoints; a generic `terminal`
+event is not emitted, because the runtime emits the specific terminal event. A future heartbeat event must not replace the
 terminal event.
 
 A denial, timeout, cancellation, retry, and a missing heartbeat are events. "No event"

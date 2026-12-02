@@ -52,7 +52,7 @@
     <input id="token" type="password" autocomplete="off" placeholder="Bearer token (kept in session storage)">
     <button id="save" class="primary">Use token</button>
     <button id="refresh">Refresh</button>
-    <a href="/metrics" target="_blank" rel="noreferrer">Metrics</a>
+    <a href="metrics" target="_blank" rel="noreferrer">Metrics</a>
   </div>
 </header>
 <main>
@@ -108,7 +108,7 @@
   async function loadPending() {
     if (!state.token) { el("pending").innerHTML = '<div class="empty">Enter a token to load.</div>'; return; }
     try {
-      state.pending = await api("/approvals?limit=100");
+      state.pending = await api("approvals?limit=100");
       renderPending();
       show("", "");
       if (state.selected) loadDetail(state.selected);
@@ -142,7 +142,7 @@
     try {
       const jobId = state.pending.find((record) => record.id === id)?.job_id;
       if (!jobId) throw new Error("approval is no longer pending");
-      const records = await api(`/jobs/${encodeURIComponent(jobId)}/approvals`);
+      const records = await api(`jobs/${encodeURIComponent(jobId)}/approvals`);
       const record = records.find((item) => item.request.id === id) || records[0];
       if (!record) throw new Error("approval not found");
       renderDetail(record);
@@ -203,7 +203,7 @@
     const reason = prompt(`${value === "allow" ? "Allow" : "Deny"} this action? Optional reason: `);
     if (reason === null) return;
     try {
-      await api(`/approvals/${encodeURIComponent(id)}/decision`, {
+      await api(`approvals/${encodeURIComponent(id)}/decision`, {
         method: "POST",
         body: JSON.stringify({ decision: value, reason: reason || null })
       });
@@ -220,7 +220,7 @@
     const reason = prompt("Optional revocation reason: ");
     if (reason === null) return;
     try {
-      await api(`/approvals/${encodeURIComponent(id)}/revoke`, {
+      await api(`approvals/${encodeURIComponent(id)}/revoke`, {
         method: "POST",
         body: JSON.stringify({ reason: reason || null })
       });

@@ -160,6 +160,10 @@ pub struct Job {
     /// Fencing token for the current claim. Internal.
     #[serde(skip)]
     pub lease_id: i64,
+    /// Opaque connector checkpoint. Internal: never part of the API response,
+    /// but durable so a retry resumes instead of repeating completed steps.
+    #[serde(skip)]
+    pub checkpoint: Option<serde_json::Value>,
 }
 
 /// A caller-chosen replay key and the hash of the admission request it binds.

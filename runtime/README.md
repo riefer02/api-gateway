@@ -116,7 +116,9 @@ keeps approval rows after the job would otherwise be pruned.
 `GET /dashboard` serves a dependency-free console over the same JSON endpoints. It
 prompts for a bearer token and keeps it in session storage; it is a read model plus
 the decision/revoke actions, not a second source of truth. With gateway token
-exchange configured, `just runtime-route` proxies `/agent/*` to this listener.
+exchange configured, `just runtime-route` proxies `/agent/*` to this listener; the
+dashboard is then at `/agent/dashboard` and uses the gateway token, which the route
+exchanges for the runtime audience.
 
 Per-item manifest decisions are available at
 `POST /approvals/{id}/items/{actionId}/decision`; the request decision remains the
@@ -226,9 +228,9 @@ the database path against a separate `api_runtime` database.
 - `engine::UnconfiguredConnector` fails every job rather than pretending to
   execute one. The first real connector is the next slice.
 - Approval admission, decisions, per-item decisions, revocation, expiry, outcomes,
-  dashboard, retention, and the connector checkpoint are wired. Checkpoints
-  (`progress`) and the egress proxy are not. A real write connector still needs the
-  deployment scope policy and audit review.
+  dashboard, retention, progress checkpoints, and the connector checkpoint are wired.
+  The egress proxy is not. A real write connector still needs the deployment scope
+  policy and audit review.
 - Cancellation is observed between claims, not by a running connector: a
   `DELETE` on `running` marks the job cancelled and the worker's terminal write
   loses the fence, but the connector runs to completion. A cooperative

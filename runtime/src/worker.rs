@@ -88,7 +88,7 @@ pub async fn process_one(
     config: &WorkerConfig,
 ) -> Result<bool, StoreError> {
     let lease_expires_at = lease_deadline(config.lease);
-    let Some(job) = store
+    let Some(mut job) = store
         .claim_next(&config.id, lease_expires_at)
         .await?
     else {
@@ -157,78 +157,13 @@ pub async fn process_one(
     ));
 
     // A panicking connector must fail one job, not silently kill the worker
-    // task for the life of the process.
-    let execution = std::panic::AssertUnwindSafe(tokio::time::timeout(
-        config.timeout,
-        engine.execute(&job, &approved_actions),
-    ))
-    .catch_unwind()
-    .instrument(crate::observability::job_span(&job))
-    .await;
-
-    let (succeeded, error_code) = match execution {
-        Ok(Ok(Ok(ConnectorOutcome::Completed(outcome)))) => {
-            finish(
-                store,
-                evidence,
-                config,
-                &job,
-                &claim,
-                Transition::succeeded(outcome),
-            )
-            .await?;
-            (true, None)
-        }
-        Ok(Ok(Ok(ConnectorOutcome::NeedsApproval(plan)))) => {
-            if !approved_actions.is_empty() {
-                finish(
-                    store,
-                    evidence,
-                    config,
-                    &job,
-                    &claim,
-                    Transition::failed(
-                        "approval_required_again",
-                        "connector asked for approval after an approval was consumed",
-                    ),
-                )
-                .await?;
-                (false, Some("approval_required_again".to_owned()))
-            } else {
-                match park_for_approval(admission, evidence, config, &job, &claim, plan).await {
-                    Ok(()) => {
-                        metrics::histogram!(metric_names::JOB_DURATION_SECONDS)
-                            .record(started.elapsed().as_secs_f64());
-                        return Ok(true);
-                    }
-                    Err(error) => {
-                        finish(
-                            store,
-                            evidence,
-                            config,
-                            &job,
-                            &claim,
-                            Transition::failed("approval_park_failed", error),
-                        )
-                        .await?;
-                        (false, Some("approval_park_failed".to_owned()))
-                    }
-                }
-            }
-        }
-        Ok(Ok(Err(error))) => {
-            finish(
-                store,
-                evidence,
-                config,
-                &job,
-                &claim,
-                Transition::failed("connector_failed", error.to_string()),
-            )
-            .await?;
-            (false, Some("connector_failed".to_owned()))
-        }
-        Ok(Err(_)) => {
+    // task for the life of the process. A connector may checkpoint and return
+    // `Progress`; the worker persists it and calls the connector again under
+    // the same claim, bounded by the job timeout.
+    let deadline = started + config.timeout;
+    let (succeeded, error_code) = 'execution: loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
             finish(
                 store,
                 evidence,
@@ -241,19 +176,125 @@ pub async fn process_one(
                 ),
             )
             .await?;
-            (false, Some("timeout".to_owned()))
+            break 'execution (false, Some("timeout".to_owned()));
         }
-        Err(_) => {
-            finish(
-                store,
-                evidence,
-                config,
-                &job,
-                &claim,
-                Transition::failed("connector_panic", "connector panicked"),
-            )
-            .await?;
-            (false, Some("connector_panic".to_owned()))
+
+        let execution = std::panic::AssertUnwindSafe(tokio::time::timeout(
+            remaining,
+            engine.execute(&job, &approved_actions),
+        ))
+        .catch_unwind()
+        .instrument(crate::observability::job_span(&job))
+        .await;
+
+        match execution {
+            Ok(Ok(Ok(ConnectorOutcome::Completed(outcome)))) => {
+                finish(
+                    store,
+                    evidence,
+                    config,
+                    &job,
+                    &claim,
+                    Transition::succeeded(outcome),
+                )
+                .await?;
+                break 'execution (true, None);
+            }
+            Ok(Ok(Ok(ConnectorOutcome::Progress {
+                progress,
+                checkpoint,
+            }))) => {
+                match store
+                    .checkpoint_claimed(&job.tenant_id, job.id, progress, checkpoint, &claim)
+                    .await
+                {
+                    Ok(updated) => {
+                        evidence.emit(&JobEvidence::for_progress(&config.environment, &updated));
+                        job = updated;
+                    }
+                    Err(StoreError::LeaseLost) => {
+                        tracing::debug!(job_id = %job.id, "claim was lost before a checkpoint");
+                        return Ok(true);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(Ok(Ok(ConnectorOutcome::NeedsApproval(plan)))) => {
+                if !approved_actions.is_empty() {
+                    finish(
+                        store,
+                        evidence,
+                        config,
+                        &job,
+                        &claim,
+                        Transition::failed(
+                            "approval_required_again",
+                            "connector asked for approval after an approval was consumed",
+                        ),
+                    )
+                    .await?;
+                    break 'execution (false, Some("approval_required_again".to_owned()));
+                } else {
+                    match park_for_approval(admission, evidence, config, &job, &claim, plan).await {
+                        Ok(()) => {
+                            metrics::histogram!(metric_names::JOB_DURATION_SECONDS)
+                                .record(started.elapsed().as_secs_f64());
+                            return Ok(true);
+                        }
+                        Err(error) => {
+                            finish(
+                                store,
+                                evidence,
+                                config,
+                                &job,
+                                &claim,
+                                Transition::failed("approval_park_failed", error),
+                            )
+                            .await?;
+                            break 'execution (false, Some("approval_park_failed".to_owned()));
+                        }
+                    }
+                }
+            }
+            Ok(Ok(Err(error))) => {
+                finish(
+                    store,
+                    evidence,
+                    config,
+                    &job,
+                    &claim,
+                    Transition::failed("connector_failed", error.to_string()),
+                )
+                .await?;
+                break 'execution (false, Some("connector_failed".to_owned()));
+            }
+            Ok(Err(_)) => {
+                finish(
+                    store,
+                    evidence,
+                    config,
+                    &job,
+                    &claim,
+                    Transition::failed(
+                        "timeout",
+                        format!("job exceeded {} ms", config.timeout.as_millis()),
+                    ),
+                )
+                .await?;
+                break 'execution (false, Some("timeout".to_owned()));
+            }
+            Err(_) => {
+                finish(
+                    store,
+                    evidence,
+                    config,
+                    &job,
+                    &claim,
+                    Transition::failed("connector_panic", "connector panicked"),
+                )
+                .await?;
+                break 'execution (false, Some("connector_panic".to_owned()));
+            }
         }
     };
 
@@ -873,6 +914,29 @@ mod tests {
         }
     }
 
+    struct CheckpointConnector;
+
+    #[async_trait]
+    impl Connector for CheckpointConnector {
+        async fn run(
+            &self,
+            job: &Job,
+            _approved: &[ActionIntent],
+        ) -> Result<ConnectorOutcome, ConnectorError> {
+            if job.checkpoint.is_some() {
+                return Ok(ConnectorOutcome::Completed("resumed".to_owned()));
+            }
+            Ok(ConnectorOutcome::Progress {
+                progress: crate::domain::Progress {
+                    steps_completed: 1,
+                    steps_total: Some(2),
+                    current_step: Some("fetch".to_owned()),
+                },
+                checkpoint: serde_json::json!({"page": 2}),
+            })
+        }
+    }
+
     struct NeedsApprovalConnector;
 
     #[async_trait]
@@ -1063,6 +1127,36 @@ mod tests {
             .expect("idle")
         );
         assert_eq!(evidence.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_progress_checkpoint_is_persisted_and_resumed() {
+        let store = InMemoryJobStore::new();
+        let job = store
+            .create(new_job())
+            .await
+            .expect("create");
+        let engine = Engine::new(Arc::new(CheckpointConnector));
+        let evidence = RecordingSink::new();
+        let approvals = InMemoryApprovalStore::new();
+
+        assert!(
+            process_one(&store, &approvals, None, &engine, &evidence, &config())
+                .await
+                .expect("processed")
+        );
+        let finished = store
+            .get("acme", job.id)
+            .await
+            .expect("job");
+        assert_eq!(finished.state, JobState::Succeeded);
+        assert_eq!(finished.progress.steps_completed, 1);
+        assert_eq!(finished.checkpoint, Some(serde_json::json!({"page": 2})));
+        assert!(
+            evidence
+                .event_types()
+                .contains(&"runtime.job.progress".to_owned())
+        );
     }
 
     #[tokio::test]

@@ -83,6 +83,7 @@ impl JobStore for InMemoryJobStore {
             input: new.input,
             attempts: 0,
             lease_id: 0,
+            checkpoint: None,
         };
 
         jobs.insert(
@@ -214,6 +215,32 @@ impl JobStore for InMemoryJobStore {
     ) -> Result<Job, StoreError> {
         self.transition_inner(tenant_id, id, next, None)
             .await
+    }
+
+    async fn checkpoint_claimed(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        progress: Progress,
+        checkpoint: serde_json::Value,
+        claim: &Claim,
+    ) -> Result<Job, StoreError> {
+        let mut jobs = self.jobs.lock().await;
+        let stored = jobs
+            .get_mut(&id)
+            .filter(|stored| stored.job.tenant_id == tenant_id)
+            .ok_or(StoreError::NotFound)?;
+        if stored.job.state != JobState::Running
+            || stored.claimed_by.as_deref() != Some(claim.worker_id.as_str())
+            || stored.job.lease_id != claim.lease_id
+        {
+            return Err(StoreError::LeaseLost);
+        }
+        stored.job.progress = progress;
+        stored.job.checkpoint = Some(checkpoint);
+        stored.job.updated_at = OffsetDateTime::now_utc();
+
+        Ok(stored.job.clone())
     }
 
     async fn transition_claimed(

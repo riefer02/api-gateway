@@ -134,6 +134,24 @@ impl JobEvidence {
         )
     }
 
+    /// A connector checkpoint event. It carries only bounded progress fields,
+    /// never the opaque checkpoint payload.
+    pub fn for_progress(environment: &str, job: &Job) -> Self {
+        Self::event(
+            "runtime.job.progress",
+            environment,
+            job,
+            "progress",
+            job.actor.clone(),
+            serde_json::json!({
+                "customer_id": job.customer_id,
+                "steps_completed": job.progress.steps_completed,
+                "steps_total": job.progress.steps_total,
+                "current_step": job.progress.current_step,
+            }),
+        )
+    }
+
     /// An approval event. The action payload never enters evidence; the detail
     /// carries the identifiers and the payload hash an auditor needs to join.
     #[allow(clippy::too_many_arguments)]
@@ -253,6 +271,7 @@ mod tests {
             input: serde_json::json!({"secret_marker": "do-not-export"}),
             attempts: 1,
             lease_id: 1,
+            checkpoint: None,
         }
     }
 
