@@ -282,6 +282,15 @@ groups:
           summary: "Approvals are expiring without a decision"
           description: "Check the approver queue and the configured approval TTL."
 
+      - alert: RuntimeApprovalOutcomeWriteFailures
+        expr: increase(runtime_approval_outcome_failures_total[10m]) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Approval outcome events are not being written"
+          description: "The job is terminal but the approval audit trail is incomplete. Check the runtime database."
+
       - alert: RuntimeApprovalOutcomeFailures
         expr: sum(rate(runtime_approval_outcomes_total{outcome="failed"}[5m])) > 0.2
         for: 10m

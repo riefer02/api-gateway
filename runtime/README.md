@@ -75,7 +75,8 @@ this database.
 | `RUNTIME_APPROVAL_RETENTION_DAYS` | `90` | Approvals outlive the job by this long; `0` keeps jobs with approvals forever |
 | `RUNTIME_CONNECTOR_BASE_URL` | unset | Reference connector origin; unset means `UnconfiguredConnector` |
 | `RUNTIME_CONNECTOR_COLLECTION_PATH` | `/records` | Allow-listed collection path appended to the origin |
-| `RUNTIME_CONNECTOR_TOKEN` | unset | Dedicated read-only bearer token; never an admin token |
+| `RUNTIME_CONNECTOR_TOKEN` | unset | Dedicated read-only bearer token; never an admin token. Production requires the explicit override below |
+| `RUNTIME_CONNECTOR_ALLOW_STATIC_TOKEN` | `false` | Acknowledge the reference connector's shared-token model in production |
 | `RUNTIME_CONNECTOR_MAX_RESPONSE_BYTES` | `1048576` | Hard response cap per page |
 | `RUNTIME_CONNECTOR_TIMEOUT_MS` | `30000` | Per-request timeout before the worker timeout |
 | `RUNTIME_WORKER_ID` | `runtime-<pid>` | Lease owner shown in the database |
@@ -118,8 +119,12 @@ request; a waiting or queued job fails with `approval_revoked`. An expiry sweep 
 `awaiting_approval` jobs whose request expired. `RUNTIME_APPROVAL_RETENTION_DAYS`
 keeps approval rows after the job would otherwise be pruned.
 
+`GET /approvals/export` returns approval history oldest first with a bounded page
+and a `before` cursor. It is an export path, not a retention substitute; send it to
+an append-only sink for a longer audit policy.
+
 `GET /dashboard` serves a dependency-free console over the same JSON endpoints. It
-prompts for a bearer token and keeps it in session storage; it is a read model plus
+prompts for a bearer token and keeps it only in page memory; it is a read model plus
 the decision/revoke actions, not a second source of truth. With gateway token
 exchange configured, `just runtime-route` proxies `/agent/*` to this listener; the
 dashboard is then at `/agent/dashboard` and uses the gateway token, which the route

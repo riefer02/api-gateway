@@ -430,6 +430,12 @@ fn connector_config(
     }) {
         return Err(ConfigError::Invalid("RUNTIME_CONNECTOR_TOKEN"));
     }
+    if environment == "production"
+        && token.is_some()
+        && get("RUNTIME_CONNECTOR_ALLOW_STATIC_TOKEN").as_deref() != Some("true")
+    {
+        return Err(ConfigError::Invalid("RUNTIME_CONNECTOR_TOKEN"));
+    }
 
     let max_response_bytes: usize =
         parse_or(get, "RUNTIME_CONNECTOR_MAX_RESPONSE_BYTES", 1_048_576)?;
@@ -448,6 +454,10 @@ fn connector_config(
         max_response_bytes,
         timeout,
     }))
+}
+
+pub fn duration_seconds(value: Duration) -> i64 {
+    i64::try_from(value.as_secs()).unwrap_or(i64::MAX)
 }
 
 fn valid_scope(scope: &str) -> bool {
@@ -848,6 +858,22 @@ mod tests {
             Config::from_source(source(&pairs)).unwrap_err(),
             ConfigError::Invalid("RUNTIME_CONNECTOR_BASE_URL")
         );
+
+        let mut pairs = base();
+        pairs.push(("APP_ENV", "production"));
+        pairs.push(("RUNTIME_CONNECTOR_BASE_URL", "https://api.example.com"));
+        pairs.push(("RUNTIME_CONNECTOR_TOKEN", "read-only-token"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_CONNECTOR_TOKEN")
+        );
+
+        let mut pairs = base();
+        pairs.push(("APP_ENV", "production"));
+        pairs.push(("RUNTIME_CONNECTOR_BASE_URL", "https://api.example.com"));
+        pairs.push(("RUNTIME_CONNECTOR_TOKEN", "read-only-token"));
+        pairs.push(("RUNTIME_CONNECTOR_ALLOW_STATIC_TOKEN", "true"));
+        assert!(Config::from_source(source(&pairs)).is_ok());
     }
 
     #[test]

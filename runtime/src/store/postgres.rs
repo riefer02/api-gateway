@@ -1231,6 +1231,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_wins_the_job_state_but_revocation_is_still_recorded() {
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
+            return;
+        };
+
+        let jobs = PgJobStore::new(pool.clone());
+        let approvals = PgApprovalStore::new(pool.clone());
+        let tenant = format!("runtime-cancel-revoke-{}", Uuid::new_v4());
+        let now = OffsetDateTime::now_utc();
+        let (job, record) = approvals
+            .create_with_approval(
+                new_job(&tenant),
+                ApprovalSpec {
+                    mode: ApprovalMode::Single,
+                    risk_classes: vec![RiskClass::ArtifactWrite],
+                    scopes: Vec::new(),
+                    requested_by: Actor {
+                        sub: "user-1".to_owned(),
+                        iss: None,
+                    },
+                    policy_version: "test".to_owned(),
+                    step_id: "job".to_owned(),
+                    expires_at: now + time::Duration::hours(1),
+                },
+            )
+            .await
+            .expect("create");
+        jobs.cancel(&tenant, job.id)
+            .await
+            .expect("cancel");
+        let (record, after) = approvals
+            .revoke_and_fail(
+                &tenant,
+                record.request.id,
+                now,
+                Actor {
+                    sub: "approver-1".to_owned(),
+                    iss: None,
+                },
+                Some("operator cancelled".to_owned()),
+            )
+            .await
+            .expect("revoke");
+        assert_eq!(after.state, JobState::Cancelled);
+        assert_eq!(
+            record.events[0].kind,
+            crate::domain::ApprovalEventKind::Revoked
+        );
+    }
+
+    #[tokio::test]
     async fn a_manifest_item_denial_is_stored_and_blocks_consumption() {
         let _guard = claim_guard().await;
         let Some(pool) = pool().await else {

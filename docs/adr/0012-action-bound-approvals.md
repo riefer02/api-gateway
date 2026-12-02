@@ -262,7 +262,9 @@ v1 of this ADR is being built in slices:
   outlives job retention (`RUNTIME_APPROVAL_RETENTION_DAYS`).
 - **Landed:** per-item manifest decisions (`approval_item_decisions`), the item
   decision route, and item-level denial at consumption. The request decision is the
-  release gate; an item decision refines one action.
+  release gate; an item decision refines one action. A request allow releases the
+  job, but denied items are skipped and never executed. Changing an allowed set is a
+  new request, never an edit.
 - **Landed:** the connector checkpoint. A connector returns `NeedsApproval` with
   planned actions; the worker parks the running job in one transaction, and on
   resume receives the consumed approved actions. The consumption row is the

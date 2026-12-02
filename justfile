@@ -140,6 +140,10 @@ runtime-route:
     cargo run --quiet -- admin route put runtime-jobs --prefix /agent --upstream runtime \
         --method POST --method GET --method DELETE --scope runtime:jobs
 
+# Local end-to-end check of the gateway -> runtime route and dashboard.
+smoke-runtime-proxy:
+    ./scripts/runtime-proxy-smoke.sh
+
 docker:
     docker build -t api-gateway:dev .
 

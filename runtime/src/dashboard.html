@@ -49,7 +49,7 @@
 <header>
   <h1>Runtime approvals</h1>
   <div class="toolbar">
-    <input id="token" type="password" autocomplete="off" placeholder="Bearer token (kept in session storage)">
+    <input id="token" type="password" autocomplete="off" placeholder="Bearer token (kept in memory for this page)">
     <button id="save" class="primary">Use token</button>
     <button id="refresh">Refresh</button>
     <a href="metrics" target="_blank" rel="noreferrer">Metrics</a>
@@ -72,12 +72,10 @@
 </main>
 <script>
 (() => {
-  const state = { token: sessionStorage.getItem("runtimeToken") || "", pending: [], selected: null };
+  const state = { token: "", pending: [], selected: null };
   const el = (id) => document.getElementById(id);
   const token = el("token");
   const banner = el("banner");
-  token.value = state.token;
-
   const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
   }[c]));
@@ -234,7 +232,6 @@
 
   el("save").addEventListener("click", () => {
     state.token = token.value.trim();
-    sessionStorage.setItem("runtimeToken", state.token);
     loadPending();
   });
   el("refresh").addEventListener("click", loadPending);

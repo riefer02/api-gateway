@@ -472,7 +472,8 @@ async fn park_for_approval(
                 .as_ref()
                 .and_then(|actor| actor.iss.clone()),
         },
-        expires_at: now + time::Duration::seconds(ttl_seconds(config.approval_ttl)),
+        expires_at: now
+            + time::Duration::seconds(crate::config::duration_seconds(config.approval_ttl)),
     };
     let (_parked, record) = admission
         .park_for_approval(job, claim, actions, spec)
@@ -504,10 +505,6 @@ fn retry_delay(attempts: u32) -> Duration {
     Duration::from_secs(base + jitter)
 }
 
-fn ttl_seconds(ttl: Duration) -> i64 {
-    i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX)
-}
-
 async fn record_outcome(
     approvals: &dyn ApprovalStore,
     evidence: &dyn EvidenceSink,
@@ -518,35 +515,43 @@ async fn record_outcome(
     error_code: Option<String>,
 ) {
     let outcome = if succeeded { "succeeded" } else { "failed" };
-    match approvals
-        .record_outcome(
-            &job.tenant_id,
-            used.approval_id,
-            &used.action,
-            used.attempt,
-            succeeded,
-            error_code,
-            time::OffsetDateTime::now_utc(),
-        )
-        .await
-    {
-        Ok(_) => {
-            evidence.emit(&JobEvidence::for_approval(
-                "runtime.job.approval_outcome",
-                &config.environment,
-                job,
-                outcome,
-                job.actor.clone(),
+    for attempt in 0..3 {
+        match approvals
+            .record_outcome(
+                &job.tenant_id,
                 used.approval_id,
                 &used.action,
                 used.attempt,
-            ));
-            metrics::counter!(metric_names::APPROVALS_OUTCOME_TOTAL, "outcome" => outcome)
-                .increment(1);
-        }
-        Err(error) => {
-            metrics::counter!(metric_names::EVIDENCE_EMIT_FAILURES_TOTAL).increment(1);
-            tracing::warn!(%error, job_id = %job.id, "approval outcome could not be recorded");
+                succeeded,
+                error_code.clone(),
+                time::OffsetDateTime::now_utc(),
+            )
+            .await
+        {
+            Ok(_) => {
+                evidence.emit(&JobEvidence::for_approval(
+                    "runtime.job.approval_outcome",
+                    &config.environment,
+                    job,
+                    outcome,
+                    job.actor.clone(),
+                    used.approval_id,
+                    &used.action,
+                    used.attempt,
+                ));
+                metrics::counter!(metric_names::APPROVALS_OUTCOME_TOTAL, "outcome" => outcome)
+                    .increment(1);
+                return;
+            }
+            Err(error) if attempt < 2 => {
+                tracing::warn!(%error, job_id = %job.id, "approval outcome will be retried");
+                tokio::time::sleep(Duration::from_millis(100 * (attempt as u64 + 1))).await;
+            }
+            Err(error) => {
+                metrics::counter!(metric_names::APPROVAL_OUTCOME_FAILURES_TOTAL).increment(1);
+                tracing::error!(%error, job_id = %job.id, "approval outcome could not be recorded");
+                return;
+            }
         }
     }
 }
@@ -1155,6 +1160,108 @@ mod tests {
                 .event_types()
                 .contains(&"runtime.job.started".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn a_denied_manifest_item_is_not_consumed_or_executed() {
+        let store = InMemoryJobStore::new();
+        let job = store
+            .create(new_job())
+            .await
+            .expect("job");
+        let claimed = store
+            .claim_next(
+                "worker-test",
+                time::OffsetDateTime::now_utc() + time::Duration::seconds(30),
+            )
+            .await
+            .expect("claim")
+            .expect("job");
+        let claim = Claim {
+            worker_id: "worker-test".to_owned(),
+            lease_id: claimed.lease_id,
+        };
+        let approvals = InMemoryApprovalStore::new();
+        let now = time::OffsetDateTime::now_utc();
+        let actions = vec![
+            ActionIntent::new(
+                job.id,
+                "job",
+                0,
+                "invoice.update",
+                serde_json::json!({"invoice": 1}),
+                None,
+                vec![RiskClass::ArtifactWrite],
+                "policy-1",
+                now,
+            )
+            .expect("first"),
+            ActionIntent::new(
+                job.id,
+                "job",
+                1,
+                "invoice.update",
+                serde_json::json!({"invoice": 2}),
+                None,
+                vec![RiskClass::ArtifactWrite],
+                "policy-1",
+                now,
+            )
+            .expect("second"),
+        ];
+        let record = approvals
+            .create(NewApproval {
+                job_id: job.id,
+                tenant_id: "acme".to_owned(),
+                customer_id: None,
+                mode: ApprovalMode::Manifest,
+                actions: actions.clone(),
+                requested_by: Actor {
+                    sub: "user-1".to_owned(),
+                    iss: None,
+                },
+                created_at: now,
+                expires_at: now + time::Duration::hours(1),
+            })
+            .await
+            .expect("approval");
+        approvals
+            .decide(
+                "acme",
+                record.request.id,
+                now,
+                Actor {
+                    sub: "approver-1".to_owned(),
+                    iss: None,
+                },
+                Decision::Allow,
+                None,
+            )
+            .await
+            .expect("request allow");
+        approvals
+            .decide_item(
+                "acme",
+                record.request.id,
+                &actions[1].id,
+                now,
+                Actor {
+                    sub: "approver-1".to_owned(),
+                    iss: None,
+                },
+                Decision::Deny,
+                Some("too risky".to_owned()),
+            )
+            .await
+            .expect("item deny");
+
+        let evidence = RecordingSink::new();
+        let used = consume_approval(&approvals, &evidence, &config(), &claimed, &claim)
+            .await
+            .expect("consume");
+        assert_eq!(used.len(), 1);
+        assert_eq!(used[0].action.id, actions[0].id);
+        assert_eq!(evidence.event_types(), ["runtime.job.approval_consumed"]);
     }
 
     #[tokio::test]

@@ -160,6 +160,7 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs/{id}", get(get_job).delete(cancel_job))
         .route("/jobs/{id}/approvals", get(job_approvals))
         .route("/approvals", get(pending_approvals))
+        .route("/approvals/export", get(export_approvals))
         .route("/approvals/{id}/decision", post(decide_approval))
         .route("/approvals/{id}/revoke", post(revoke_approval))
         .route(
@@ -300,7 +301,7 @@ async fn create_job(
             policy_version: "runtime-v1".to_owned(),
             step_id: "job".to_owned(),
             expires_at: time::OffsetDateTime::now_utc()
-                + time::Duration::seconds(ttl_seconds(state.policy.ttl)),
+                + time::Duration::seconds(crate::config::duration_seconds(state.policy.ttl)),
         };
         let (job, approval) = admission
             .create_with_approval(new, spec)
@@ -340,10 +341,6 @@ async fn create_job(
         Json(JobView::from(job)),
     )
         .into_response())
-}
-
-fn ttl_seconds(ttl: Duration) -> i64 {
-    i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX)
 }
 
 fn emit_approval(
@@ -410,6 +407,40 @@ async fn pending_approvals(
                 time::OffsetDateTime::now_utc(),
                 query.limit,
             )
+            .await?,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+struct ExportQuery {
+    #[serde(default = "default_export_limit")]
+    limit: u32,
+    #[serde(default)]
+    before: Option<String>,
+}
+
+fn default_export_limit() -> u32 {
+    100
+}
+
+async fn export_approvals(
+    State(state): State<AppState>,
+    Authenticated(claims): Authenticated,
+    Query(query): Query<ExportQuery>,
+) -> Result<Json<Vec<crate::domain::ApprovalRecord>>, ApiError> {
+    require_approver(&state, &claims)?;
+    let before = query
+        .before
+        .as_deref()
+        .map(|value| {
+            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| ApiError::bad_request("`before` must be RFC 3339"))
+        })
+        .transpose()?;
+    Ok(Json(
+        state
+            .approvals
+            .export(&claims.tenant_id, before, query.limit)
             .await?,
     ))
 }
@@ -1307,6 +1338,35 @@ mod tests {
             evidence.event_types(),
             ["runtime.job.accepted", "runtime.job.cancelled"]
         );
+    }
+
+    #[tokio::test]
+    async fn approval_export_requires_an_approver_role() {
+        let (app, _) = app_with_sink();
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/approvals/export")
+                    .header("authorization", "Bearer alpha")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("denied");
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        let allowed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/approvals/export?limit=10")
+                    .header("authorization", "Bearer approver")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("allowed");
+        assert_eq!(allowed.status(), StatusCode::OK);
     }
 
     #[tokio::test]

@@ -90,7 +90,9 @@ never reads the gateway database. It inherits these risks:
   dashboard, retention, and the checkpoint are wired; see ADR 0012).
 - Opaque-token introspection, with an explicit outage policy.
 - Static upstream credentials, if a customer cannot use token exchange: envelope
-  encryption/KMS, rotation, and a documented residual risk.
+  encryption/KMS, rotation, and a documented residual risk. The reference connector's
+  read-only static token refuses production unless
+  `RUNTIME_CONNECTOR_ALLOW_STATIC_TOKEN=true` explicitly accepts that model.
 - Record-level authorization remains in the MCP server or data API; the gateway must
   not become the only authorization layer.
 - Audit integrity has a known ceiling. The control-plane chain is unkeyed and anchored at
