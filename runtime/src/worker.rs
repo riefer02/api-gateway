@@ -1,9 +1,13 @@
 //! The worker loop. One job at a time per iteration; concurrency is a fleet of
 //! replicas until the slice proves it needs per-process fan-out.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use futures_util::FutureExt as _;
+use tracing::Instrument as _;
 
 use crate::{
     contract::JobEvidence,
@@ -24,6 +28,47 @@ pub struct WorkerConfig {
     pub timeout: Duration,
     pub lease: Duration,
     pub max_attempts: u32,
+}
+
+/// A monotonic liveness signal. A long job is bounded by `job_timeout`, which
+/// must stay below `RUNTIME_WORKER_STALE_MS`.
+#[derive(Clone)]
+pub struct Heartbeat(Arc<Mutex<Instant>>);
+
+impl Heartbeat {
+    pub fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    pub fn touch(&self) {
+        let mut at = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *at = Instant::now();
+    }
+
+    pub fn age(&self) -> Duration {
+        let at = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        at.elapsed()
+    }
+
+    #[cfg(test)]
+    pub fn with_age(age: Duration) -> Self {
+        let at = Instant::now()
+            .checked_sub(age)
+            .unwrap_or_else(Instant::now);
+        Self(Arc::new(Mutex::new(at)))
+    }
+}
+
+impl Default for Heartbeat {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Claims and executes one job. Returns `false` when the queue is empty.
@@ -82,6 +127,7 @@ pub async fn process_one(
     let execution =
         std::panic::AssertUnwindSafe(tokio::time::timeout(config.timeout, engine.execute(&job)))
             .catch_unwind()
+            .instrument(crate::observability::job_span(&job))
             .await;
 
     match execution {
@@ -284,12 +330,15 @@ pub async fn run_forever(
     evidence: Arc<dyn EvidenceSink>,
     config: Arc<WorkerConfig>,
     idle: Duration,
+    heartbeat: Heartbeat,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     loop {
         if *shutdown.borrow() {
             return;
         }
+
+        heartbeat.touch();
 
         match process_one(
             store.as_ref(),
@@ -311,6 +360,61 @@ pub async fn run_forever(
                 tokio::select! {
                     _ = shutdown.changed() => return,
                     _ = tokio::time::sleep(idle_sleep(idle)) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Restarts a worker that exits without a shutdown. Connector panics are caught
+/// inside `process_one`; this covers a panic in the store or evidence path, and
+/// a task that returns for any other reason.
+pub async fn supervise(
+    store: Arc<dyn JobStore>,
+    engine: Arc<Engine>,
+    evidence: Arc<dyn EvidenceSink>,
+    config: Arc<WorkerConfig>,
+    idle: Duration,
+    heartbeat: Heartbeat,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+
+        let mut handle = tokio::spawn(run_forever(
+            Arc::clone(&store),
+            Arc::clone(&engine),
+            Arc::clone(&evidence),
+            Arc::clone(&config),
+            idle,
+            heartbeat.clone(),
+            shutdown.clone(),
+        ));
+
+        let result = tokio::select! {
+            _ = shutdown.changed() => None,
+            result = &mut handle => Some(result),
+        };
+
+        match result {
+            None => {
+                // The worker has the same shutdown signal; let it finish the
+                // in-flight iteration before the supervisor returns.
+                let _ = handle.await;
+                return;
+            }
+            Some(result) => {
+                if *shutdown.borrow() {
+                    return;
+                }
+
+                tracing::error!(?result, "worker task ended unexpectedly; restarting");
+
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
             }
         }
@@ -339,6 +443,7 @@ mod tests {
             parent_request_id: Some("req-1".to_owned()),
             parent_trace_id: None,
             parent_span_id: None,
+            parent_trace_flags: None,
             idempotency: None,
         }
     }

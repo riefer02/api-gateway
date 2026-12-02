@@ -45,6 +45,10 @@ pub struct Config {
     pub max_body_bytes: usize,
     /// How long the process waits for in-flight work after a shutdown signal.
     pub shutdown_drain: Duration,
+    /// OTLP/gRPC endpoint; logs only when unset.
+    pub otlp_endpoint: Option<String>,
+    /// A worker heartbeat older than this makes `/ready` fail.
+    pub worker_stale: Duration,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -131,6 +135,14 @@ impl Config {
             return Err(ConfigError::Invalid("RUNTIME_SHUTDOWN_DRAIN_MS"));
         }
 
+        let worker_stale = duration_ms(&get, "RUNTIME_WORKER_STALE_MS", Duration::from_secs(600))?;
+        if worker_stale <= job_timeout {
+            return Err(ConfigError::Invalid("RUNTIME_WORKER_STALE_MS"));
+        }
+
+        let otlp_endpoint =
+            get("OTEL_EXPORTER_OTLP_ENDPOINT").filter(|value| !value.trim().is_empty());
+
         Ok(Self {
             bind,
             database_url: DatabaseUrl(database_url),
@@ -146,6 +158,8 @@ impl Config {
             job_retention,
             max_body_bytes,
             shutdown_drain,
+            otlp_endpoint,
+            worker_stale,
         })
     }
 }
@@ -235,6 +249,8 @@ mod tests {
         assert_eq!(config.job_retention, Duration::from_secs(30 * 86_400));
         assert_eq!(config.max_body_bytes, 1_048_576);
         assert_eq!(config.shutdown_drain, Duration::from_secs(25));
+        assert_eq!(config.worker_stale, Duration::from_secs(600));
+        assert_eq!(config.otlp_endpoint, None);
         assert!(!config.worker_id.is_empty());
     }
 
@@ -326,6 +342,14 @@ mod tests {
         assert_eq!(
             Config::from_source(source(&pairs)).unwrap_err(),
             ConfigError::Invalid("RUNTIME_SHUTDOWN_DRAIN_MS")
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_WORKER_STALE_MS", "1000"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_WORKER_STALE_MS"),
+            "the heartbeat threshold must exceed the job timeout"
         );
     }
 

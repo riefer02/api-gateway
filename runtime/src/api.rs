@@ -1,7 +1,7 @@
 //! The control-plane job API. The gateway proxies these routes and does not
 //! interpret the state machine; this module owns it.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -20,6 +20,7 @@ use crate::{
     evidence::EvidenceSink,
     metric_names,
     store::{JobStore, StoreError},
+    worker::Heartbeat,
 };
 
 #[derive(Clone)]
@@ -30,6 +31,8 @@ pub struct AppState {
     pub environment: String,
     pub max_body_bytes: usize,
     pub metrics: PrometheusHandle,
+    pub heartbeat: Heartbeat,
+    pub worker_stale: Duration,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -50,9 +53,12 @@ async fn health() -> Json<serde_json::Value> {
 }
 
 async fn ready(State(state): State<AppState>) -> StatusCode {
-    let status = match state.store.ping().await {
-        Ok(()) => StatusCode::OK,
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    let database = state.store.ping().await.is_ok();
+    let workers = state.heartbeat.age() <= state.worker_stale;
+    let status = if database && workers {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
     };
 
     metrics::gauge!(metric_names::READY).set(if status == StatusCode::OK { 1.0 } else { 0.0 });
@@ -84,7 +90,7 @@ async fn create_job(
     };
 
     let idempotency = idempotency(&headers, &body)?;
-    let (parent_trace_id, parent_span_id) = trace_context(&headers);
+    let (parent_trace_id, parent_span_id, parent_trace_flags) = trace_context(&headers);
 
     let job = state
         .store
@@ -98,6 +104,7 @@ async fn create_job(
             parent_request_id: claims.parent_request_id,
             parent_trace_id,
             parent_span_id,
+            parent_trace_flags,
             idempotency,
         })
         .await?;
@@ -220,38 +227,46 @@ fn validate(body: &CreateJob) -> Result<(), ApiError> {
 
 /// Parse the W3C `traceparent` header. Invalid context is ignored rather than
 /// rejecting an otherwise valid admission.
-fn trace_context(headers: &HeaderMap) -> (Option<String>, Option<String>) {
+fn trace_context(headers: &HeaderMap) -> (Option<String>, Option<String>, Option<u8>) {
     let Some(value) = headers
         .get("traceparent")
         .and_then(|value| value.to_str().ok())
     else {
-        return (None, None);
+        return (None, None, None);
     };
 
     let mut parts = value.split('-');
-    let (Some("00"), Some(trace_id), Some(span_id), Some(_flags)) =
+    let (Some("00"), Some(trace_id), Some(span_id), Some(flags)) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return (None, None);
+        return (None, None, None);
     };
 
     let valid = trace_id.len() == 32
         && span_id.len() == 16
+        && flags.len() == 2
         && trace_id
             .chars()
             .all(|c| c.is_ascii_hexdigit())
         && span_id
             .chars()
+            .all(|c| c.is_ascii_hexdigit())
+        && flags
+            .chars()
             .all(|c| c.is_ascii_hexdigit());
 
-    if valid {
-        (
-            Some(trace_id.to_ascii_lowercase()),
-            Some(span_id.to_ascii_lowercase()),
-        )
-    } else {
-        (None, None)
-    }
+    let Some(flags) = valid
+        .then(|| u8::from_str_radix(flags, 16).ok())
+        .flatten()
+    else {
+        return (None, None, None);
+    };
+
+    (
+        Some(trace_id.to_ascii_lowercase()),
+        Some(span_id.to_ascii_lowercase()),
+        Some(flags),
+    )
 }
 
 fn idempotency(headers: &HeaderMap, body: &CreateJob) -> Result<Option<Idempotency>, ApiError> {
@@ -426,6 +441,10 @@ mod tests {
     }
 
     fn app_with_sink() -> (Router, Arc<crate::evidence::RecordingSink>) {
+        app_with_heartbeat(Heartbeat::new())
+    }
+
+    fn app_with_heartbeat(heartbeat: Heartbeat) -> (Router, Arc<crate::evidence::RecordingSink>) {
         let tokens = StaticValidator::new([
             ("alpha".to_owned(), claims("acme", "user-1")),
             ("beta".to_owned(), claims("other", "user-2")),
@@ -444,6 +463,8 @@ mod tests {
             environment: "test".to_owned(),
             max_body_bytes: 1_048_576,
             metrics: test_metrics(),
+            heartbeat,
+            worker_stale: Duration::from_secs(60),
         });
 
         (app, evidence)
@@ -531,6 +552,23 @@ mod tests {
             .expect("body");
         let text = String::from_utf8(body.to_vec()).expect("utf8");
         assert!(text.contains("runtime_jobs_accepted_total"));
+    }
+
+    #[tokio::test]
+    async fn readiness_fails_when_the_worker_heartbeat_is_stale() {
+        let (app, _) = app_with_heartbeat(Heartbeat::with_age(Duration::from_secs(120)));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

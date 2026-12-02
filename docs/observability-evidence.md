@@ -229,10 +229,12 @@ The gateway is the reference producer for `gateway.admission`:
   envelope exposes all of them at the top level.
 
 The runtime is a separate producer (service name `api-runtime`). Its job record
-persists `parent_request_id`, `parent_trace_id`, `parent_span_id`, and `job_id`; its
-evidence uses the same schema and `runtime.*` event types. It currently emits those
-events as JSON lines on stdout, not OTLP, and continues the admission trace rather than
-exporting its own spans. The gateway does not need to parse those events. The full
+persists `parent_request_id`, `parent_trace_id`, `parent_span_id`,
+`parent_trace_flags`, and `job_id`; its evidence uses the same schema and `runtime.*`
+event types. It emits evidence as JSON lines on stdout, not OTLP. When
+`OTEL_EXPORTER_OTLP_ENDPOINT` is set, it also exports a `runtime.job` span parented to
+the admission trace; evidence keeps the parent IDs, so the admission join works without
+span export. The gateway does not need to parse the runtime's events. The full
 identity/event/metric/lifecycle map is [telemetry.md](telemetry.md).
 
 Try the contract locally:

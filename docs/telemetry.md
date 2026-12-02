@@ -62,9 +62,11 @@ durable identity; it does not reuse the gateway's `run_id`.
 
 The gateway strips caller-supplied `traceparent`/`tracestate`/`baggage` and
 injects its own active context into the upstream request. The runtime parses that
-`traceparent` at admission and persists `parent_trace_id`/`parent_span_id`.
-Runtime evidence uses those as its `trace_id`/`span_id`: it continues the
-admission trace rather than starting a new one.
+`traceparent` at admission and persists `parent_trace_id`/`parent_span_id` and
+the flags. It creates a `runtime.job` span parented to that admission context;
+when `OTEL_EXPORTER_OTLP_ENDPOINT` is set, the span is exported over OTLP.
+Evidence keeps the parent `trace_id`/`span_id`, so the admission join still works
+when span export is disabled.
 
 ## Events and metrics
 
@@ -122,10 +124,17 @@ a hung connector fails before another worker can claim the job. A worker that
 resumes after its lease lapsed gets `LeaseLost` and cannot overwrite the live
 attempt. A job above `RUNTIME_MAX_ATTEMPTS` fails instead of retrying forever.
 
+A supervisor restarts a worker that exits without a shutdown; connector panics
+are caught per job, so the worker normally survives. The worker touches a
+heartbeat each iteration, and `/ready` fails when the heartbeat is older than
+`RUNTIME_WORKER_STALE_MS` (validated above the job timeout).
+
 ### Runtime evidence
 
 `accepted` is emitted by the API after the store commits; `started` and the
-terminal event are emitted by the worker. `event_id` is a UUID per emission, so
+terminal event are emitted by the worker. The worker's `runtime.job` span is a
+child of the admission trace; `runtime.job` spans are exported over OTLP when
+configured, while evidence remains JSON on stdout. `event_id` is a UUID per emission, so
 a retry does not reuse an id. `detail` carries identifiers only.
 
 An `Idempotency-Key` replay returns the original job and emits another
@@ -171,13 +180,12 @@ after retention starts a new job by design.
 
 ## Known gaps
 
-- The runtime does not export its own OTLP spans yet; it continues the gateway
-  trace. Its evidence is JSON on the `runtime.evidence` tracing target (stdout),
-  not OTLP.
+- Runtime evidence is JSON on the `runtime.evidence` tracing target (stdout),
+  not OTLP. Job spans are OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; the
+  example collector still needs a filelog receiver for evidence.
 - `runtime.job.progress` and `runtime.job.approved` are future events.
 - `expired` is reserved and not emitted.
 - Token validation is `DenyAll` until JWKS; the connector is unconfigured;
   approvals and the egress proxy are not wired.
-- `/ready` checks the store; there is no worker-liveness heartbeat.
 - Contract tests assert required fields; they are not a full JSON Schema
   validator.

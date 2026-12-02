@@ -170,6 +170,7 @@ mod tests {
             parent_request_id: Some("req-1".to_owned()),
             parent_trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".to_owned()),
             parent_span_id: Some("00f067aa0ba902b7".to_owned()),
+            parent_trace_flags: Some(1),
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
             progress: Progress::default(),

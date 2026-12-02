@@ -161,8 +161,9 @@ migrations, and the gateway proxies its job API without interpreting job state.
 Workers call internal systems directly with job-scoped delegated tokens; the gateway
 is not in their data path, and external calls go through a separate egress proxy.
 The runtime claims jobs under a fencing lease, requeues abandoned leases, runs a
-bounded worker pool, enforces a per-job timeout, emits execution evidence with W3C
-trace context, and honours `Idempotency-Key`.
+bounded supervised worker pool with a heartbeat, enforces a per-job timeout, emits
+execution evidence and a job span with W3C trace context (OTLP when configured), and
+honours `Idempotency-Key`.
 
 The wire contract is [`schemas/job-api.v1.yaml`](schemas/job-api.v1.yaml). The boundary,
 the substrate, and the workspace split are

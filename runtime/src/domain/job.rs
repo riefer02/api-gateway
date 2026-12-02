@@ -122,6 +122,9 @@ pub struct Job {
     /// W3C span context from the admission request. Internal.
     #[serde(skip)]
     pub parent_span_id: Option<String>,
+    /// W3C trace flags, including the gateway's sampling decision.
+    #[serde(skip)]
+    pub parent_trace_flags: Option<u8>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
     #[serde(default)]
@@ -162,6 +165,7 @@ pub struct NewJob {
     pub parent_request_id: Option<String>,
     pub parent_trace_id: Option<String>,
     pub parent_span_id: Option<String>,
+    pub parent_trace_flags: Option<u8>,
     pub idempotency: Option<Idempotency>,
 }
 
@@ -180,6 +184,7 @@ impl std::fmt::Debug for Job {
             .field("parent_request_id", &self.parent_request_id)
             .field("parent_trace_id", &self.parent_trace_id)
             .field("parent_span_id", &self.parent_span_id)
+            .field("parent_trace_flags", &self.parent_trace_flags)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .field("progress", &self.progress)
@@ -203,6 +208,7 @@ impl std::fmt::Debug for NewJob {
             .field("parent_request_id", &self.parent_request_id)
             .field("parent_trace_id", &self.parent_trace_id)
             .field("parent_span_id", &self.parent_span_id)
+            .field("parent_trace_flags", &self.parent_trace_flags)
             .field("idempotency", &self.idempotency)
             .field("input", &"<redacted>")
             .finish()

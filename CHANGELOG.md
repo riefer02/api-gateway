@@ -12,6 +12,11 @@ versions follow [Semantic Versioning](https://semver.org).
   data layer enforces record authorization. `schemas/job-api.v1.yaml` is the
   language-neutral job API; it reuses the existing evidence envelope and
   `outcome` vocabulary. No service code changes.
+- **Runtime trace spans and worker supervision.** The worker creates a
+  `runtime.job` span parented to the admission trace (exported over OTLP when
+  configured), supervisors restart a worker that exits unexpectedly, and
+  `/ready` fails when the worker heartbeat is stale.
+
 - **The runtime is scaffolded as an independent `api-runtime` workspace.** A
   Postgres state machine with one transition table, a `JobStore` seam (Postgres
   and in-memory), a `TokenValidator` seam, a `Connector` seam, a worker loop,

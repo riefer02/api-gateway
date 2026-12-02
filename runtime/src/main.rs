@@ -8,7 +8,7 @@ use std::sync::Arc;
 use api_runtime::{
     api, auth,
     config::{self, Config},
-    engine, evidence, store, worker,
+    engine, evidence, observability, store, worker,
 };
 
 #[tokio::main]
@@ -20,14 +20,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     dotenvy::dotenv().ok();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .json()
-        .init();
-
     let config = Config::from_env()?;
+    let telemetry = observability::init(config.otlp_endpoint.as_deref(), &config.environment)
+        .map_err(|error| error.to_string())?;
 
     let pool = match sqlx::postgres::PgPoolOptions::new()
         .max_connections(config.db_max_connections)
@@ -63,17 +58,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let heartbeat = worker::Heartbeat::new();
     let mut workers = Vec::new();
 
     for index in 0..config.worker_concurrency {
         let mut worker_config = base_worker.clone();
         worker_config.id = format!("{}-{index}", config.worker_id);
-        workers.push(tokio::spawn(worker::run_forever(
+        workers.push(tokio::spawn(worker::supervise(
             Arc::clone(&jobs),
             Arc::clone(&engine),
             Arc::clone(&evidence),
             Arc::new(worker_config),
             config.worker_idle,
+            heartbeat.clone(),
             shutdown_rx.clone(),
         )));
     }
@@ -106,6 +103,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         environment: config.environment.clone(),
         max_body_bytes: config.max_body_bytes,
         metrics,
+        heartbeat,
+        worker_stale: config.worker_stale,
     });
 
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
@@ -135,6 +134,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.shutdown_drain.as_millis()
         );
     }
+
+    telemetry
+        .shutdown()
+        .map_err(|error| error.to_string())?;
 
     Ok(())
 }

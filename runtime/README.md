@@ -59,6 +59,8 @@ this database.
 | `RUNTIME_JOB_RETENTION_DAYS` | `30` | Terminal jobs older than this are deleted; `0` keeps them |
 | `RUNTIME_MAX_BODY_BYTES` | `1048576` | Admission body ceiling |
 | `RUNTIME_SHUTDOWN_DRAIN_MS` | `25000` | In-flight work budget after a shutdown signal |
+| `RUNTIME_WORKER_STALE_MS` | `600000` | `/ready` fails when the worker heartbeat is older; must exceed `RUNTIME_JOB_TIMEOUT_MS` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC span export; logs and stdout evidence when unset |
 | `APP_ENV` | `development` | Evidence `environment` |
 
 A claim carries a fencing token. A worker that resumes after its lease expired
@@ -66,11 +68,16 @@ gets `LeaseLost` and cannot overwrite the live attempt's terminal state.
 
 ## Telemetry and lifecycle
 
-- `/health` is liveness; `/ready` checks the store; `/metrics` is Prometheus.
+- `/health` is liveness; `/ready` checks the store and worker heartbeat;
+  `/metrics` is Prometheus.
 - Metric names live in `src/metric_names.rs` with the `runtime_` prefix.
 - Evidence is one JSON envelope per line on the `runtime.evidence` tracing target.
-  The runtime continues the gateway's `traceparent`; it does not export OTLP
-  spans yet. Ship stdout with the platform log pipeline.
+  When `OTEL_EXPORTER_OTLP_ENDPOINT` is set, the runtime also exports a
+  `runtime.job` span parented to the gateway's admission trace; evidence keeps
+  the parent IDs so the join works without span export.
+- Each worker is supervised: an unexpected exit restarts it. The heartbeat is
+  touched every iteration; a long job is bounded by the job timeout, which is
+  validated below the stale threshold.
 - Shutdown stops new claims, waits for in-flight jobs up to
   `RUNTIME_SHUTDOWN_DRAIN_MS`, then exits; leftover leases recover.
 - `expired` is reserved for a queue-age policy; v1 does not emit it.

@@ -17,6 +17,10 @@ fastrand = "2.5.0"
 futures-util = "0.3.34"
 metrics = "0.24.6"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+opentelemetry = "0.33.1"
+opentelemetry-otlp = { version = "0.33.1", features = ["trace", "grpc-tonic"] }
+opentelemetry_sdk = { version = "0.33.1", features = ["trace"] }
+tracing-opentelemetry = "0.34.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
