@@ -1,0 +1,21 @@
+# Development-only mock IdP image for the local chaos stack. The context is
+# `runtime/`, like the runtime image.
+FROM rust:1.99-bookworm AS builder
+
+WORKDIR /app
+
+COPY Cargo.toml Cargo.lock ./
+COPY migrations ./migrations
+COPY fixtures ./fixtures
+COPY src ./src
+
+RUN cargo build --release --locked --features mock-idp --bin mock-idp
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+
+COPY --from=builder /app/target/release/mock-idp /usr/local/bin/mock-idp
+
+USER nonroot:nonroot
+EXPOSE 8099
+ENV MOCK_IDP_BIND=0.0.0.0:8099
+ENTRYPOINT ["/usr/local/bin/mock-idp"]

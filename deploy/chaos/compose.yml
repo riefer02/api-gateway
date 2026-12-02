@@ -1,0 +1,79 @@
+# Local chaos stack. Start it on top of the root compose file:
+#
+#   docker compose -f compose.yml -f deploy/chaos/compose.yml up -d --build
+#
+# It adds a fault-injecting connector upstream and a containerised mock IdP,
+# then wires the runtime and gateway to them. Host ports are fixed for scripts.
+services:
+  mock-idp:
+    build:
+      context: ./runtime
+      dockerfile: Dockerfile.mock-idp
+    restart: unless-stopped
+    environment:
+      APP_ENV: development
+      MOCK_IDP_BIND: 0.0.0.0:8099
+      MOCK_IDP_ALLOW_REMOTE: "true"
+      MOCK_IDP_ISSUER: http://mock-idp:8099
+      MOCK_IDP_RUNTIME_AUDIENCE: runtime
+      MOCK_IDP_GATEWAY_AUDIENCE: http://gateway:8080/mcp
+      MOCK_IDP_SCOPE: "runtime:jobs data:read"
+      MOCK_IDP_ROLES: approver
+      MOCK_IDP_TENANT: acme
+      MOCK_IDP_CUSTOMER: customer-1
+    ports:
+      - "127.0.0.1:8099:8099"
+
+  chaos-upstream:
+    build:
+      context: ./deploy/chaos
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      CHAOS_TOKEN: read-only-chaos
+    ports:
+      - "127.0.0.1:18080:8080"
+
+  runtime:
+    depends_on:
+      mock-idp:
+        condition: service_started
+      chaos-upstream:
+        condition: service_started
+    environment:
+      APP_ENV: development
+      RUNTIME_ISSUER: http://mock-idp:8099
+      RUNTIME_JWKS_URL: http://mock-idp:8099/jwks
+      RUNTIME_CONNECTOR_BASE_URL: http://chaos-upstream:8080
+      RUNTIME_CONNECTOR_COLLECTION_PATH: /records
+      RUNTIME_CONNECTOR_TOKEN: read-only-chaos
+      RUNTIME_CONNECTOR_ALLOW_STATIC_TOKEN: "true"
+      RUNTIME_APPROVAL_TYPES: invoice.update
+      RUNTIME_ACTION_SCOPES: invoice.update=data:read
+      RUNTIME_APPROVER_ROLE: approver
+      RUNTIME_APPROVAL_TTL_SECS: "3600"
+      RUNTIME_WORKER_IDLE_MS: "200"
+      RUNTIME_WORKER_CONCURRENCY: "2"
+      RUNTIME_MAX_ATTEMPTS: "3"
+      # Short enough that a killed worker returns from its lease during a
+      # local chaos run, still above the job timeout.
+      RUNTIME_JOB_TIMEOUT_MS: "20000"
+      RUNTIME_JOB_LEASE_MS: "30000"
+
+  gateway:
+    depends_on:
+      mock-idp:
+        condition: service_started
+    environment:
+      APP_ENV: development
+      OAUTH_ISSUER: http://mock-idp:8099
+      OAUTH_AUDIENCE: http://gateway:8080/mcp
+      OAUTH_JWKS_URI: http://mock-idp:8099/jwks
+      OAUTH_RESOURCE: http://gateway:8080/mcp
+      OAUTH_AUTHORIZATION_SERVERS: http://mock-idp:8099
+      OAUTH_SCOPES_SUPPORTED: "runtime:jobs data:read"
+      OAUTH_TOKEN_ENDPOINT: http://mock-idp:8099/token
+      OAUTH_CLIENT_ID: mock-client
+      OAUTH_CLIENT_SECRET: mock-secret
+      OAUTH_DEFAULT_TENANT: acme
+      UPSTREAM_EGRESS: allow-all

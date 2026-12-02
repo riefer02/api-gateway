@@ -144,6 +144,16 @@ runtime-route:
 smoke-runtime-proxy:
     ./scripts/runtime-proxy-smoke.sh
 
+# Local multi-service chaos stack: gateway, runtime, mock IdP, fault upstream.
+chaos-up:
+    docker compose -f compose.yml -f deploy/chaos/compose.yml up -d --build db runtime-db-init mock-idp chaos-upstream runtime gateway
+
+chaos-down:
+    docker compose -f compose.yml -f deploy/chaos/compose.yml down -v
+
+chaos-smoke:
+    ./scripts/chaos_smoke.py
+
 docker:
     docker build -t api-gateway:dev .
 
