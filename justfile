@@ -29,6 +29,15 @@ test-db:
 deny:
     cargo deny check
 
+# Validate JSON Schema and OpenAPI documents (cached venv under .local/).
+schema-check:
+    @if [ ! -x .local/schema-venv/bin/python ]; then \
+        python3 -m venv .local/schema-venv && \
+        .local/schema-venv/bin/pip install -q --upgrade pip && \
+        .local/schema-venv/bin/pip install -q -r scripts/requirements-ci.txt; \
+    fi
+    .local/schema-venv/bin/python scripts/check-schemas.py
+
 # Module dependency direction and storage ownership (cheap greps)
 architecture:
     ./scripts/check-architecture.sh
@@ -65,6 +74,12 @@ test-db-runtime:
     : "${RUNTIME_DATABASE_URL:?RUNTIME_DATABASE_URL is not set: point it at the runtime database}"; \
     cd runtime && cargo test --all-targets --locked
 
+# Apply, reverse, and re-apply every runtime migration in a throwaway schema.
+test-migrations-runtime:
+    @set -a; if [ -f .env ]; then . ./.env; fi; set +a; \
+    : "${RUNTIME_DATABASE_URL:?RUNTIME_DATABASE_URL is not set: point it at the runtime database}"; \
+    ./scripts/check-runtime-migrations.sh
+
 deny-runtime:
     cd runtime && cargo deny --config ../deny.toml check
 
@@ -72,8 +87,8 @@ deny-runtime:
 check-runtime: fmt-check-runtime architecture-runtime clippy-runtime test-runtime deny-runtime
     @echo "runtime checks passed"
 
-# Both gates, when you want one command.
-check-all: check check-runtime
+# Both gates plus the document validators, when you want one command.
+check-all: check check-runtime schema-check
     @echo "all checks passed"
 
 run:

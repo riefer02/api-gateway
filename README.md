@@ -817,11 +817,13 @@ direction.
 |---|---|
 | `just check` | Gateway gate: fmt + architecture checks + clippy + tests + dependency policy (requires `DATABASE_URL`, loads `.env`) |
 | `just check-runtime` | Runtime gate: fmt + clippy + tests + dependency policy in its own workspace; the DB test is skipped |
-| `just check-all` | Both gates |
+| `just check-all` | Both Rust gates plus `schema-check` |
+| `just schema-check` | JSON Schema and OpenAPI validation (cached venv in `.local/`) |
 | `just architecture` | Module direction, table ownership, metric-name rules |
 | `just test` | Gateway tests; Postgres tests run only when `DATABASE_URL` is set |
 | `just test-db` | Gateway tests with Postgres enforced; loads `.env` and fails when `DATABASE_URL` is missing |
 | `just test-db-runtime` | Runtime tests against `RUNTIME_DATABASE_URL`; the explicit database run the fast gate skips |
+| `just test-migrations-runtime` | Applies, reverses, and re-applies every runtime migration in a throwaway schema |
 | `just evidence-demo` | Joins the gateway/runtime example from `schemas/evidence-event.v1.example.jsonl` |
 | `just deny` | Licenses, advisories, duplicates, wildcards |
 | `just bench` | Measures gateway overhead against a local stub upstream |

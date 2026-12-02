@@ -7,6 +7,13 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- **CI validates the contracts and runtime down migrations.** A `schemas` job
+  checks the evidence JSON Schema, the checked-in example, and both OpenAPI
+  documents with real validators; a `runtime-migrations` job applies every
+  runtime migration, reverses it in a throwaway schema, and re-applies it. The
+  workflow also runs `actionlint` and has read-only repository permissions.
+  Locally: `just schema-check`, `just test-migrations-runtime`, `just check-all`.
+
 - **The agent runtime boundary is specified as a contract.** ADR 0008 fixes the
   split: the gateway admits and grants, the runtime executes and proves, and the
   data layer enforces record authorization. `schemas/job-api.v1.yaml` is the
@@ -60,6 +67,16 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- **Adversarial review hardening.** Gateway: one shutdown deadline covers every
+  drain phase; the circuit breaker observes response bodies and evicts LRU; run
+  principals key off the auth method; admission evidence carries route/method/
+  tool/status; audit and ledger failures have counters and alerts; the audit
+  batch cap matches its bind count; control characters in claims are rejected.
+  Runtime: JWKS warms at boot and survives an outage; `SIGTERM` and one drain
+  budget are honoured; forced refreshes are throttled; evidence is raw stdout
+  JSON and cannot be silenced by `RUST_LOG`; cancellation evidence is
+  idempotent; empty customer/actor claims are rejected; DB timeouts, idempotency
+  and retention indexes, and a container bind address are in place.
 - **Temporal practice is unified.** Retention compares database-owned
   `updated_at` to the database clock (the gateway ledger's whole-run prune and
   the runtime's job retention); the runtime lease deadline keeps millisecond
