@@ -13,6 +13,15 @@ versions follow [Semantic Versioning](https://semver.org).
   It is a feature-gated binary with a fixed public fixture key, loopback-only by
   default, and refuses to start with `APP_ENV=production`. The runtime tests now
   run with `--all-features` so the mock's token tests are part of the gate.
+  Empty identifiers, control characters, invalid issuers, and missing fixture
+  keys are rejected before a token is minted; an HTTP-level test covers the
+  form endpoint.
+- **The IdP refresh question is documented.** A provider survey (Keycloak,
+  Auth0, Okta, Entra ID, Google, RFC 8693) shows refresh-on-exchange is opt-in,
+  provider-specific, or absent, and Entra does not use the RFC 8693 grant at all.
+  v1 therefore uses a short-lived gateway-minted token with no refresh;
+  [`docs/idp-token-exchange.md`](docs/idp-token-exchange.md) records the matrix
+  and the open decisions for the first connector.
 - **CI validates the contracts and runtime down migrations.** A `schemas` job
   checks the evidence JSON Schema, the checked-in example, and both OpenAPI
   documents with real validators; a `runtime-migrations` job applies every

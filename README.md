@@ -806,6 +806,8 @@ direction.
   [joined gateway/runtime example](schemas/evidence-event.v1.example.jsonl); [`deploy/otel-collector.example.yaml`](deploy/otel-collector.example.yaml)
   shows the trace and metric pipelines (evidence still needs a filelog receiver)
 - [`docs/runbook.md`](docs/runbook.md) — rotation, revocation, outages, deploy checklist
+- [`docs/idp-token-exchange.md`](docs/idp-token-exchange.md) — what IdPs actually do
+  for delegated-token exchange and refresh, and why v1 does not depend on refresh
 - [`docs/openapi.yaml`](docs/openapi.yaml) — control-plane API
 - [`deploy/alerts.yml`](deploy/alerts.yml) — Prometheus rules
 - [`docs/adr/`](docs/adr) — decisions, including why the replica model is shaped this way

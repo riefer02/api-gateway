@@ -125,7 +125,8 @@ key lives in [`fixtures/`](fixtures/) and is public by design.
 
 Not implemented here: refresh tokens and job-bound claims (`job_id`, `run_id`).
 Those belong to the job-scoped token contract that lands with the first
-connector.
+connector. The provider survey behind that decision is in
+[`docs/idp-token-exchange.md`](../docs/idp-token-exchange.md).
 
 ## Telemetry and lifecycle
 
