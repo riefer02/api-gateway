@@ -88,6 +88,20 @@ impl Config {
         if !self.issuer.starts_with("http://") && !self.issuer.starts_with("https://") {
             return Err("MOCK_IDP_ISSUER must be an http(s) URL".to_owned());
         }
+        clean_identifier(&self.issuer, "MOCK_IDP_ISSUER", 512)
+            .map_err(|error| format!("{error} (use the address callers see, not 0.0.0.0)"))?;
+        let issuer = reqwest::Url::parse(&self.issuer)
+            .map_err(|_| "MOCK_IDP_ISSUER must be a valid URL".to_owned())?;
+        if !matches!(issuer.scheme(), "http" | "https") || issuer.host_str().is_none() {
+            return Err("MOCK_IDP_ISSUER must be an http(s) URL with a host".to_owned());
+        }
+        clean_identifier(&self.gateway_audience, "MOCK_IDP_GATEWAY_AUDIENCE", 512)?;
+        clean_identifier(&self.runtime_audience, "MOCK_IDP_RUNTIME_AUDIENCE", 512)?;
+        clean_identifier(&self.tenant, "MOCK_IDP_TENANT", 128)?;
+        clean_scope(&self.scope, "MOCK_IDP_SCOPE", 1024)?;
+        if let Some(customer) = &self.customer_id {
+            clean_identifier(customer, "MOCK_IDP_CUSTOMER", 128)?;
+        }
         if self.issuer.contains("0.0.0.0") {
             return Err("MOCK_IDP_ISSUER must be the address callers use, not 0.0.0.0".to_owned());
         }
@@ -123,7 +137,11 @@ impl AppState {
         let encoding = EncodingKey::from_rsa_pem(KEY_PEM)?;
         let jwks_set: JwkSet = serde_json::from_str(JWKS_JSON)?;
         let jwks_json: Value = serde_json::from_str(JWKS_JSON)?;
-        let decoding = DecodingKey::from_jwk(&jwks_set.keys[0])?;
+        let key = jwks_set
+            .keys
+            .first()
+            .ok_or("fixture jwks has no keys")?;
+        let decoding = DecodingKey::from_jwk(key)?;
 
         Ok(Self {
             config,
@@ -237,6 +255,43 @@ fn now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
 }
 
+/// Trimmed, non-empty, printable identifier. The mock must not mint a token
+/// that a real validator will reject for an avoidable reason.
+fn clean_identifier(value: &str, field: &str, max: usize) -> Result<String, String> {
+    let value = value.trim();
+
+    if value.is_empty()
+        || value.chars().count() > max
+        || value
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err(format!(
+            "`{field}` must be 1..={max} printable characters without whitespace"
+        ));
+    }
+
+    Ok(value.to_owned())
+}
+
+fn clean_scope(value: &str, field: &str, max: usize) -> Result<String, String> {
+    let value = value.trim();
+
+    if value.is_empty() || value.chars().count() > max || value.chars().any(char::is_control) {
+        return Err(format!("`{field}` must be 1..={max} printable characters"));
+    }
+
+    Ok(value.to_owned())
+}
+
+fn request_identifier(value: &str, field: &str, max: usize) -> Result<String, ApiError> {
+    clean_identifier(value, field, max).map_err(ApiError::invalid)
+}
+
+fn request_scope(value: &str, field: &str, max: usize) -> Result<String, ApiError> {
+    clean_scope(value, field, max).map_err(ApiError::invalid)
+}
+
 fn base_claims(
     state: &AppState,
     subject: &str,
@@ -263,27 +318,44 @@ fn base_claims(
     }
 }
 
-fn password_claims(state: &AppState, request: &TokenRequest) -> Claims {
-    base_claims(
-        state,
+fn password_claims(state: &AppState, request: &TokenRequest) -> Result<Claims, ApiError> {
+    let subject = request_identifier(
         request
             .username
             .as_deref()
             .unwrap_or("user-1"),
+        "username",
+        512,
+    )?;
+    let audience = request_identifier(
         request
             .audience
             .as_deref()
             .unwrap_or(&state.config.gateway_audience),
-        request
-            .scope
-            .clone()
-            .or_else(|| Some(state.config.scope.clone())),
-        request
-            .parent_request_id
-            .clone()
-            .or_else(|| Some("req-mock".to_owned())),
-        request.client_id.clone(),
-    )
+        "audience",
+        512,
+    )?;
+    let scope = match request.scope.as_deref() {
+        Some(value) => Some(request_scope(value, "scope", 1024)?),
+        None => Some(state.config.scope.clone()),
+    };
+    let parent_request_id = match request.parent_request_id.as_deref() {
+        Some(value) => Some(request_identifier(value, "parent_request_id", 128)?),
+        None => Some("req-mock".to_owned()),
+    };
+    let client_id = match request.client_id.as_deref() {
+        Some(value) => Some(request_identifier(value, "client_id", 128)?),
+        None => None,
+    };
+
+    Ok(base_claims(
+        state,
+        &subject,
+        &audience,
+        scope,
+        parent_request_id,
+        client_id,
+    ))
 }
 
 fn exchange_claims(state: &AppState, request: &TokenRequest) -> Result<Claims, ApiError> {
@@ -319,20 +391,22 @@ fn exchange_claims(state: &AppState, request: &TokenRequest) -> Result<Claims, A
         .map_err(|error| ApiError::invalid(format!("subject_token is not valid: {error}")))?;
     let subject = subject.claims;
 
-    let audience = request
-        .audience
-        .as_deref()
-        .unwrap_or(&state.config.runtime_audience);
-    let scope = request
-        .scope
-        .clone()
-        .or_else(|| subject.scope.clone())
-        .or_else(|| Some(state.config.scope.clone()));
+    let audience = match request.audience.as_deref() {
+        Some(value) => request_identifier(value, "audience", 512)?,
+        None => state.config.runtime_audience.clone(),
+    };
+    let scope = match request.scope.as_deref() {
+        Some(value) => Some(request_scope(value, "scope", 1024)?),
+        None => subject
+            .scope
+            .clone()
+            .or_else(|| Some(state.config.scope.clone())),
+    };
 
     let mut claims = base_claims(
         state,
         &subject.sub,
-        audience,
+        &audience,
         scope,
         subject.parent_request_id.clone(),
         subject.azp.clone(),
@@ -364,7 +438,7 @@ async fn token(
     Form(request): Form<TokenRequest>,
 ) -> Result<Json<TokenResponse>, ApiError> {
     let (claims, issued_token_type) = match request.grant_type.as_str() {
-        "password" => (password_claims(&state, &request), None),
+        "password" => (password_claims(&state, &request)?, None),
         TOKEN_EXCHANGE => (exchange_claims(&state, &request)?, Some(ACCESS_TOKEN_TYPE)),
         other => {
             return Err(ApiError::invalid(format!(
@@ -449,6 +523,9 @@ mod tests {
     use super::*;
     use api_runtime::auth::{JwksProvider, JwtConfig, JwtValidator, TokenValidator};
     use async_trait::async_trait;
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
 
     fn config() -> Config {
         Config {
@@ -516,7 +593,7 @@ mod tests {
     #[tokio::test]
     async fn a_password_token_passes_the_runtime_validator() {
         let state = state();
-        let claims = password_claims(&state, &request("password"));
+        let claims = password_claims(&state, &request("password")).expect("claims");
         let token = mint(&state, &claims).expect("token");
 
         let mapped = validator(&state)
@@ -533,8 +610,11 @@ mod tests {
     #[tokio::test]
     async fn an_exchange_sets_the_actor_and_keeps_the_subject() {
         let state = state();
-        let subject =
-            mint(&state, &password_claims(&state, &request("password"))).expect("subject token");
+        let subject = mint(
+            &state,
+            &password_claims(&state, &request("password")).expect("claims"),
+        )
+        .expect("subject token");
 
         let mut exchange = request(TOKEN_EXCHANGE);
         exchange.subject_token = Some(subject);
@@ -568,6 +648,55 @@ mod tests {
 
         config.allow_remote = true;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn empty_identifiers_are_rejected() {
+        let state = state();
+
+        let mut empty_user = request("password");
+        empty_user.username = Some("   ".to_owned());
+        assert!(password_claims(&state, &empty_user).is_err());
+
+        let mut empty_audience = request("password");
+        empty_audience.audience = Some(String::new());
+        assert!(password_claims(&state, &empty_audience).is_err());
+
+        let mut control_client = request("password");
+        control_client.client_id = Some("bad\u{0}client".to_owned());
+        assert!(password_claims(&state, &control_client).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_token_endpoint_round_trips() {
+        let state = state();
+        let response = router(Arc::clone(&state))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/token")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "grant_type=password&username=user-1&audience=runtime",
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let parsed: Value = serde_json::from_slice(&body).expect("json");
+        let token = parsed["access_token"]
+            .as_str()
+            .expect("token");
+
+        validator(&state)
+            .validate(token)
+            .await
+            .expect("runtime accepts the HTTP-issued token");
     }
 
     #[test]

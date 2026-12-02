@@ -13,7 +13,9 @@ cd "$(dirname "$0")/.."
 
 : "${RUNTIME_DATABASE_URL:?RUNTIME_DATABASE_URL is not set: point it at the runtime database}"
 
-schema="runtime_migration_check"
+# PID suffix: two concurrent checks on one database must not drop each other's
+# schema.
+schema="runtime_migration_check_$$"
 migrations=(runtime/migrations/*.up.sql)
 downs=(runtime/migrations/*.down.sql)
 
