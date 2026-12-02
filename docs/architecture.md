@@ -176,6 +176,12 @@ here.
   writer (ADR 0003). Fine at operator speed; it is not a bulk-import path.
 - **Route resolution is indexed by path segment.** A table swap reuses an upstream client
   when its configuration is unchanged, so a route edit does not drain every pool.
+- **Control-plane strings are bounded before compilation.** Ids are at most 128 bytes,
+  path/rewrite prefixes 2048, upstream base URLs 2048, exchange scopes 1024, methods
+  16 × 32 bytes, route scopes 256 × 128 bytes, and API-key scope values 128 bytes with
+  the service capping their count at 256. The admin write path and the compiler apply
+  the same checks; the database carries matching `NOT VALID` constraints so a SQL
+  writer cannot introduce a row the next reload would try to copy unbounded.
 - **Data-plane audit is recorded when the response body completes.** A stream that fails
   after its headers is a `deny` with `stream_error` in the detail, not an allowed success.
   A long-lived SSE row is emitted at disconnect. A panic unwound by the outer guard is

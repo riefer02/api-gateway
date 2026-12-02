@@ -520,9 +520,10 @@ fn validate_id(entity: &'static str, id: &str) -> Result<(), AdminError> {
     // Ids become audit subjects, ledger columns, metric labels, and URL path
     // segments. Bound them to the widest CHECK in the schema and keep control
     // characters out so a log line is still one line.
-    if id.len() > 128 || id.chars().any(char::is_control) {
+    if id.len() > routing::MAX_ENTITY_ID_LEN || id.chars().any(char::is_control) {
         return Err(AdminError::Invalid(format!(
-            "{entity} id must be 1-128 characters without control characters"
+            "{entity} id must be 1-{} bytes without control characters",
+            routing::MAX_ENTITY_ID_LEN
         )));
     }
 
@@ -530,15 +531,18 @@ fn validate_id(entity: &'static str, id: &str) -> Result<(), AdminError> {
 }
 
 fn normalize_scopes(scopes: &[String]) -> Result<Vec<String>, AdminError> {
+    if scopes.len() > routing::MAX_SCOPES {
+        return Err(AdminError::Invalid(format!(
+            "at most {} scopes may be granted",
+            routing::MAX_SCOPES
+        )));
+    }
+
     let mut normalized = BTreeSet::new();
 
     for scope in scopes {
         let scope = scope.trim();
-
-        if scope.is_empty() {
-            return Err(AdminError::Invalid("scopes must not be blank".to_owned()));
-        }
-
+        routing::validate_scope(scope).map_err(AdminError::Invalid)?;
         normalized.insert(scope.to_owned());
     }
 

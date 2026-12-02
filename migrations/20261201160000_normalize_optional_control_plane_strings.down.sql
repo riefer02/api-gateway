@@ -1,0 +1,2 @@
+-- Data normalization only: the empty/NULL forms are semantically identical, so
+-- there is nothing meaningful to restore.

@@ -151,10 +151,11 @@ impl AdminService {
         }
 
         if let Some(audience) = audience {
-            if audience.len() > 512 {
-                return Err(AdminError::Invalid(
-                    "audience must be at most 512 characters".to_owned(),
-                ));
+            if audience.len() > routing::MAX_AUDIENCE_LEN {
+                return Err(AdminError::Invalid(format!(
+                    "audience must be at most {} characters",
+                    routing::MAX_AUDIENCE_LEN
+                )));
             }
 
             if !self.token_exchange_enabled {
@@ -169,6 +170,10 @@ impl AdminService {
             return Err(AdminError::Invalid(
                 "exchange_scope requires an audience".to_owned(),
             ));
+        }
+
+        if let Some(scope) = exchange_scope {
+            routing::validate_exchange_scope(scope).map_err(AdminError::Invalid)?;
         }
 
         // A per-upstream timeout longer than the hard request deadline can
@@ -235,6 +240,7 @@ impl AdminService {
 
     pub(crate) async fn put_route(&self, actor: &Actor, spec: RouteSpec) -> Result<(), AdminError> {
         validate_id("route", &spec.id)?;
+        validate_id("upstream", &spec.upstream_id)?;
 
         routing::validate_path_prefix(&spec.path_prefix).map_err(AdminError::Invalid)?;
         routing::parse_methods(&spec.methods).map_err(AdminError::Invalid)?;
@@ -292,7 +298,10 @@ impl AdminService {
             Some("") => None,
             Some(rewrite) => {
                 routing::validate_rewrite(rewrite).map_err(AdminError::Invalid)?;
-                Some(routing::normalize_rewrite(rewrite))
+                let normalized = routing::normalize_rewrite(rewrite);
+                // `/` means "strip the prefix"; storing an empty string would
+                // be the same policy with an ambiguous representation.
+                (!normalized.is_empty()).then_some(normalized)
             }
             None => None,
         };
@@ -326,6 +335,13 @@ impl AdminService {
         };
 
         if let Some(tenant) = &effective_tenant {
+            if tenant.len() > routing::MAX_ENTITY_ID_LEN {
+                return Err(AdminError::Invalid(format!(
+                    "tenant id must be at most {} bytes",
+                    routing::MAX_ENTITY_ID_LEN
+                )));
+            }
+
             let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM tenants WHERE id = $1")
                 .bind(tenant)
                 .fetch_optional(&mut *transaction)

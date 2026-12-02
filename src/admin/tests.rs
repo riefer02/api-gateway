@@ -751,6 +751,114 @@ async fn an_upstream_base_url_must_not_carry_a_query_or_fragment() {
 }
 
 #[tokio::test]
+async fn the_schema_refuses_an_oversized_control_plane_id() {
+    let Some(pool) = pg_pool().await else {
+        eprintln!("skipping: DATABASE_URL is not set");
+        return;
+    };
+
+    let result = sqlx::query("INSERT INTO tenants (id, status) VALUES ($1, 'active')")
+        .bind("t".repeat(crate::routing::MAX_ENTITY_ID_LEN + 1))
+        .execute(&pool)
+        .await;
+
+    assert!(
+        result.is_err(),
+        "the tenants_id_length check must reject a new oversized id"
+    );
+}
+
+#[tokio::test]
+async fn the_schema_bounds_array_elements() {
+    let Some(pool) = pg_pool().await else {
+        eprintln!("skipping: DATABASE_URL is not set");
+        return;
+    };
+
+    let good: bool = sqlx::query_scalar("SELECT bounded_text_array(ARRAY['get', 'post'], 32)")
+        .fetch_one(&pool)
+        .await
+        .expect("array check");
+    let too_long: bool =
+        sqlx::query_scalar("SELECT bounded_text_array(ARRAY['get', repeat('a', 33)], 32)")
+            .fetch_one(&pool)
+            .await
+            .expect("array check");
+
+    assert!(good);
+    assert!(!too_long);
+}
+
+#[tokio::test]
+async fn write_paths_reject_unbounded_control_plane_strings() {
+    // These validations all run before the first query.
+    let store: Arc<dyn ApiKeyStore> = Arc::new(auth::store::InMemoryApiKeyStore::default());
+    let service = AdminService::new(
+        crate::testing::lazy_pool(),
+        Arc::new(KeyVerifier::new(crate::config::SecretString::new("pepper"))),
+        crate::routing::test_routing(),
+        store,
+        std::time::Duration::from_secs(300),
+        false,
+    );
+    let actor = Actor::local("test");
+
+    let long_url = format!(
+        "https://mcp.internal/{}",
+        "a".repeat(crate::routing::MAX_UPSTREAM_URL_LEN)
+    );
+    let error = service
+        .put_upstream(
+            &actor,
+            &unique("length-upstream"),
+            &long_url,
+            5_000,
+            None,
+            None,
+        )
+        .await
+        .expect_err("an oversized base URL must be refused");
+    assert!(
+        error.to_string().contains("at most"),
+        "unexpected upstream error: {error:?}"
+    );
+
+    let long_scope = "s".repeat(crate::routing::MAX_SCOPE_LEN + 1);
+    let error = service
+        .issue_key(&actor, "client", std::slice::from_ref(&long_scope), None)
+        .await
+        .expect_err("an oversized scope must be refused");
+    assert!(
+        error.to_string().contains("at most"),
+        "unexpected key error: {error:?}"
+    );
+
+    let spec = RouteSpec {
+        id: "length-route".to_owned(),
+        path_prefix: "/length".to_owned(),
+        methods: vec!["GET".to_owned()],
+        upstream_id: "upstream".to_owned(),
+        rewrite_prefix: None,
+        tenant_id: None,
+        scopes: Some(vec![long_scope]),
+        tool_policy: None,
+        request_timeout_ms: None,
+        max_response_bytes: None,
+        enabled: None,
+        priority: None,
+    };
+
+    let error = service
+        .put_route(&actor, spec)
+        .await
+        .expect_err("an oversized route scope must be refused");
+    assert!(
+        error.to_string().contains("at most"),
+        "unexpected route error: {error:?}"
+    );
+}
+
+#[tokio::test]
 async fn an_upstream_literal_must_pass_the_egress_policy() {
     let Some(pool) = pg_pool().await else {
         eprintln!("skipping: DATABASE_URL is not set");

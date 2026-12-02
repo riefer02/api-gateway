@@ -1648,6 +1648,13 @@ fn admin_tokens(source: &dyn EnvSource, problems: &mut Vec<String>) -> Vec<Admin
                 continue;
             }
 
+            if name.len() > 128 || name.chars().any(char::is_control) {
+                problems.push(format!(
+                    "ADMIN_TOKENS name `{name}` must be 1-128 bytes without control characters"
+                ));
+                continue;
+            }
+
             if tokens
                 .iter()
                 .any(|existing| existing.name == name)
@@ -2330,6 +2337,24 @@ mod tests {
             "{:?}",
             config.advisories()
         );
+    }
+
+    #[test]
+    fn rejects_oversized_or_control_admin_names() {
+        for name in ["a".repeat(129), "ali\nce".to_owned()] {
+            let mut values = valid_development();
+            values.insert(
+                "ADMIN_TOKENS".to_owned(),
+                format!("{name}:alice-token-0123456"),
+            );
+
+            let error = Config::from_source(&values).expect_err("invalid admin name");
+
+            assert!(
+                error.to_string().contains("name"),
+                "unexpected error: {error}"
+            );
+        }
     }
 
     #[test]

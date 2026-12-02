@@ -38,6 +38,11 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- **Control-plane strings and arrays are bounded before compilation.** Route prefixes,
+  rewrites, methods, scopes, upstream base URLs, exchange scopes, audiences, and entity
+  ids have shared limits in the admin write path and the compiler, with matching
+  `NOT VALID` database constraints so a SQL-written row cannot become an unbounded
+  allocation on the next reload.
 - **An upstream base URL cannot carry a query or a fragment.** `upstream_url` builds the
   target by concatenating the base and the request path; a query or fragment in the base
   swallowed the request path (all traffic reached the base path). Both the admin write

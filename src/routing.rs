@@ -193,17 +193,31 @@ impl RouteTable {
                 continue;
             }
 
+            if row.id.is_empty() || row.id.len() > MAX_ENTITY_ID_LEN {
+                problems.push(format!("route id must be 1-{MAX_ENTITY_ID_LEN} bytes"));
+                continue;
+            }
+
+            if row.upstream_id.is_empty() || row.upstream_id.len() > MAX_ENTITY_ID_LEN {
+                problems.push(format!(
+                    "route `{}`: upstream_id must be 1-{MAX_ENTITY_ID_LEN} bytes",
+                    row.id
+                ));
+                continue;
+            }
+
             if let Err(problem) = validate_path_prefix(&row.path_prefix) {
                 problems.push(format!("route `{}`: {problem}", row.id));
                 continue;
             }
 
-            if row
-                .tenant_id
-                .as_deref()
-                .is_some_and(str::is_empty)
+            if let Some(tenant) = row.tenant_id.as_deref()
+                && (tenant.is_empty() || tenant.len() > MAX_ENTITY_ID_LEN)
             {
-                problems.push(format!("route `{}`: tenant_id must not be empty", row.id));
+                problems.push(format!(
+                    "route `{}`: tenant_id must be 1-{MAX_ENTITY_ID_LEN} bytes",
+                    row.id
+                ));
                 continue;
             }
 
@@ -242,6 +256,11 @@ impl RouteTable {
                 None => continue,
             };
 
+            let scopes = match compile_scopes(&row, &mut problems) {
+                Some(scopes) => scopes,
+                None => continue,
+            };
+
             for method in &methods {
                 let claim = (
                     row.path_prefix.clone(),
@@ -267,7 +286,7 @@ impl RouteTable {
                     .rewrite_prefix
                     .map(|prefix| normalize_rewrite(&prefix)),
                 tenant_id: row.tenant_id,
-                scopes: row.scopes.into_iter().collect(),
+                scopes,
                 tool_policy,
                 request_timeout,
                 max_response_bytes,
@@ -503,6 +522,19 @@ pub(crate) const MIN_RESPONSE_CAP: u64 = 1024;
 pub(crate) const MAX_RESPONSE_CAP: u64 = 1_073_741_824;
 /// Largest per-route deadline, in milliseconds (one hour).
 pub(crate) const MAX_ROUTE_TIMEOUT_MS: u32 = 3_600_000;
+/// Bounds for the strings and arrays that are compiled into every replica.
+/// The database carries matching `NOT VALID` checks; this is the write/compile
+/// half so a legacy or SQL-written row cannot become an unbounded allocation.
+pub(crate) const MAX_ENTITY_ID_LEN: usize = 128;
+pub(crate) const MAX_PATH_PREFIX_LEN: usize = 2_048;
+pub(crate) const MAX_REWRITE_PREFIX_LEN: usize = 2_048;
+pub(crate) const MAX_METHODS: usize = 16;
+pub(crate) const MAX_METHOD_LEN: usize = 32;
+pub(crate) const MAX_SCOPES: usize = 256;
+pub(crate) const MAX_SCOPE_LEN: usize = 128;
+pub(crate) const MAX_UPSTREAM_URL_LEN: usize = 2_048;
+pub(crate) const MAX_AUDIENCE_LEN: usize = 512;
+pub(crate) const MAX_EXCHANGE_SCOPE_LEN: usize = 1_024;
 
 /// `0` means unlimited. Any other value must be in the accepted range.
 pub(crate) fn validate_response_cap(cap: u64) -> Result<(), String> {
@@ -530,6 +562,12 @@ pub(crate) fn validate_stored_timeout_ms(ms: i64) -> Result<(), String> {
 
 /// Route syntax shared by the compiler and the admin write path.
 pub(crate) fn validate_path_prefix(prefix: &str) -> Result<(), String> {
+    if prefix.len() > MAX_PATH_PREFIX_LEN {
+        return Err(format!(
+            "path prefix must be at most {MAX_PATH_PREFIX_LEN} bytes"
+        ));
+    }
+
     if !prefix.starts_with('/') {
         return Err("path prefix must start with `/`".to_owned());
     }
@@ -584,6 +622,12 @@ pub(crate) fn validate_upstream_url(
     allow_hosts: &[String],
     require_https: bool,
 ) -> Result<Url, String> {
+    if raw.len() > MAX_UPSTREAM_URL_LEN {
+        return Err(format!(
+            "upstream URL must be at most {MAX_UPSTREAM_URL_LEN} bytes"
+        ));
+    }
+
     let url = Url::parse(raw).map_err(|error| format!("invalid upstream URL: {error}"))?;
 
     if !matches!(url.scheme(), "http" | "https") {
@@ -625,15 +669,20 @@ pub(crate) fn validate_upstream_url(
 }
 
 pub(crate) fn parse_methods(methods: &[String]) -> Result<Vec<Method>, String> {
+    if methods.len() > MAX_METHODS {
+        return Err(format!("a route may declare at most {MAX_METHODS} methods"));
+    }
+
     let mut parsed = Vec::with_capacity(methods.len());
 
     for name in methods {
-        let method = Method::from_bytes(
-            name.trim()
-                .to_ascii_uppercase()
-                .as_bytes(),
-        )
-        .map_err(|_| format!("invalid method `{name}`"))?;
+        let name = name.trim();
+        if name.len() > MAX_METHOD_LEN {
+            return Err(format!("method `{name}` exceeds {MAX_METHOD_LEN} bytes"));
+        }
+
+        let method = Method::from_bytes(name.to_ascii_uppercase().as_bytes())
+            .map_err(|_| format!("invalid method `{name}`"))?;
         parsed.push(method);
     }
 
@@ -642,6 +691,75 @@ pub(crate) fn parse_methods(methods: &[String]) -> Result<Vec<Method>, String> {
     }
 
     Ok(parsed)
+}
+
+/// One route/API-key scope. The same limit is used by the admin write path and
+/// the compiler; OAuth scopes use the same ceiling.
+pub(crate) fn validate_scope(scope: &str) -> Result<(), String> {
+    if scope != scope.trim() {
+        return Err("scope must not have leading or trailing whitespace".to_owned());
+    }
+
+    if scope.is_empty() {
+        return Err("scope must not be empty".to_owned());
+    }
+
+    if scope.len() > MAX_SCOPE_LEN {
+        return Err(format!("scope must be at most {MAX_SCOPE_LEN} bytes"));
+    }
+
+    if scope.chars().any(char::is_control) {
+        return Err("scope must not contain control characters".to_owned());
+    }
+
+    Ok(())
+}
+
+/// The upstream exchange scope is a request parameter, not a list: bound it and
+/// keep it to printable text.
+pub(crate) fn validate_exchange_scope(scope: &str) -> Result<(), String> {
+    if scope != scope.trim() {
+        return Err("exchange_scope must not have leading or trailing whitespace".to_owned());
+    }
+
+    if scope.is_empty() {
+        return Err("exchange_scope must not be empty".to_owned());
+    }
+
+    if scope.len() > MAX_EXCHANGE_SCOPE_LEN {
+        return Err(format!(
+            "exchange_scope must be at most {MAX_EXCHANGE_SCOPE_LEN} bytes"
+        ));
+    }
+
+    if scope.chars().any(char::is_control) {
+        return Err("exchange_scope must not contain control characters".to_owned());
+    }
+
+    Ok(())
+}
+
+fn compile_scopes(row: &RouteRow, problems: &mut Vec<String>) -> Option<HashSet<String>> {
+    if row.scopes.len() > MAX_SCOPES {
+        problems.push(format!(
+            "route `{}`: a route may declare at most {MAX_SCOPES} scopes",
+            row.id
+        ));
+        return None;
+    }
+
+    let mut scopes = HashSet::with_capacity(row.scopes.len());
+
+    for scope in &row.scopes {
+        if let Err(problem) = validate_scope(scope) {
+            problems.push(format!("route `{}`: {problem}", row.id));
+            return None;
+        }
+
+        scopes.insert(scope.clone());
+    }
+
+    Some(scopes)
 }
 
 fn compile_methods(row: &RouteRow, problems: &mut Vec<String>) -> Option<Vec<Method>> {
@@ -682,12 +800,20 @@ fn compile_upstream(
         return None;
     }
 
-    if row
-        .audience
-        .as_deref()
-        .is_some_and(str::is_empty)
+    if let Some(audience) = row.audience.as_deref()
+        && (audience.is_empty() || audience.len() > MAX_AUDIENCE_LEN)
     {
-        problem(problems, "upstream audience must not be empty".to_owned());
+        problem(
+            problems,
+            format!("upstream audience must be 1-{MAX_AUDIENCE_LEN} bytes"),
+        );
+        return None;
+    }
+
+    if let Some(scope) = row.exchange_scope.as_deref()
+        && let Err(message) = validate_exchange_scope(scope)
+    {
+        problem(problems, message);
         return None;
     }
 
@@ -828,6 +954,12 @@ pub(crate) fn normalize_rewrite(prefix: &str) -> String {
 }
 
 pub(crate) fn validate_rewrite(prefix: &str) -> Result<(), String> {
+    if prefix.len() > MAX_REWRITE_PREFIX_LEN {
+        return Err(format!(
+            "rewrite prefix must be at most {MAX_REWRITE_PREFIX_LEN} bytes"
+        ));
+    }
+
     if !prefix.starts_with('/') {
         return Err("rewrite prefix must start with `/`".to_owned());
     }
@@ -1573,6 +1705,92 @@ mod tests {
     }
 
     #[test]
+    fn the_compiler_rejects_unbounded_route_strings() {
+        let oversized_scope = "a".repeat(MAX_SCOPE_LEN + 1);
+        let mut route = row("scope", "/scope", &["GET"]);
+        route.scopes = vec![oversized_scope.clone()];
+        let problems = RouteTable::compile(1, vec![route], &test_routing(), false)
+            .expect_err("oversized route scope");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("scope"))
+        );
+
+        let mut route = row("route-id", "/route-id", &["GET"]);
+        route.id = "r".repeat(MAX_ENTITY_ID_LEN + 1);
+        let problems = RouteTable::compile(1, vec![route], &test_routing(), false)
+            .expect_err("oversized route id");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("route id"))
+        );
+
+        let mut route = row("upstream-id", "/upstream-id", &["GET"]);
+        route.upstream_id = "u".repeat(MAX_ENTITY_ID_LEN + 1);
+        let problems = RouteTable::compile(1, vec![route], &test_routing(), false)
+            .expect_err("oversized upstream id");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("upstream_id"))
+        );
+
+        let mut route = row("scope-count", "/scope-count", &["GET"]);
+        route.scopes = vec!["read".to_owned(); MAX_SCOPES + 1];
+        let problems = RouteTable::compile(1, vec![route], &test_routing(), false)
+            .expect_err("oversized scope count");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("at most"))
+        );
+
+        let mut route = row("methods", "/methods", &["GET"]);
+        route.methods = (0..=MAX_METHODS)
+            .map(|_| "GET".to_owned())
+            .collect();
+        let problems = RouteTable::compile(1, vec![route], &test_routing(), false)
+            .expect_err("oversized method list");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("at most"))
+        );
+
+        let mut route = row("prefix", "/prefix", &["GET"]);
+        route.path_prefix = format!("/{}", "a".repeat(MAX_PATH_PREFIX_LEN));
+        let problems = RouteTable::compile(1, vec![route], &test_routing(), false)
+            .expect_err("oversized path prefix");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("at most"))
+        );
+
+        let mut route = row("tenant", "/tenant", &["GET"]);
+        route.tenant_id = Some("t".repeat(MAX_ENTITY_ID_LEN + 1));
+        let problems = RouteTable::compile(1, vec![route], &test_routing(), false)
+            .expect_err("oversized tenant id");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("tenant_id"))
+        );
+
+        let mut route = row("exchange", "/exchange", &["GET"]);
+        route.exchange_scope = Some("s".repeat(MAX_EXCHANGE_SCOPE_LEN + 1));
+        let problems = RouteTable::compile(1, vec![route], &test_routing(), false)
+            .expect_err("oversized exchange scope");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("exchange_scope"))
+        );
+    }
+
+    #[test]
     fn rejects_an_invalid_tool_policy() {
         let mut route = row("mcp", "/mcp", &["POST"]);
         route.tool_policy = serde_json::json!({"mode": "allow_list", "roles": {}});
@@ -1715,6 +1933,12 @@ mod behaviour_tests {
         for good in ["/", "/api", "/api/v1"] {
             assert!(validate_path_prefix(good).is_ok(), "rejected prefix {good}");
         }
+
+        let too_long = format!("/{}", "a".repeat(MAX_PATH_PREFIX_LEN));
+        assert!(
+            validate_path_prefix(&too_long).is_err(),
+            "an oversized prefix must be refused"
+        );
     }
 
     #[test]
@@ -1726,6 +1950,12 @@ mod behaviour_tests {
         for good in ["/", "/api", "/v1/billing"] {
             assert!(validate_rewrite(good).is_ok(), "rejected rewrite {good}");
         }
+
+        let too_long = format!("/{}", "a".repeat(MAX_REWRITE_PREFIX_LEN));
+        assert!(
+            validate_rewrite(&too_long).is_err(),
+            "an oversized rewrite must be refused"
+        );
     }
 
     #[test]
@@ -1743,6 +1973,11 @@ mod behaviour_tests {
             "https is required when the policy says so"
         );
         assert!(validate_upstream_url("https://x.test", &[], true).is_ok());
+        let too_long = format!("https://x.test/{}", "a".repeat(MAX_UPSTREAM_URL_LEN));
+        assert!(
+            validate_upstream_url(&too_long, &[], false).is_err(),
+            "an oversized base URL must be refused"
+        );
 
         for unsafe_url in [
             "https://x.test?api-version=1",
@@ -1755,6 +1990,26 @@ mod behaviour_tests {
                 "{unsafe_url} must be refused: a base URL cannot carry a query or fragment"
             );
         }
+    }
+
+    #[test]
+    fn methods_and_scopes_are_bounded() {
+        assert!(
+            parse_methods(&vec!["GET".to_owned(); MAX_METHODS + 1]).is_err(),
+            "a route may not declare an unbounded method list"
+        );
+        assert!(
+            parse_methods(&[format!("A{}", "A".repeat(MAX_METHOD_LEN))]).is_err(),
+            "a method may not be arbitrarily long"
+        );
+        assert!(parse_methods(&["get".to_owned()]).is_ok());
+
+        assert!(validate_scope("read").is_ok());
+        assert!(validate_scope(" read").is_err());
+        assert!(validate_scope(&"a".repeat(MAX_SCOPE_LEN + 1)).is_err());
+        assert!(validate_exchange_scope("read write").is_ok());
+        assert!(validate_exchange_scope(" read").is_err());
+        assert!(validate_exchange_scope(&"a".repeat(MAX_EXCHANGE_SCOPE_LEN + 1)).is_err());
     }
 
     #[test]

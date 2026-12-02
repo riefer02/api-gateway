@@ -366,6 +366,7 @@ paths:
                 base_url:
                   type: string
                   format: uri
+                  maxLength: 2048
                   example: https://billing.internal
                 timeout_ms:
                   type: integer
@@ -375,12 +376,14 @@ paths:
                   description: Omit to keep the stored value; 10000 when creating.
                 audience:
                   type: [string, "null"]
+                  maxLength: 512
                   description: |
                     RFC 8693 audience for the exchanged upstream token. Requires
                     `OAUTH_TOKEN_ENDPOINT` and its client credentials. Omit to
                     keep the stored value; `null` clears it and stops exchange.
                 exchange_scope:
                   type: [string, "null"]
+                  maxLength: 1024
                   description: |
                     Optional scope requested during exchange. Omit to keep the
                     stored value; `null` clears it.
@@ -547,24 +550,32 @@ paths:
               properties:
                 path_prefix:
                   type: string
+                  maxLength: 2048
                   example: /v1/billing
                 methods:
                   type: array
+                  maxItems: 16
                   items:
                     type: string
+                    maxLength: 32
                   example: [GET, POST]
                 upstream_id:
                   type: string
+                  maxLength: 128
                 rewrite_prefix:
                   type: string
+                  maxLength: 2048
                   example: /billing
                 tenant_id:
                   type: [string, "null"]
+                  maxLength: 128
                   description: Bind the route to one tenant; omit for a shared route.
                 scopes:
                   type: array
+                  maxItems: 256
                   items:
                     type: string
+                    maxLength: 128
                 tool_policy:
                   $ref: "#/components/schemas/ToolPolicy"
                 request_timeout_ms:
@@ -772,14 +783,18 @@ components:
       properties:
         id:
           type: string
+          maxLength: 128
         base_url:
           type: string
+          maxLength: 2048
         timeout_ms:
           type: integer
         audience:
           type: [string, "null"]
+          maxLength: 512
         exchange_scope:
           type: [string, "null"]
+          maxLength: 1024
     RouteList:
       type: object
       required: [items]
@@ -797,22 +812,31 @@ components:
       properties:
         id:
           type: string
+          maxLength: 128
         path_prefix:
           type: string
+          maxLength: 2048
         methods:
           type: array
+          maxItems: 16
           items:
             type: string
+            maxLength: 32
         upstream_id:
           type: string
+          maxLength: 128
         rewrite_prefix:
           type: [string, "null"]
+          maxLength: 2048
         tenant_id:
           type: [string, "null"]
+          maxLength: 128
         scopes:
           type: array
+          maxItems: 256
           items:
             type: string
+            maxLength: 128
         tool_policy:
           $ref: "#/components/schemas/ToolPolicy"
         request_timeout_ms:
