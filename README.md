@@ -170,9 +170,10 @@ The runtime owns the job state machine, workers, lease-based retries, cancellati
 execution evidence. Action-bound approvals are wired through admission, the approver
 API, decisions, per-item decisions, revocation, expiry, outcomes, a dashboard, worker
 consumption, and the connector checkpoint (ADR 0012). The runtime's
-HTTP API (`POST /jobs`, `GET/DELETE /jobs/{id}`) is exposed on its own listener and
-called directly today; the gateway does not proxy it. Gateway admission and job-API
-proxying, including a runtime-audience token grant, are the planned boundary in ADR 0008.
+HTTP API (`POST /jobs`, `GET/DELETE /jobs/{id}`) is exposed on its own listener. The
+gateway can proxy it as a configured `/agent` upstream route with OAuth exchange; it
+does not interpret job state. First-class gateway admission and a runtime-audience token
+grant remain the planned boundary in ADR 0008.
 
 `docker compose up -d --build` starts Postgres, the gateway, and the runtime; the
 runtime creates its own `api_runtime` database and serves the approval console at

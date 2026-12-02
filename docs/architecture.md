@@ -37,11 +37,11 @@ the only control that applies pre-auth.
 ## The runtime boundary
 
 The gateway is an ingress control point, not an execution engine. A separate agent
-runtime owns jobs, workers, lease-based retries, cancellation, execution evidence, and
-approval admission/decision/consumption. Checkpoints are still planned. Today the
-runtime exposes its job API on
-its own listener and callers use it directly; the gateway does not proxy it, never owns
-job state, does not mint an agent run id, and shares no database with the runtime. The
+runtime owns jobs, workers, lease-based retries, cancellation, execution evidence,
+approval admission/decision/consumption, and durable progress checkpoints. The runtime
+exposes its job API on its own listener; the gateway can proxy it as a normal configured
+upstream route and does not interpret job state. The gateway never owns job state, does
+not mint an agent run id, and shares no database with the runtime. The
 target boundary in [ADR 0008](adr/0008-agent-runtime-boundary.md) has the gateway admit
 and grant, proxy the control-plane job API, and record admission evidence; the wire
 contract is [`schemas/job-api.v1.yaml`](../schemas/job-api.v1.yaml).

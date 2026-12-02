@@ -168,6 +168,17 @@ jobs:
           workspaces: runtime
       - run: cargo test --all-targets --all-features --locked
 
+  alerts:
+    name: alerts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Parse Prometheus rules
+        run: |
+          docker run --rm --entrypoint promtool \
+            -v "$PWD/deploy/alerts.yml:/etc/prometheus/alerts.yml:ro" \
+            prom/prometheus:v3.1.0 check rules /etc/prometheus/alerts.yml
+
   runtime-migrations:
     name: runtime migrations
     runs-on: ubuntu-latest

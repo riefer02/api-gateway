@@ -281,7 +281,7 @@ the database path against a separate `api_runtime` database.
 - Cancellation is observed between claims, not by a running connector: a
   `DELETE` on `running` marks the job cancelled and the worker's terminal write
   loses the fence, but the connector runs to completion. A cooperative
-  cancellation token arrives with the first real connector.
+  cancellation token arrives with the first write connector.
 - The connector receives only the job record. A job-scoped delegated token and
-  refresh handle are not persisted yet; the first connector must define that
-  contract before it can call an internal system on the caller's behalf.
+  refresh handle are not persisted yet; the first production write connector must
+  define that contract before it can call an internal system on the caller's behalf.

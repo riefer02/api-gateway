@@ -1,0 +1,701 @@
+use super::*;
+use crate::{
+    domain::{ActionIntent, Actor, ApprovalMode, Decision, Job, NewJob, RiskClass},
+    engine::{Connector, ConnectorError, EchoConnector, UnconfiguredConnector},
+    evidence::RecordingSink,
+    store::{InMemoryApprovalStore, NewApproval, memory::InMemoryJobStore},
+};
+use async_trait::async_trait;
+
+fn new_job() -> NewJob {
+    NewJob {
+        job_type: "report.generate".to_owned(),
+        input: serde_json::json!({}),
+        tenant_id: "acme".to_owned(),
+        customer_id: None,
+        subject: Some("user-1".to_owned()),
+        actor: None,
+        parent_request_id: Some("req-1".to_owned()),
+        parent_trace_id: None,
+        parent_span_id: None,
+        parent_trace_flags: None,
+        idempotency: None,
+    }
+}
+
+#[test]
+fn lease_deadlines_keep_sub_second_precision() {
+    let before = time::OffsetDateTime::now_utc();
+    let deadline = lease_deadline(Duration::from_millis(1_500));
+    let delta = deadline - before;
+
+    assert!(delta >= time::Duration::milliseconds(1_499));
+    assert!(delta <= time::Duration::milliseconds(2_000));
+}
+
+fn config() -> WorkerConfig {
+    WorkerConfig {
+        id: "worker-test".to_owned(),
+        environment: "test".to_owned(),
+        timeout: Duration::from_secs(1),
+        lease: Duration::from_secs(30),
+        max_attempts: 3,
+        approval_ttl: Duration::from_secs(86_400),
+        policy_version: "runtime-v1".to_owned(),
+        action_scopes: HashMap::new(),
+    }
+}
+
+struct SlowConnector;
+
+#[async_trait]
+impl Connector for SlowConnector {
+    async fn run(
+        &self,
+        _job: &Job,
+        _approved: &[ActionIntent],
+    ) -> Result<ConnectorOutcome, ConnectorError> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(ConnectorOutcome::Completed("late".to_owned()))
+    }
+}
+
+struct PanicConnector;
+
+#[async_trait]
+impl Connector for PanicConnector {
+    async fn run(
+        &self,
+        _job: &Job,
+        _approved: &[ActionIntent],
+    ) -> Result<ConnectorOutcome, ConnectorError> {
+        panic!("connector boom")
+    }
+}
+
+struct TransientConnector;
+
+#[async_trait]
+impl Connector for TransientConnector {
+    async fn run(
+        &self,
+        _job: &Job,
+        _approved: &[ActionIntent],
+    ) -> Result<ConnectorOutcome, ConnectorError> {
+        Err(ConnectorError::Transient("temporary outage".to_owned()))
+    }
+}
+
+struct CheckpointConnector;
+
+#[async_trait]
+impl Connector for CheckpointConnector {
+    async fn run(
+        &self,
+        job: &Job,
+        _approved: &[ActionIntent],
+    ) -> Result<ConnectorOutcome, ConnectorError> {
+        if job.checkpoint.is_some() {
+            return Ok(ConnectorOutcome::Completed("resumed".to_owned()));
+        }
+        Ok(ConnectorOutcome::Progress {
+            progress: crate::domain::Progress {
+                steps_completed: 1,
+                steps_total: Some(2),
+                current_step: Some("fetch".to_owned()),
+            },
+            checkpoint: serde_json::json!({"page": 2}),
+        })
+    }
+}
+
+struct NeedsApprovalConnector;
+
+#[async_trait]
+impl Connector for NeedsApprovalConnector {
+    async fn run(
+        &self,
+        _job: &Job,
+        _approved: &[ActionIntent],
+    ) -> Result<ConnectorOutcome, ConnectorError> {
+        Ok(ConnectorOutcome::NeedsApproval(vec![PlannedAction {
+            step_id: "job".to_owned(),
+            action_index: 0,
+            tool_name: "invoice.update".to_owned(),
+            arguments: serde_json::json!({"invoice": 1}),
+            target: None,
+            risk_classes: vec![RiskClass::ArtifactWrite],
+        }]))
+    }
+}
+
+#[tokio::test]
+async fn an_approved_job_consumes_its_approval_before_running() {
+    let store = InMemoryJobStore::new();
+    let approvals = InMemoryApprovalStore::new();
+    let job = store
+        .create(new_job())
+        .await
+        .expect("job");
+    let now = time::OffsetDateTime::now_utc();
+    let action = ActionIntent::new(
+        job.id,
+        "job",
+        0,
+        job.job_type.clone(),
+        job.input.clone(),
+        None,
+        vec![RiskClass::ArtifactWrite],
+        "policy-1",
+        now,
+    )
+    .expect("action");
+    let record = approvals
+        .create(NewApproval {
+            job_id: job.id,
+            tenant_id: "acme".to_owned(),
+            customer_id: None,
+            mode: ApprovalMode::Single,
+            actions: vec![action],
+            requested_by: Actor {
+                sub: "user-1".to_owned(),
+                iss: None,
+            },
+            created_at: now,
+            expires_at: now + time::Duration::hours(1),
+        })
+        .await
+        .expect("approval");
+    approvals
+        .decide(
+            "acme",
+            record.request.id,
+            now,
+            Actor {
+                sub: "approver-1".to_owned(),
+                iss: None,
+            },
+            Decision::Allow,
+            None,
+        )
+        .await
+        .expect("allow");
+
+    let engine = Engine::new(Arc::new(EchoConnector));
+    let evidence = RecordingSink::new();
+
+    assert!(
+        process_one(&store, &approvals, None, &engine, &evidence, &config())
+            .await
+            .expect("processed")
+    );
+    let finished = store
+        .get("acme", job.id)
+        .await
+        .expect("job");
+    assert_eq!(
+        finished.state,
+        JobState::Succeeded,
+        "job error: {:?}",
+        finished.error
+    );
+    assert_eq!(
+        approvals
+            .get("acme", record.request.id)
+            .await
+            .expect("approval")
+            .consumptions
+            .len(),
+        1
+    );
+    assert!(
+        evidence
+            .event_types()
+            .contains(&"runtime.job.approval_consumed".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn an_unapproved_job_does_not_reach_the_connector() {
+    let store = InMemoryJobStore::new();
+    let approvals = InMemoryApprovalStore::new();
+    let job = store
+        .create(new_job())
+        .await
+        .expect("job");
+    let now = time::OffsetDateTime::now_utc();
+    let action = ActionIntent::new(
+        job.id,
+        "job",
+        0,
+        job.job_type.clone(),
+        job.input.clone(),
+        None,
+        vec![RiskClass::ArtifactWrite],
+        "policy-1",
+        now,
+    )
+    .expect("action");
+    approvals
+        .create(NewApproval {
+            job_id: job.id,
+            tenant_id: "acme".to_owned(),
+            customer_id: None,
+            mode: ApprovalMode::Single,
+            actions: vec![action],
+            requested_by: Actor {
+                sub: "user-1".to_owned(),
+                iss: None,
+            },
+            created_at: now,
+            expires_at: now + time::Duration::hours(1),
+        })
+        .await
+        .expect("approval");
+
+    let engine = Engine::new(Arc::new(EchoConnector));
+    let evidence = RecordingSink::new();
+    assert!(
+        process_one(&store, &approvals, None, &engine, &evidence, &config())
+            .await
+            .expect("processed")
+    );
+
+    let finished = store
+        .get("acme", job.id)
+        .await
+        .expect("job");
+    assert_eq!(finished.state, JobState::Failed);
+    assert_eq!(
+        finished
+            .error
+            .as_ref()
+            .map(|error| error.code.as_str()),
+        Some("approval_not_consumed")
+    );
+    assert!(
+        !evidence
+            .event_types()
+            .contains(&"runtime.job.started".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn a_denied_manifest_item_is_not_consumed_or_executed() {
+    let store = InMemoryJobStore::new();
+    let job = store
+        .create(new_job())
+        .await
+        .expect("job");
+    let claimed = store
+        .claim_next(
+            "worker-test",
+            time::OffsetDateTime::now_utc() + time::Duration::seconds(30),
+        )
+        .await
+        .expect("claim")
+        .expect("job");
+    let claim = Claim {
+        worker_id: "worker-test".to_owned(),
+        lease_id: claimed.lease_id,
+    };
+    let approvals = InMemoryApprovalStore::new();
+    let now = time::OffsetDateTime::now_utc();
+    let actions = vec![
+        ActionIntent::new(
+            job.id,
+            "job",
+            0,
+            "invoice.update",
+            serde_json::json!({"invoice": 1}),
+            None,
+            vec![RiskClass::ArtifactWrite],
+            "policy-1",
+            now,
+        )
+        .expect("first"),
+        ActionIntent::new(
+            job.id,
+            "job",
+            1,
+            "invoice.update",
+            serde_json::json!({"invoice": 2}),
+            None,
+            vec![RiskClass::ArtifactWrite],
+            "policy-1",
+            now,
+        )
+        .expect("second"),
+    ];
+    let record = approvals
+        .create(NewApproval {
+            job_id: job.id,
+            tenant_id: "acme".to_owned(),
+            customer_id: None,
+            mode: ApprovalMode::Manifest,
+            actions: actions.clone(),
+            requested_by: Actor {
+                sub: "user-1".to_owned(),
+                iss: None,
+            },
+            created_at: now,
+            expires_at: now + time::Duration::hours(1),
+        })
+        .await
+        .expect("approval");
+    approvals
+        .decide(
+            "acme",
+            record.request.id,
+            now,
+            Actor {
+                sub: "approver-1".to_owned(),
+                iss: None,
+            },
+            Decision::Allow,
+            None,
+        )
+        .await
+        .expect("request allow");
+    approvals
+        .decide_item(
+            "acme",
+            record.request.id,
+            &actions[1].id,
+            now,
+            Actor {
+                sub: "approver-1".to_owned(),
+                iss: None,
+            },
+            Decision::Deny,
+            Some("too risky".to_owned()),
+        )
+        .await
+        .expect("item deny");
+
+    let evidence = RecordingSink::new();
+    let used = consume_approval(&approvals, &evidence, &config(), &claimed, &claim)
+        .await
+        .expect("consume");
+    assert_eq!(used.len(), 1);
+    assert_eq!(used[0].action.id, actions[0].id);
+    assert_eq!(evidence.event_types(), ["runtime.job.approval_consumed"]);
+}
+
+#[tokio::test]
+async fn an_empty_queue_is_not_an_error() {
+    let store = InMemoryJobStore::new();
+    let engine = Engine::new(Arc::new(EchoConnector));
+    let evidence = RecordingSink::new();
+
+    assert!(
+        !process_one(
+            &store,
+            &crate::store::InMemoryApprovalStore::new(),
+            None,
+            &engine,
+            &evidence,
+            &config()
+        )
+        .await
+        .expect("idle")
+    );
+    assert_eq!(evidence.len(), 0);
+}
+
+#[tokio::test]
+async fn a_progress_checkpoint_is_persisted_and_resumed() {
+    let store = InMemoryJobStore::new();
+    let job = store
+        .create(new_job())
+        .await
+        .expect("create");
+    let engine = Engine::new(Arc::new(CheckpointConnector));
+    let evidence = RecordingSink::new();
+    let approvals = InMemoryApprovalStore::new();
+
+    assert!(
+        process_one(&store, &approvals, None, &engine, &evidence, &config())
+            .await
+            .expect("processed")
+    );
+    let finished = store
+        .get("acme", job.id)
+        .await
+        .expect("job");
+    assert_eq!(finished.state, JobState::Succeeded);
+    assert_eq!(finished.progress.steps_completed, 1);
+    assert_eq!(finished.checkpoint, Some(serde_json::json!({"page": 2})));
+    assert!(
+        evidence
+            .event_types()
+            .contains(&"runtime.job.progress".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn a_checkpoint_without_an_admission_store_fails_closed() {
+    let store = InMemoryJobStore::new();
+    let job = store
+        .create(new_job())
+        .await
+        .expect("create");
+    let engine = Engine::new(Arc::new(NeedsApprovalConnector));
+    let evidence = RecordingSink::new();
+    let approvals = InMemoryApprovalStore::new();
+
+    assert!(
+        process_one(&store, &approvals, None, &engine, &evidence, &config())
+            .await
+            .expect("processed")
+    );
+    let finished = store
+        .get("acme", job.id)
+        .await
+        .expect("job");
+    assert_eq!(finished.state, JobState::Failed);
+    assert_eq!(
+        finished
+            .error
+            .as_ref()
+            .map(|error| error.code.as_str()),
+        Some("approval_park_failed")
+    );
+}
+
+#[tokio::test]
+async fn a_connector_success_marks_the_job_succeeded_and_emits_evidence() {
+    let store = InMemoryJobStore::new();
+    let job = store
+        .create(new_job())
+        .await
+        .expect("create");
+    let engine = Engine::new(Arc::new(EchoConnector));
+    let evidence = RecordingSink::new();
+
+    assert!(
+        process_one(
+            &store,
+            &crate::store::InMemoryApprovalStore::new(),
+            None,
+            &engine,
+            &evidence,
+            &config()
+        )
+        .await
+        .expect("processed")
+    );
+
+    let finished = store
+        .get("acme", job.id)
+        .await
+        .expect("job");
+    assert_eq!(finished.state, JobState::Succeeded, "{:?}", finished.error);
+    assert_eq!(
+        evidence.event_types(),
+        ["runtime.job.started", "runtime.job.succeeded"]
+    );
+    assert_eq!(evidence.outcomes(), ["started", "succeeded"]);
+}
+
+#[tokio::test]
+async fn a_transient_connector_failure_requeues_with_backoff() {
+    let store = InMemoryJobStore::new();
+    let job = store
+        .create(new_job())
+        .await
+        .expect("create");
+    let engine = Engine::new(Arc::new(TransientConnector));
+    let evidence = RecordingSink::new();
+    let approvals = InMemoryApprovalStore::new();
+
+    assert!(
+        process_one(&store, &approvals, None, &engine, &evidence, &config())
+            .await
+            .expect("processed")
+    );
+    let queued = store
+        .get("acme", job.id)
+        .await
+        .expect("job");
+    assert_eq!(queued.state, JobState::Queued);
+    assert_eq!(
+        queued
+            .error
+            .as_ref()
+            .map(|error| error.code.as_str()),
+        Some("connector_transient")
+    );
+    assert!(
+        evidence
+            .event_types()
+            .contains(&"runtime.job.retry".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn a_connector_failure_marks_the_job_failed_and_emits_evidence() {
+    let store = InMemoryJobStore::new();
+    let job = store
+        .create(new_job())
+        .await
+        .expect("create");
+    let engine = Engine::new(Arc::new(UnconfiguredConnector));
+    let evidence = RecordingSink::new();
+
+    assert!(
+        process_one(
+            &store,
+            &crate::store::InMemoryApprovalStore::new(),
+            None,
+            &engine,
+            &evidence,
+            &config()
+        )
+        .await
+        .expect("processed")
+    );
+
+    let finished = store
+        .get("acme", job.id)
+        .await
+        .expect("job");
+    assert_eq!(finished.state, JobState::Failed);
+    assert_eq!(finished.error.expect("error").code, "connector_failed");
+    assert_eq!(
+        evidence.event_types(),
+        ["runtime.job.started", "runtime.job.failed"]
+    );
+}
+
+#[tokio::test]
+async fn a_job_over_the_attempt_cap_fails_without_executing() {
+    let store = InMemoryJobStore::new();
+    let job = store
+        .create(new_job())
+        .await
+        .expect("create");
+
+    // Two abandoned attempts: claim and requeue each time.
+    for _ in 0..2 {
+        store
+            .claim_next(
+                "dead-worker",
+                time::OffsetDateTime::now_utc() - time::Duration::seconds(1),
+            )
+            .await
+            .expect("claim")
+            .expect("job");
+        store
+            .requeue_expired(time::OffsetDateTime::now_utc())
+            .await
+            .expect("requeue");
+    }
+
+    let config = WorkerConfig {
+        id: "worker-test".to_owned(),
+        environment: "test".to_owned(),
+        timeout: Duration::from_secs(1),
+        lease: Duration::from_secs(30),
+        max_attempts: 1,
+        approval_ttl: Duration::from_secs(86_400),
+        policy_version: "runtime-v1".to_owned(),
+        action_scopes: HashMap::new(),
+    };
+    let engine = Engine::new(Arc::new(EchoConnector));
+    let evidence = RecordingSink::new();
+
+    assert!(
+        process_one(
+            &store,
+            &crate::store::InMemoryApprovalStore::new(),
+            None,
+            &engine,
+            &evidence,
+            &config
+        )
+        .await
+        .expect("processed")
+    );
+
+    let finished = store
+        .get("acme", job.id)
+        .await
+        .expect("job");
+    assert_eq!(finished.state, JobState::Failed);
+    assert_eq!(finished.error.expect("error").code, "max_attempts");
+    assert_eq!(finished.attempts, 3);
+    assert_eq!(evidence.outcomes(), ["failed"]);
+}
+
+#[tokio::test]
+async fn a_panicking_connector_fails_the_job_and_not_the_worker() {
+    let store = InMemoryJobStore::new();
+    let job = store
+        .create(new_job())
+        .await
+        .expect("create");
+    let engine = Engine::new(Arc::new(PanicConnector));
+    let evidence = RecordingSink::new();
+
+    assert!(
+        process_one(
+            &store,
+            &crate::store::InMemoryApprovalStore::new(),
+            None,
+            &engine,
+            &evidence,
+            &config()
+        )
+        .await
+        .expect("processed")
+    );
+
+    let finished = store
+        .get("acme", job.id)
+        .await
+        .expect("job");
+    assert_eq!(finished.state, JobState::Failed);
+    assert_eq!(finished.error.expect("error").code, "connector_panic");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_connector_times_out_and_fails_the_job() {
+    let store = InMemoryJobStore::new();
+    let job = store
+        .create(new_job())
+        .await
+        .expect("create");
+    let engine = Engine::new(Arc::new(SlowConnector));
+    let evidence = RecordingSink::new();
+    let config = WorkerConfig {
+        id: "worker-test".to_owned(),
+        environment: "test".to_owned(),
+        timeout: Duration::from_millis(1),
+        lease: Duration::from_secs(30),
+        max_attempts: 3,
+        approval_ttl: Duration::from_secs(86_400),
+        policy_version: "runtime-v1".to_owned(),
+        action_scopes: HashMap::new(),
+    };
+
+    assert!(
+        process_one(
+            &store,
+            &crate::store::InMemoryApprovalStore::new(),
+            None,
+            &engine,
+            &evidence,
+            &config
+        )
+        .await
+        .expect("processed")
+    );
+
+    let finished = store
+        .get("acme", job.id)
+        .await
+        .expect("job");
+    assert_eq!(finished.state, JobState::Failed);
+    assert_eq!(finished.error.expect("error").code, "timeout");
+}

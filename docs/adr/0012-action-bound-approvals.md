@@ -103,10 +103,10 @@ approval_consumptions(
 )
 ```
 
-Per-item decisions (`approval_item_decisions`) are the next additive table for
-manifests. The consumption row is the reservation; the execution outcome is a
-separate append-only event, because an append-only row cannot be updated with
-it later.
+Per-item decisions (`approval_item_decisions`) are the additive table for
+manifests; the request decision remains the release gate. The consumption row is
+the reservation; the execution outcome is a separate append-only event, because
+an append-only row cannot be updated with it later.
 
 A correction is a new event, never an edit. `BEFORE UPDATE` triggers reject an
 update even if a future code path forgets the rule. `DELETE` is allowed only
@@ -133,8 +133,11 @@ runtime.job.approval_requested
 runtime.job.approval_granted
 runtime.job.approval_denied
 runtime.job.approval_consumed
-runtime.job.approval_expired        (future expiry sweep)
-runtime.job.approval_revoked        (future revocation event)
+runtime.job.approval_revoked
+runtime.job.approval_expired
+runtime.job.approval_item_granted
+runtime.job.approval_item_denied
+runtime.job.approval_outcome
 ```
 
 They carry `approval_id`, `job_id`, `action_id`, `step_id`, `tool_name`,

@@ -36,9 +36,9 @@ runtime executes and proves.
 | Downstream token refresh | — | Owns (with the IdP), planned | — |
 | Admission evidence and ingress metrics | Owns | — | — |
 | Job lifecycle, queue, retries, cancellation | Never | Owns | — |
-| Checkpoints (`progress`) | Never | Owns, planned | — |
+| Checkpoints (`progress`) | Never | Owns | — |
 | Execution evidence and job metrics | Correlates | Owns | — |
-| Approvals / HITL | Ceiling only, planned | Owns (admission/decision/worker wired) | Enforces the write |
+| Approvals / HITL | Ceiling only | Owns | Enforces the write |
 | Customer and record authorization | Never | Never | Owns |
 | External egress policy | — | Routes through the proxy | Proxy owns |
 
@@ -68,8 +68,8 @@ internal systems remain future work; the first connector defines the persisted t
 contract.
 
 - Validates the token itself. It never trusts a forwarded identity header.
-- Owns the job state machine, queue, workers, lease-based retries, and
-  cancellation. Checkpoints are planned.
+- Owns the job state machine, queue, workers, lease-based retries, cancellation,
+  and durable progress checkpoints.
 - Refreshes or exchanges within the granted ceiling directly with the IdP
   (planned; the first connector defines the persisted token contract).
 - Calls internal systems directly with the job-scoped token (planned).
@@ -110,8 +110,9 @@ a named cost — job availability becomes coupled to the gateway — not a defau
 ## Job API
 
 The control-plane contract is language-neutral: [`schemas/job-api.v1.yaml`](../../schemas/job-api.v1.yaml).
-The runtime owns its transitions. The gateway does not proxy the API yet; the runtime
-listener is internal and callers use it directly. The proxy is planned.
+The runtime owns its transitions. The gateway can proxy the API as a normal upstream
+route; otherwise callers use the runtime listener directly. The gateway does not
+interpret job state.
 
 - `POST /jobs` → `202` with `Location`; `Idempotency-Key` makes retries safe.
 - `GET /jobs/{id}` → status, progress, outcome.
