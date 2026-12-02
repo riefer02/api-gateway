@@ -73,6 +73,11 @@ this database.
 | `RUNTIME_APPROVER_ROLE` | `approver` | Role required to list or decide approvals |
 | `RUNTIME_REQUIRED_SCOPES` | empty | Scopes every admission token must carry |
 | `RUNTIME_APPROVAL_RETENTION_DAYS` | `90` | Approvals outlive the job by this long; `0` keeps jobs with approvals forever |
+| `RUNTIME_CONNECTOR_BASE_URL` | unset | Reference connector origin; unset means `UnconfiguredConnector` |
+| `RUNTIME_CONNECTOR_COLLECTION_PATH` | `/records` | Allow-listed collection path appended to the origin |
+| `RUNTIME_CONNECTOR_TOKEN` | unset | Dedicated read-only bearer token; never an admin token |
+| `RUNTIME_CONNECTOR_MAX_RESPONSE_BYTES` | `1048576` | Hard response cap per page |
+| `RUNTIME_CONNECTOR_TIMEOUT_MS` | `30000` | Per-request timeout before the worker timeout |
 | `RUNTIME_WORKER_ID` | `runtime-<pid>` | Lease owner shown in the database |
 | `RUNTIME_WORKER_CONCURRENCY` | `4` | Jobs executed concurrently per process |
 | `RUNTIME_DB_MAX_CONNECTIONS` | `10` | Pool size; must exceed the worker concurrency |
@@ -129,6 +134,31 @@ running job, creates the request, and releases the lease; on resume the connecto
 receives the consumed approved actions. Not wired: a gateway-proxied dashboard.
 Approval rows still cascade after approval retention; export or archive them before
 production write tools (ADR 0012).
+
+## Reference connector
+
+The first connector is a deliberately small read-only HTTP JSON client. It is
+enabled by `RUNTIME_CONNECTOR_BASE_URL`; without it the runtime uses
+`UnconfiguredConnector` and fails every job honestly. It accepts only:
+
+```json
+{"tool":"list","limit":50}
+{"tool":"search","q":"needle","limit":50}
+{"tool":"get","id":"record-1"}
+```
+
+The upstream is the configured origin plus `RUNTIME_CONNECTOR_COLLECTION_PATH`.
+`list` and `search` expect `{"items":[...],"next_cursor":"..."}`. A non-null
+cursor becomes a durable checkpoint and the next page is fetched on resume; the
+connector never accumulates all pages in memory. `get` appends a validated id to
+the collection path. There is no caller-supplied host, path, method, or redirect:
+the client is GET-only and follows no redirects.
+
+`RUNTIME_CONNECTOR_TOKEN` must be a dedicated read-only service credential. The
+connector sends it as `Authorization: Bearer …` and also sends an
+`Idempotency-Key` derived from the job, tool, and cursor. The real connector must
+do the same downstream: the runtime gives at-least-once execution, so the
+external system owns deduplication for side effects.
 
 ## Mock identity provider (development only)
 

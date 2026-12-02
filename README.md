@@ -174,9 +174,12 @@ configured, `just runtime-route` puts the runtime behind `/agent` on the gateway
 including the dashboard at `/agent/dashboard`; callers use the runtime API directly
 otherwise.
 
-The first connector is expected to call internal systems directly with a job-scoped
-delegated token, with external calls going through a separate egress proxy; neither is
-implemented yet, and the gateway is never in the worker data path. The runtime claims
+The first connector is the read-only HTTP JSON reference client in
+[`runtime/src/connector.rs`](runtime/src/connector.rs): one configured origin, an
+explicit `list`/`search`/`get` surface, bounded pages, a checkpointed cursor, and a
+dedicated read-only credential. A proprietary connector replaces it behind the same
+`Connector` contract. External calls still need the separate egress proxy, and the
+gateway is never in the worker data path. The runtime claims
 jobs under a fencing lease, requeues abandoned leases, runs a bounded supervised worker
 pool with a heartbeat, enforces a per-job timeout, emits execution evidence and a job
 span with W3C trace context (OTLP when configured), and honours `Idempotency-Key`.

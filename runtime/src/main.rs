@@ -8,7 +8,7 @@ use std::sync::Arc;
 use api_runtime::{
     api, auth,
     config::{self, Config},
-    engine, evidence, observability, store, worker,
+    connector, engine, evidence, observability, store, worker,
 };
 
 #[tokio::main]
@@ -100,7 +100,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "JWKS token validation configured"
     );
 
-    let engine = Arc::new(engine::Engine::new(Arc::new(engine::UnconfiguredConnector)));
+    let connector: Arc<dyn engine::Connector> = match config.connector.clone() {
+        Some(connector) => Arc::new(
+            connector::ReadOnlyHttpConnector::new(connector)
+                .map_err(|error| format!("could not build the connector: {error}"))?,
+        ),
+        None => Arc::new(engine::UnconfiguredConnector),
+    };
+    let engine = Arc::new(engine::Engine::new(connector));
     let evidence: Arc<dyn evidence::EvidenceSink> = Arc::new(evidence::StdoutEvidenceSink);
     let base_worker = worker::WorkerConfig {
         id: config.worker_id.clone(),

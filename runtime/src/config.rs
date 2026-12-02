@@ -26,6 +26,46 @@ impl std::fmt::Debug for DatabaseUrl {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretString(<redacted>)")
+    }
+}
+
+#[derive(Clone)]
+pub struct ConnectorConfig {
+    pub base_url: String,
+    pub collection_path: String,
+    pub token: Option<SecretString>,
+    pub max_response_bytes: usize,
+    pub timeout: Duration,
+}
+
+impl std::fmt::Debug for ConnectorConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectorConfig")
+            .field("base_url", &self.base_url)
+            .field("collection_path", &self.collection_path)
+            .field("token", &self.token)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: SocketAddr,
@@ -47,6 +87,7 @@ pub struct Config {
     pub approver_role: String,
     pub required_scopes: Vec<String>,
     pub environment: String,
+    pub connector: Option<ConnectorConfig>,
     pub worker_id: String,
     /// How many jobs this process executes concurrently. One is a scalability
     /// bug: agent jobs are minutes-to-hours long.
@@ -166,6 +207,7 @@ impl Config {
         if environment.is_empty() {
             return Err(ConfigError::Invalid("APP_ENV"));
         }
+        let connector = connector_config(&get, &environment)?;
 
         if environment == "production"
             && (!jwks_url.starts_with("https://") || !issuer.starts_with("https://"))
@@ -266,6 +308,7 @@ impl Config {
             approver_role,
             required_scopes,
             environment,
+            connector,
             worker_id,
             worker_concurrency,
             worker_idle,
@@ -331,6 +374,80 @@ fn duration_ms(
             .map(Duration::from_millis)
             .map_err(|_| ConfigError::Invalid(key)),
     }
+}
+
+fn connector_config(
+    get: &impl Fn(&str) -> Option<String>,
+    environment: &str,
+) -> Result<Option<ConnectorConfig>, ConfigError> {
+    let Some(raw) = get("RUNTIME_CONNECTOR_BASE_URL") else {
+        return Ok(None);
+    };
+    let raw = raw.trim();
+    let url =
+        reqwest::Url::parse(raw).map_err(|_| ConfigError::Invalid("RUNTIME_CONNECTOR_BASE_URL"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        return Err(ConfigError::Invalid("RUNTIME_CONNECTOR_BASE_URL"));
+    }
+    if environment == "production" && url.scheme() != "https" {
+        let loopback = url
+            .host_str()
+            .is_some_and(|host| matches!(host, "127.0.0.1" | "localhost" | "::1"));
+        if !loopback {
+            return Err(ConfigError::Invalid("RUNTIME_CONNECTOR_BASE_URL"));
+        }
+    }
+
+    let collection_path =
+        get("RUNTIME_CONNECTOR_COLLECTION_PATH").unwrap_or_else(|| "/records".to_owned());
+    let collection_path = collection_path.trim().to_owned();
+    if !collection_path.starts_with('/')
+        || collection_path.starts_with("//")
+        || collection_path.len() > 512
+        || collection_path.contains("..")
+        || collection_path.contains(['?', '#', '\\'])
+        || collection_path
+            .chars()
+            .any(char::is_control)
+    {
+        return Err(ConfigError::Invalid("RUNTIME_CONNECTOR_COLLECTION_PATH"));
+    }
+
+    let token = get("RUNTIME_CONNECTOR_TOKEN")
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty());
+    if token.as_ref().is_some_and(|token| {
+        token
+            .chars()
+            .any(|c| !c.is_ascii_graphic())
+    }) {
+        return Err(ConfigError::Invalid("RUNTIME_CONNECTOR_TOKEN"));
+    }
+
+    let max_response_bytes: usize =
+        parse_or(get, "RUNTIME_CONNECTOR_MAX_RESPONSE_BYTES", 1_048_576)?;
+    if !(1024..=64 * 1024 * 1024).contains(&max_response_bytes) {
+        return Err(ConfigError::Invalid("RUNTIME_CONNECTOR_MAX_RESPONSE_BYTES"));
+    }
+    let timeout = duration_ms(get, "RUNTIME_CONNECTOR_TIMEOUT_MS", Duration::from_secs(30))?;
+    if timeout.is_zero() {
+        return Err(ConfigError::Invalid("RUNTIME_CONNECTOR_TIMEOUT_MS"));
+    }
+
+    Ok(Some(ConnectorConfig {
+        base_url: url.origin().ascii_serialization(),
+        collection_path,
+        token: token.map(SecretString::new),
+        max_response_bytes,
+        timeout,
+    }))
 }
 
 fn valid_scope(scope: &str) -> bool {
@@ -429,6 +546,7 @@ mod tests {
         assert_eq!(config.bind.port(), 8081);
         assert_eq!(config.runtime_audience, "runtime");
         assert_eq!(config.environment, "development");
+        assert!(config.connector.is_none());
         assert_eq!(config.worker_idle, Duration::from_secs(1));
         assert_eq!(config.issuer, "https://issuer.test");
         assert_eq!(config.jwks_url, "https://issuer.test/jwks");
@@ -685,6 +803,50 @@ mod tests {
         assert_eq!(
             Config::from_source(source(&pairs)).unwrap_err(),
             ConfigError::Invalid("RUNTIME_ACTION_SCOPES")
+        );
+    }
+
+    #[test]
+    fn connector_settings_are_validated() {
+        let mut pairs = base();
+        pairs.push(("RUNTIME_CONNECTOR_BASE_URL", "https://api.example.com"));
+        pairs.push(("RUNTIME_CONNECTOR_COLLECTION_PATH", "/v1/records"));
+        pairs.push(("RUNTIME_CONNECTOR_TOKEN", "read-only-token"));
+        pairs.push(("RUNTIME_CONNECTOR_MAX_RESPONSE_BYTES", "65536"));
+        let config = Config::from_source(source(&pairs)).expect("connector");
+        let connector = config.connector.expect("configured");
+        assert_eq!(connector.base_url, "https://api.example.com");
+        assert_eq!(connector.collection_path, "/v1/records");
+        assert_eq!(connector.max_response_bytes, 65_536);
+        assert!(
+            !format!("{connector:?}").contains("read-only-token"),
+            "the token must not appear in Debug"
+        );
+
+        for (key, value) in [
+            ("RUNTIME_CONNECTOR_BASE_URL", "https://api.example.com/path"),
+            ("RUNTIME_CONNECTOR_BASE_URL", "ftp://api.example.com"),
+            ("RUNTIME_CONNECTOR_COLLECTION_PATH", "records"),
+            ("RUNTIME_CONNECTOR_COLLECTION_PATH", "/records?x=1"),
+            ("RUNTIME_CONNECTOR_COLLECTION_PATH", "//evil.example"),
+            ("RUNTIME_CONNECTOR_TOKEN", "bad\ntoken"),
+            ("RUNTIME_CONNECTOR_MAX_RESPONSE_BYTES", "512"),
+        ] {
+            let mut pairs = base();
+            pairs.push(("RUNTIME_CONNECTOR_BASE_URL", "https://api.example.com"));
+            pairs.push((key, value));
+            assert!(
+                Config::from_source(source(&pairs)).is_err(),
+                "{key}={value} should be rejected"
+            );
+        }
+
+        let mut pairs = base();
+        pairs.push(("APP_ENV", "production"));
+        pairs.push(("RUNTIME_CONNECTOR_BASE_URL", "http://api.example.com"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_CONNECTOR_BASE_URL")
         );
     }
 
