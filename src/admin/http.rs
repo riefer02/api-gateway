@@ -1153,6 +1153,8 @@ async fn list_audit(
 
 #[derive(Serialize)]
 struct DataAuditView {
+    /// Durable evidence identity; the same value the CLI exports.
+    event_id: String,
     occurred_at: String,
     tenant_id: String,
     subject: Option<String>,
@@ -1166,7 +1168,8 @@ struct DataAuditView {
     latency_ms: Option<u32>,
     request_id: Option<String>,
     token_id: Option<String>,
-    /// Configured claims and the caller's run id. Identifiers only.
+    /// Configured claims, the caller's run id, and evidence metadata.
+    /// Identifiers only.
     detail: serde_json::Value,
 }
 
@@ -1197,6 +1200,7 @@ async fn list_data_audit(
             .items
             .into_iter()
             .map(|entry| DataAuditView {
+                event_id: entry.event_id(),
                 occurred_at: entry.occurred_at.to_string(),
                 tenant_id: entry.tenant_id,
                 subject: entry.subject,

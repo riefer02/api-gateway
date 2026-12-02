@@ -1010,8 +1010,11 @@ components:
           description: Pass as `cursor` for the next page; null when the listing ends.
     DataAuditEntry:
       type: object
-      required: [occurred_at, tenant_id, auth_method, decision]
+      required: [event_id, occurred_at, tenant_id, auth_method, decision]
       properties:
+        event_id:
+          type: string
+          description: Durable evidence identity (`data-audit-<row id>`); use it to deduplicate exports.
         occurred_at:
           type: string
         tenant_id:
@@ -1043,8 +1046,9 @@ components:
         detail:
           type: object
           description: |
-            Configured token claims (`AUDIT_CLAIMS`) and the caller's `X-Run-Id`.
-            Identifiers only, never payloads.
+            Configured token claims (`AUDIT_CLAIMS`), the caller's `X-Run-Id`, and
+            evidence metadata (trace/span, environment, service version). Identifiers
+            only, never payloads.
           additionalProperties: true
     AuditList:
       type: object

@@ -32,11 +32,15 @@ pub fn init(
         match config.log_format {
             LogFormat::Text => tracing_subscriber::registry()
                 .with(filter)
-                .with(tracing_subscriber::fmt::layer())
+                .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
                 .try_init()?,
             LogFormat::Json => tracing_subscriber::registry()
                 .with(filter)
-                .with(tracing_subscriber::fmt::layer().json())
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_writer(std::io::stderr)
+                        .json(),
+                )
                 .try_init()?,
         }
 
@@ -71,12 +75,16 @@ pub fn init(
     match config.log_format {
         LogFormat::Text => tracing_subscriber::registry()
             .with(filter)
-            .with(tracing_subscriber::fmt::layer())
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("api-gateway")))
             .try_init()?,
         LogFormat::Json => tracing_subscriber::registry()
             .with(filter)
-            .with(tracing_subscriber::fmt::layer().json())
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .json(),
+            )
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("api-gateway")))
             .try_init()?,
     }

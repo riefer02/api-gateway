@@ -6,6 +6,7 @@ mod canonical;
 mod config;
 mod db;
 mod error;
+mod evidence;
 mod ledger;
 mod limits;
 mod mcp;

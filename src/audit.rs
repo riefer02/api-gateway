@@ -13,6 +13,10 @@ use sqlx::{PgPool, QueryBuilder};
 use tokio::sync::mpsc;
 
 /// What one proxied call did, in the terms a security team asks for.
+///
+/// This is the write model. [`DataAuditEntry`] is the read model; the evidence
+/// envelope projects through one shared field set. Add a field to both, the
+/// projection, and the schema in one change.
 #[derive(Clone, Debug)]
 pub(crate) struct DataAuditEvent {
     /// When the call finished, not when the batch reached Postgres.
@@ -29,8 +33,51 @@ pub(crate) struct DataAuditEvent {
     pub(crate) latency_ms: u64,
     pub(crate) request_id: Option<String>,
     pub(crate) token_id: Option<String>,
-    /// Identifiers only: configured token claims and the caller's run id.
+    /// Identifiers only: configured token claims, the caller's run id, the
+    /// trace/span ids when OTel is active, and the producer metadata stamped
+    /// by the sink. The evidence envelope projects them without adding another
+    /// event type.
     pub(crate) detail: serde_json::Value,
+}
+
+/// Version of the evidence envelope written with each row. Additive fields
+/// stay in v1; a breaking shape change bumps this.
+pub(crate) const EVIDENCE_SCHEMA_VERSION: u8 = 1;
+
+/// One data-plane call, as read back by an operator or SIEM exporter.
+///
+/// This is the read model. [`DataAuditEvent`] is the write model; the fields
+/// differ only where storage does (owned strings, nullable columns). Add a
+/// field to both, the evidence projection, and the schema in one change.
+#[derive(Debug)]
+pub(crate) struct DataAuditEntry {
+    /// The durable row identity. The evidence envelope uses this as its
+    /// `event_id`; it is not a request or run id.
+    pub(crate) id: i64,
+    pub(crate) occurred_at: time::OffsetDateTime,
+    pub(crate) tenant_id: String,
+    pub(crate) subject: Option<String>,
+    pub(crate) assistant: Option<String>,
+    pub(crate) auth_method: String,
+    pub(crate) mcp_method: Option<String>,
+    pub(crate) route_id: Option<String>,
+    pub(crate) tool_name: Option<String>,
+    pub(crate) decision: String,
+    pub(crate) status: Option<u16>,
+    pub(crate) latency_ms: Option<u32>,
+    pub(crate) request_id: Option<String>,
+    pub(crate) token_id: Option<String>,
+    /// Configured claims, the caller's run id, and the evidence metadata.
+    /// Identifiers only; this is what makes a claim worth recording.
+    pub(crate) detail: serde_json::Value,
+}
+
+impl DataAuditEntry {
+    /// The durable evidence identity. One row is one event, so this is the
+    /// row id with a producer prefix; it is not a request or run id.
+    pub(crate) fn event_id(&self) -> String {
+        format!("data-audit-{}", self.id)
+    }
 }
 
 /// One request's audit state, filled as the pipeline learns more.
@@ -129,7 +176,7 @@ impl AuditDraft {
     }
 
     pub(crate) fn finish(self, status: u16, latency: Duration) -> Option<DataAuditEvent> {
-        let detail = self.detail();
+        let mut detail = self.detail();
         let tenant_id = self.tenant_id?;
         let auth_method = self.auth_method?;
         // Only requests that reached a route are per-call audit; unauthenticated
@@ -140,6 +187,13 @@ impl AuditDraft {
         let decision = self
             .decision
             .unwrap_or(if status < 400 { "allow" } else { "deny" });
+
+        if let Some(object) = detail.as_object_mut()
+            && let (Some(trace_id), Some(span_id)) = current_trace()
+        {
+            object.insert("trace_id".to_owned(), serde_json::json!(trace_id));
+            object.insert("span_id".to_owned(), serde_json::json!(span_id));
+        }
 
         Some(DataAuditEvent {
             occurred_at: time::OffsetDateTime::now_utc(),
@@ -160,6 +214,25 @@ impl AuditDraft {
     }
 }
 
+/// The current span's W3C identifiers, when a tracer is installed. With no
+/// provider the context is invalid and the envelope omits them.
+fn current_trace() -> (Option<String>, Option<String>) {
+    use opentelemetry::trace::TraceContextExt as _;
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+    let context = tracing::Span::current().context();
+    let span_context = context.span().span_context().clone();
+
+    if span_context.is_valid() {
+        (
+            Some(span_context.trace_id().to_string()),
+            Some(span_context.span_id().to_string()),
+        )
+    } else {
+        (None, None)
+    }
+}
+
 /// A sink the pipeline can call without awaiting. Tests use a recorder; the
 /// process uses the channel-backed implementation.
 pub(crate) trait AuditSink: Send + Sync {
@@ -175,17 +248,45 @@ impl AuditSink for DisabledAudit {
 
 pub(crate) struct ChannelAudit {
     sender: mpsc::Sender<DataAuditEvent>,
+    environment: &'static str,
 }
 
 impl ChannelAudit {
-    pub(crate) fn new(capacity: usize) -> (Arc<Self>, mpsc::Receiver<DataAuditEvent>) {
+    pub(crate) fn new(
+        capacity: usize,
+        environment: &'static str,
+    ) -> (Arc<Self>, mpsc::Receiver<DataAuditEvent>) {
         let (sender, receiver) = mpsc::channel(capacity);
-        (Arc::new(Self { sender }), receiver)
+        (
+            Arc::new(Self {
+                sender,
+                environment,
+            }),
+            receiver,
+        )
     }
 }
 
 impl AuditSink for ChannelAudit {
-    fn record(&self, event: DataAuditEvent) {
+    fn record(&self, mut event: DataAuditEvent) {
+        // The row, not the later exporter, is the authority on where and by
+        // which build it was produced. A rolling deploy would otherwise
+        // relabel old rows with the CLI's version.
+        if let Some(detail) = event.detail.as_object_mut() {
+            detail.insert(
+                "environment".to_owned(),
+                serde_json::json!(self.environment),
+            );
+            detail.insert(
+                "service_version".to_owned(),
+                serde_json::json!(env!("CARGO_PKG_VERSION")),
+            );
+            detail.insert(
+                "schema_version".to_owned(),
+                serde_json::json!(EVIDENCE_SCHEMA_VERSION),
+            );
+        }
+
         if self.sender.try_send(event).is_err() {
             metrics::counter!(crate::metric_names::DATA_AUDIT_DROPPED_TOTAL).increment(1);
         }
@@ -548,12 +649,20 @@ mod tests {
 
     #[test]
     fn a_full_channel_drops_without_blocking() {
-        let (audit, mut receiver) = ChannelAudit::new(1);
+        let (audit, mut receiver) = ChannelAudit::new(1, "test");
 
         audit.record(event());
         audit.record(event());
 
-        assert!(receiver.try_recv().is_ok());
+        let received = receiver
+            .try_recv()
+            .expect("first event");
+        assert_eq!(received.detail["environment"], "test");
+        assert_eq!(
+            received.detail["service_version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(received.detail["schema_version"], EVIDENCE_SCHEMA_VERSION);
         assert!(receiver.try_recv().is_err());
     }
 

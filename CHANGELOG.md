@@ -84,6 +84,11 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- **Cross-service observability and evidence contract.** The gateway, an agent runtime,
+  and detached workers share request/job/trace identifiers, a versioned evidence
+  envelope, and a rule that sampled traces are not audit. `api-gateway admin audit data
+  --format evidence` exports gateway rows in the envelope; the JSON Schema and a joined
+  gateway/runtime example are checked by tests. See `docs/observability-evidence.md`.
 - **`just check` requires the database tests.** The gate now runs `just test-db`, which
   loads `.env` and fails when `DATABASE_URL` is missing or unreachable, instead of
   silently passing with every Postgres test skipped. `just test` remains the unit-only

@@ -1,0 +1,368 @@
+//! Projection of a gateway data-audit row into the cross-service evidence
+//! envelope. This deliberately does not define a second event model: the
+//! existing audit event, its `detail`, and its `request_id` are the source of
+//! truth. The envelope only names the fields a different service needs.
+
+use serde::Serialize;
+use serde_json::Value;
+use time::format_description::well_known::Rfc3339;
+
+use crate::audit::DataAuditEntry;
+
+pub(crate) use crate::audit::EVIDENCE_SCHEMA_VERSION as SCHEMA_VERSION;
+
+const GATEWAY_EVENT_TYPE: &str = "gateway.admission";
+
+/// A borrowed view. Serialize it once; it owns only the formatted timestamp
+/// and, for legacy rows without a request id, a fallback event id.
+#[derive(Debug, Serialize)]
+pub(crate) struct EvidenceView<'a> {
+    schema_version: u8,
+    event_id: String,
+    occurred_at: String,
+    service: Service<'a>,
+    environment: &'a str,
+    tenant_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actor: Option<Actor<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    span_id: Option<&'a str>,
+    event_type: &'static str,
+    decision: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<&'a str>,
+    detail: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct Service<'a> {
+    name: &'static str,
+    version: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct Actor<'a> {
+    sub: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iss: Option<&'a str>,
+}
+
+/// The fields the evidence envelope needs from the audit read model. Keeping
+/// this explicit stops the projection from growing into a second event model.
+struct AuditFields<'a> {
+    event_id: String,
+    occurred_at: time::OffsetDateTime,
+    tenant_id: &'a str,
+    subject: Option<&'a str>,
+    assistant: Option<&'a str>,
+    decision: &'a str,
+    request_id: Option<&'a str>,
+    detail: &'a Value,
+}
+
+impl<'a> From<&'a DataAuditEntry> for AuditFields<'a> {
+    fn from(entry: &'a DataAuditEntry) -> Self {
+        Self {
+            event_id: entry.event_id(),
+            occurred_at: entry.occurred_at,
+            tenant_id: &entry.tenant_id,
+            subject: entry.subject.as_deref(),
+            assistant: entry.assistant.as_deref(),
+            decision: &entry.decision,
+            request_id: entry.request_id.as_deref(),
+            detail: &entry.detail,
+        }
+    }
+}
+
+impl<'a> EvidenceView<'a> {
+    pub(crate) fn from_entry(entry: &'a DataAuditEntry, environment: &'a str) -> Self {
+        Self::new(entry.into(), environment)
+    }
+
+    fn new(fields: AuditFields<'a>, environment: &'a str) -> Self {
+        // Prefer the producer's recorded metadata. A fallback is needed only
+        // for rows written before the sink stamped it, or for a custom sink.
+        let environment = detail_str(fields.detail, "environment").unwrap_or(environment);
+        let version =
+            detail_str(fields.detail, "service_version").unwrap_or(env!("CARGO_PKG_VERSION"));
+        let schema_version = fields
+            .detail
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .and_then(|version| u8::try_from(version).ok())
+            .unwrap_or(SCHEMA_VERSION);
+
+        Self {
+            schema_version,
+            // The row is the event. Reusing its identity avoids a second,
+            // parallel notion of "which audit event is this".
+            event_id: fields.event_id,
+            occurred_at: fields
+                .occurred_at
+                .format(&Rfc3339)
+                .unwrap_or_default(),
+            service: Service {
+                name: env!("CARGO_PKG_NAME"),
+                version,
+            },
+            environment,
+            tenant_id: fields.tenant_id,
+            subject: fields.subject,
+            actor: fields
+                .assistant
+                .map(|sub| Actor { sub, iss: None }),
+            request_id: fields.request_id,
+            run_id: detail_str(fields.detail, "run_id"),
+            job_id: detail_str(fields.detail, "job_id"),
+            trace_id: detail_str(fields.detail, "trace_id"),
+            span_id: detail_str(fields.detail, "span_id"),
+            event_type: GATEWAY_EVENT_TYPE,
+            decision: fields.decision,
+            rule: detail_str(fields.detail, "sequence_rule"),
+            detail: without_promoted_fields(fields.detail),
+        }
+    }
+}
+
+/// The envelope names these at the top level; do not repeat them inside
+/// `detail`.
+fn without_promoted_fields(detail: &Value) -> Value {
+    let mut detail = detail.clone();
+
+    if let Some(object) = detail.as_object_mut() {
+        for key in [
+            "event_id",
+            "environment",
+            "service_version",
+            "schema_version",
+            "trace_id",
+            "span_id",
+            "run_id",
+            "job_id",
+            "sequence_rule",
+        ] {
+            object.remove(key);
+        }
+    }
+
+    detail
+}
+
+fn detail_str<'a>(detail: &'a Value, key: &str) -> Option<&'a str> {
+    detail.get(key).and_then(Value::as_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry() -> DataAuditEntry {
+        DataAuditEntry {
+            id: 42,
+            occurred_at: time::OffsetDateTime::now_utc(),
+            tenant_id: "tenant-a".to_owned(),
+            subject: Some("user-1".to_owned()),
+            assistant: Some("client-1".to_owned()),
+            auth_method: "oauth".to_owned(),
+            mcp_method: Some("tools/call".to_owned()),
+            route_id: Some("mcp".to_owned()),
+            tool_name: Some("search".to_owned()),
+            decision: "allow".to_owned(),
+            status: Some(200),
+            latency_ms: Some(3),
+            request_id: Some("req-1".to_owned()),
+            token_id: None,
+            detail: serde_json::json!({
+                "run_id": "run-1",
+                "sequence_rule": "max_calls",
+                "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+                "span_id": "00f067aa0ba902b7"
+            }),
+        }
+    }
+
+    #[test]
+    fn the_envelope_projects_the_audit_read_model() {
+        let value = serde_json::to_value(EvidenceView::from_entry(&entry(), "development"))
+            .expect("serialized");
+
+        assert_eq!(value["schema_version"], SCHEMA_VERSION);
+        assert_eq!(value["event_id"], "data-audit-42");
+        assert_eq!(value["request_id"], "req-1");
+        assert_eq!(value["tenant_id"], "tenant-a");
+        assert_eq!(value["subject"], "user-1");
+        assert_eq!(value["actor"]["sub"], "client-1");
+        assert_eq!(value["run_id"], "run-1");
+        assert_eq!(value["rule"], "max_calls");
+        assert_eq!(value["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(value["event_type"], "gateway.admission");
+        assert_eq!(value["environment"], "development");
+        assert_eq!(value["service"]["name"], env!("CARGO_PKG_NAME"));
+        assert!(
+            value["detail"].get("run_id").is_none()
+                && value["detail"]
+                    .get("event_id")
+                    .is_none(),
+            "promoted fields must not be repeated in detail"
+        );
+    }
+
+    #[test]
+    fn producer_metadata_beats_the_exporter_defaults() {
+        let mut entry = entry();
+        entry.detail = serde_json::json!({
+            "environment": "staging",
+            "service_version": "9.9.9",
+            "run_id": "run-1"
+        });
+
+        let value = serde_json::to_value(EvidenceView::from_entry(&entry, "development"))
+            .expect("serialized");
+
+        assert_eq!(value["environment"], "staging");
+        assert_eq!(value["service"]["version"], "9.9.9");
+        assert_eq!(value["run_id"], "run-1");
+        assert!(
+            value["detail"]
+                .get("environment")
+                .is_none()
+                && value["detail"]
+                    .get("service_version")
+                    .is_none(),
+            "producer metadata belongs at the top level"
+        );
+    }
+
+    #[test]
+    fn the_envelope_omits_absent_optional_fields() {
+        let mut entry = entry();
+        entry.subject = None;
+        entry.assistant = None;
+        entry.request_id = None;
+        entry.detail = serde_json::json!({});
+
+        let value =
+            serde_json::to_value(EvidenceView::from_entry(&entry, "test")).expect("serialized");
+
+        assert!(value.get("subject").is_none());
+        assert!(value.get("actor").is_none());
+        assert!(value.get("request_id").is_none());
+        assert!(value.get("run_id").is_none());
+        assert!(value.get("rule").is_none());
+        assert_eq!(value["event_id"], "data-audit-42");
+    }
+
+    #[test]
+    fn the_schema_and_the_view_agree() {
+        let schema: Value = serde_json::from_str(include_str!("../schemas/evidence-event.v1.json"))
+            .expect("schema is JSON");
+        let required = schema["required"]
+            .as_array()
+            .expect("required array");
+        let properties = schema["properties"]
+            .as_object()
+            .expect("properties object");
+
+        for field in required {
+            let field = field.as_str().expect("required string");
+            assert!(
+                properties.contains_key(field),
+                "required field `{field}` is not in properties"
+            );
+        }
+
+        let value =
+            serde_json::to_value(EvidenceView::from_entry(&entry(), "test")).expect("serialized");
+        for field in value
+            .as_object()
+            .expect("object")
+            .keys()
+        {
+            assert!(
+                properties.contains_key(field),
+                "view emits `{field}` but the schema does not define it"
+            );
+        }
+    }
+
+    #[test]
+    fn the_example_gateway_and_runtime_events_join() {
+        let schema: Value = serde_json::from_str(include_str!("../schemas/evidence-event.v1.json"))
+            .expect("schema is JSON");
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .expect("required array")
+            .iter()
+            .map(|field| field.as_str().expect("required string"))
+            .collect();
+        let properties = schema["properties"]
+            .as_object()
+            .expect("properties object");
+
+        let events: Vec<Value> = include_str!("../schemas/evidence-event.v1.example.jsonl")
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("example line is JSON"))
+            .collect();
+
+        assert_eq!(events.len(), 3);
+
+        for event in &events {
+            for field in &required {
+                assert!(
+                    event.get(field).is_some(),
+                    "example is missing required `{field}`"
+                );
+            }
+
+            for field in event
+                .as_object()
+                .expect("object")
+                .keys()
+            {
+                assert!(
+                    properties.contains_key(field),
+                    "example uses undefined field `{field}`"
+                );
+            }
+        }
+
+        let gateway = events
+            .iter()
+            .find(|event| event["event_type"] == "gateway.admission")
+            .expect("gateway event");
+        let accepted = events
+            .iter()
+            .find(|event| event["event_type"] == "runtime.job.accepted")
+            .expect("accepted event");
+        let terminal = events
+            .iter()
+            .find(|event| event["event_type"] == "runtime.job.terminal")
+            .expect("terminal event");
+
+        assert_eq!(gateway["event_id"], "data-audit-1");
+        assert_eq!(gateway["request_id"], "req-demo-1");
+        assert_eq!(
+            accepted["detail"]["parent_request_id"], gateway["request_id"],
+            "the runtime records the gateway request as its parent"
+        );
+        assert_eq!(
+            accepted["detail"]["parent_trace_id"], gateway["trace_id"],
+            "the runtime links the new job trace to the admission trace"
+        );
+        assert_eq!(accepted["job_id"], terminal["job_id"]);
+        assert_eq!(accepted["run_id"], terminal["run_id"]);
+        assert_eq!(terminal["outcome"], "succeeded");
+    }
+}

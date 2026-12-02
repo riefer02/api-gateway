@@ -59,8 +59,6 @@ impl AdminService {
     }
 
     /// Issues a replacement for `key_id` with the same client, scopes, and
-    /// remaining lifetime, then revokes the old key. The old key stays valid
-    /// Issues a replacement for `key_id` with the same client, scopes, and
     /// remaining lifetime, then revokes the old key — in one transaction, so
     /// there is no window where both are active and no compensating revoke.
     pub(crate) async fn rotate_key(

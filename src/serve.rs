@@ -103,8 +103,10 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
 
     let (audit_sink, audit_receiver): (Arc<dyn crate::audit::AuditSink>, _) =
         if config.data_audit.enabled {
-            let (sink, receiver) =
-                crate::audit::ChannelAudit::new(config.data_audit.queue_capacity);
+            let (sink, receiver) = crate::audit::ChannelAudit::new(
+                config.data_audit.queue_capacity,
+                config.environment.as_str(),
+            );
             (sink, Some(receiver))
         } else {
             (Arc::new(crate::audit::DisabledAudit), None)

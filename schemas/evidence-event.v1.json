@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:api-gateway:evidence-event:v1",
+  "title": "Evidence event v1",
+  "description": "One admission or execution event. The gateway emits gateway.admission; a runtime emits its own event types in the same envelope. `detail` carries identifiers only, never tokens, payloads, tool arguments, or record contents.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "event_id",
+    "occurred_at",
+    "service",
+    "environment",
+    "tenant_id",
+    "event_type",
+    "detail"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "event_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "version": { "type": "string", "minLength": 1, "maxLength": 64 }
+      }
+    },
+    "environment": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "tenant_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "subject": {
+      "type": ["string", "null"],
+      "maxLength": 512
+    },
+    "actor": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["sub"],
+      "properties": {
+        "sub": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "iss": { "type": "string", "maxLength": 512 }
+      }
+    },
+    "request_id": {
+      "type": ["string", "null"],
+      "maxLength": 128
+    },
+    "run_id": {
+      "type": ["string", "null"],
+      "maxLength": 128
+    },
+    "job_id": {
+      "type": ["string", "null"],
+      "maxLength": 128
+    },
+    "trace_id": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "span_id": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "event_type": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[a-z][a-z0-9_.-]*$"
+    },
+    "decision": {
+      "type": ["string", "null"],
+      "enum": ["allow", "deny", null]
+    },
+    "rule": {
+      "type": ["string", "null"],
+      "maxLength": 128
+    },
+    "outcome": {
+      "type": ["string", "null"],
+      "enum": ["admitted", "accepted", "started", "succeeded", "failed", "cancelled", "expired", null]
+    },
+    "detail": {
+      "type": "object",
+      "description": "Identifiers, decisions, and classifications only. Never tokens, verifier material, request/response bodies, tool arguments/results, or record contents."
+    }
+  }
+}

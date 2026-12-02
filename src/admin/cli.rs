@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use time::{Duration, OffsetDateTime};
 
 use crate::{
     admin::{Actor, AdminService, IssuedKey, KeySummary, PageRequest, RouteSpec},
     auth::{AccountStatus, KeyVerifier, store::ApiKeyStore},
     config::Config,
-    db, observability,
+    db,
+    evidence::EvidenceView,
+    observability,
 };
 
 #[derive(Debug, Parser)]
@@ -105,6 +107,12 @@ pub(crate) enum LedgerCommand {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum AuditFormat {
+    Table,
+    Evidence,
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum AuditCommand {
     /// Control-plane mutations
@@ -128,6 +136,9 @@ pub(crate) enum AuditCommand {
         since: Option<String>,
         #[arg(long)]
         tenant: Option<String>,
+        /// `table` for humans; `evidence` for the cross-service envelope
+        #[arg(long, value_enum, default_value_t = AuditFormat::Table)]
+        format: AuditFormat,
     },
     /// Walk the tamper-evident chain and report the first row that fails
     Verify,
@@ -463,7 +474,9 @@ async fn dispatch(
             run_upstream_command(&service, &actor, command).await?
         }
         AdminCommand::Route { command } => run_route_command(&service, &actor, command).await?,
-        AdminCommand::Audit { command } => run_audit_command(&service, command).await?,
+        AdminCommand::Audit { command } => {
+            run_audit_command(&service, command, config.environment.as_str()).await?
+        }
         AdminCommand::Ledger { command } => run_ledger_command(&service, command).await?,
         AdminCommand::Migrate => {}
     }
@@ -480,6 +493,7 @@ async fn dispatch(
 async fn run_audit_command(
     service: &AdminService,
     command: AuditCommand,
+    environment: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     match command {
         AuditCommand::List { limit, cursor } => {
@@ -552,6 +566,7 @@ async fn run_audit_command(
             cursor,
             since,
             tenant,
+            format,
         } => {
             let since = since
                 .as_deref()
@@ -571,6 +586,21 @@ async fn run_audit_command(
 
             if entries.items.is_empty() {
                 println!("no data audit events");
+                return Ok(());
+            }
+
+            if format == AuditFormat::Evidence {
+                for entry in &entries.items {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&EvidenceView::from_entry(entry, environment))?
+                    );
+                }
+
+                if let Some(cursor) = &entries.next_cursor {
+                    eprintln!("more: --cursor {cursor}");
+                }
+
                 return Ok(());
             }
 
@@ -594,8 +624,24 @@ async fn run_audit_command(
 
                 // Claims and the caller's run id are the point of recording
                 // them; printing them only when present keeps the common line
-                // readable.
-                if entry.detail != serde_json::json!({}) {
+                // readable. Envelope metadata alone is not worth a line.
+                let has_detail = entry
+                    .detail
+                    .as_object()
+                    .is_some_and(|detail| {
+                        detail.keys().any(|key| {
+                            !matches!(
+                                key.as_str(),
+                                "event_id"
+                                    | "trace_id"
+                                    | "span_id"
+                                    | "environment"
+                                    | "service_version"
+                            )
+                        })
+                    });
+
+                if has_detail {
                     println!("  {}", entry.detail);
                 }
             }

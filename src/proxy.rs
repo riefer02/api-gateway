@@ -58,8 +58,8 @@ const GATEWAY_OWNED_REQUEST: &[&str] = &["host", "authorization", "cookie"];
 /// context injected below.
 const TRACE_HEADERS: &[&str] = &["traceparent", "tracestate", "baggage"];
 
-/// Client-supplied forwarding headers are dropped until the trusted-proxy
-/// model lands; otherwise any caller can spoof its origin.
+/// Client-supplied forwarding headers are always dropped. The gateway derives
+/// the caller from the peer address and the trusted-proxy chain itself.
 const FORWARDED_HEADERS: &[&str] = &[
     "forwarded",
     "x-real-ip",

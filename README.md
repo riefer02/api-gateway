@@ -710,8 +710,8 @@ stateless-only.
   `CORS_ALLOWED_ORIGINS` is set; `Mcp-*` headers pass through; upstream
   `Access-Control-*` headers are stripped so the gateway owns CORS; hop-by-hop and
   credential headers are still stripped. Browser clients using `x-mcp-header` tools
-  must add those `Mcp-Param-*` names to the CORS allow-list; server-side connectors
-  do not.
+  need their `Mcp-Param-*` request headers added by the edge/proxy; the gateway's CORS
+  header list is fixed to the standard MCP headers today. Server-side connectors do not.
 
 Example control-plane calls:
 
@@ -774,6 +774,12 @@ direction.
 - [`docs/architecture.md`](docs/architecture.md) — module ownership, dependency rules,
   state ownership, and how the checks in `just check` keep them true
 - [`docs/threat-model.md`](docs/threat-model.md) — trust boundaries, threats, residual risk
+- [`docs/observability-evidence.md`](docs/observability-evidence.md) — cross-service
+  correlation, evidence envelope, sampling, and audit retention contract
+- [`schemas/evidence-event.v1.json`](schemas/evidence-event.v1.json) — the
+  language-neutral envelope, with a
+  [joined gateway/runtime example](schemas/evidence-event.v1.example.jsonl); [`deploy/otel-collector.example.yaml`](deploy/otel-collector.example.yaml)
+  shows the sampled-trace/unsampled-evidence split
 - [`docs/runbook.md`](docs/runbook.md) — rotation, revocation, outages, deploy checklist
 - [`docs/openapi.yaml`](docs/openapi.yaml) — control-plane API
 - [`deploy/alerts.yml`](deploy/alerts.yml) — Prometheus rules
@@ -788,6 +794,7 @@ direction.
 | `just architecture` | Module direction, table ownership, metric-name rules |
 | `just test` | Tests; Postgres tests run only when `DATABASE_URL` is set |
 | `just test-db` | Tests with Postgres enforced; loads `.env` and fails when `DATABASE_URL` is missing |
+| `just evidence-demo` | Joins the gateway/runtime example from `schemas/evidence-event.v1.example.jsonl` |
 | `just deny` | Licenses, advisories, duplicates, wildcards |
 | `just bench` | Measures gateway overhead against a local stub upstream |
 | `just replicas` | Starts two replicas and proves revocation + route convergence |

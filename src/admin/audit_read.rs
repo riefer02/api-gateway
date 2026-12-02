@@ -1,4 +1,5 @@
 use super::*;
+use crate::audit::DataAuditEntry;
 
 impl AdminService {
     /// Deletes audit rows older than the retention window. Called at boot and
@@ -168,6 +169,7 @@ impl AdminService {
 
                 Ok((
                     DataAuditEntry {
+                        id,
                         occurred_at,
                         tenant_id: row
                             .try_get("tenant_id")

@@ -72,6 +72,9 @@ Rules that are checked by `scripts/check-architecture.sh`:
   identifiers it needs. The audit writer remains the only writer to `data_audit_events`.
 - **`canonical` is a leaf.** It sorts JSON keys for the control-plane chain and the call
   ledger; both hash through it so the two encodings cannot drift.
+- **`evidence` is a read-only projection.** It maps the audit read model into the
+  cross-service envelope; it owns no state, writes nothing, and may read `audit`. The CLI
+  is its only production caller; it must not grow into a second audit store.
 
 `config` is a leaf and a hub at once: it may only depend on `net` (for egress parsing),
 and everyone may depend on it. That is what lets a new setting be added in one file.
@@ -203,7 +206,7 @@ here.
 | `cargo fmt --check` | formatting drift |
 | `scripts/check-architecture.sh` | dependency direction, table ownership, inline metric names |
 | `cargo clippy -D warnings` | everything the compiler tolerates |
-| `cargo test` | behaviour; Postgres tests run when `DATABASE_URL` is set |
+| `cargo test` | behaviour; `just check` runs the Postgres-backed tests through `test-db` |
 | `cargo deny check` | licences, advisories, wildcards, unknown registries |
 
 The architecture script is a set of greps on purpose: a violation is a line in the diff,
@@ -222,3 +225,6 @@ make them wrong:
 - 0005 replica-local enforcement
 - 0006 credential store ownership and atomic rotation
 - 0007 synchronous per-run call ledger (supersedes the data-plane paragraph of 0003)
+
+Cross-service correlation and the evidence envelope are specified in
+[observability-evidence.md](observability-evidence.md).

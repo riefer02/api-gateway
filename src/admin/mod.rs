@@ -171,27 +171,6 @@ pub(crate) struct AuditEntry {
     pub(crate) request_id: Option<String>,
 }
 
-/// One data-plane call, as read back by an operator or SIEM exporter.
-#[derive(Debug)]
-pub(crate) struct DataAuditEntry {
-    pub(crate) occurred_at: OffsetDateTime,
-    pub(crate) tenant_id: String,
-    pub(crate) subject: Option<String>,
-    pub(crate) assistant: Option<String>,
-    pub(crate) auth_method: String,
-    pub(crate) mcp_method: Option<String>,
-    pub(crate) route_id: Option<String>,
-    pub(crate) tool_name: Option<String>,
-    pub(crate) decision: String,
-    pub(crate) status: Option<u16>,
-    pub(crate) latency_ms: Option<u32>,
-    pub(crate) request_id: Option<String>,
-    pub(crate) token_id: Option<String>,
-    /// Configured claims and the caller's run id, as recorded. Identifiers
-    /// only; this is what makes a claim worth recording.
-    pub(crate) detail: serde_json::Value,
-}
-
 /// Default page size when a caller does not ask for one.
 pub(crate) const DEFAULT_PAGE_SIZE: u32 = 100;
 /// Largest page a caller may ask for. Bounds the work one request can cause.
@@ -402,7 +381,7 @@ fn finish_page<T>(mut entries: Vec<(T, String)>, limit: u32) -> Page<T> {
     }
 }
 
-/// The control plane. One implementation, two adapters (CLI now, HTTP later).
+/// The control plane. One implementation, shared by the HTTP and CLI adapters.
 pub(crate) struct AdminService {
     pool: PgPool,
     store: Arc<dyn ApiKeyStore>,

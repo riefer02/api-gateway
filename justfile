@@ -23,6 +23,10 @@ test-db:
     : "${DATABASE_URL:?DATABASE_URL is not set: run 'just db-up' and add it to .env, or export it}"; \
     cargo test --all-targets --locked
 
+# Join the gateway/runtime evidence example
+evidence-demo:
+    ./scripts/evidence-demo.sh
+
 # Dependency, license, and advisory policy
 deny:
     cargo deny check
