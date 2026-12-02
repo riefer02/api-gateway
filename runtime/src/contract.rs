@@ -114,6 +114,14 @@ pub struct JobEvidence {
     pub detail: serde_json::Value,
 }
 
+/// Postgres stores `timestamptz` at microsecond precision. Emit the same so a
+/// runtime event and a gateway row order consistently.
+fn now_micros() -> OffsetDateTime {
+    let now = OffsetDateTime::now_utc();
+    OffsetDateTime::from_unix_timestamp_nanos(now.unix_timestamp_nanos() / 1_000 * 1_000)
+        .unwrap_or(now)
+}
+
 impl JobEvidence {
     pub fn for_job(event_type: &str, environment: &str, job: &Job, outcome: &str) -> Self {
         Self {
@@ -121,7 +129,7 @@ impl JobEvidence {
             // A retry emits the same event type again; the id must be unique
             // per emission, not per (job, type).
             event_id: Uuid::new_v4().to_string(),
-            occurred_at: OffsetDateTime::now_utc(),
+            occurred_at: now_micros(),
             service: Service {
                 name: "api-runtime".to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -205,6 +213,11 @@ mod tests {
             .expect("required fields");
 
         let evidence = JobEvidence::for_job("runtime.job.succeeded", "test", &job(), "succeeded");
+        assert_eq!(
+            evidence.occurred_at.nanosecond() % 1_000,
+            0,
+            "timestamps match Postgres microsecond precision"
+        );
         let value = serde_json::to_value(&evidence).expect("json");
         let object = value.as_object().expect("object");
 

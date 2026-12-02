@@ -1,7 +1,7 @@
 //! An in-memory `JobStore` for API and worker tests. It is not a production
 //! store: it does not survive a restart and is not shared across processes.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use time::OffsetDateTime;
@@ -228,10 +228,15 @@ impl JobStore for InMemoryJobStore {
             .await
     }
 
-    async fn prune_terminal(&self, before: OffsetDateTime) -> Result<u64, StoreError> {
+    async fn prune_terminal(&self, retention: Duration) -> Result<u64, StoreError> {
+        let seconds = retention
+            .as_secs()
+            .min(100 * 365 * 86_400);
+        let cutoff = OffsetDateTime::now_utc()
+            - time::Duration::seconds(i64::try_from(seconds).unwrap_or(i64::MAX));
         let mut jobs = self.jobs.lock().await;
         let before_len = jobs.len();
-        jobs.retain(|_, stored| !stored.job.state.is_terminal() || stored.job.updated_at >= before);
+        jobs.retain(|_, stored| !stored.job.state.is_terminal() || stored.job.updated_at >= cutoff);
 
         Ok((before_len - jobs.len()) as u64)
     }
@@ -643,7 +648,7 @@ mod tests {
             .await
             .expect("live");
         let removed = store
-            .prune_terminal(OffsetDateTime::now_utc() - time::Duration::days(30))
+            .prune_terminal(Duration::from_secs(30 * 86_400))
             .await
             .expect("prune");
 

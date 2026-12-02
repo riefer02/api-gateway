@@ -33,8 +33,7 @@ pub async fn process_one(
     evidence: &dyn EvidenceSink,
     config: &WorkerConfig,
 ) -> Result<bool, StoreError> {
-    let lease_expires_at = time::OffsetDateTime::now_utc()
-        + time::Duration::seconds(i64::try_from(config.lease.as_secs()).unwrap_or(i64::MAX));
+    let lease_expires_at = lease_deadline(config.lease);
     let Some(job) = store
         .claim_next(&config.id, lease_expires_at)
         .await?
@@ -225,6 +224,13 @@ fn clip(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
 }
 
+/// The lease deadline uses milliseconds, not whole seconds, so a sub-second
+/// lease in a test or a specialized deployment is not silently truncated.
+fn lease_deadline(lease: Duration) -> time::OffsetDateTime {
+    time::OffsetDateTime::now_utc()
+        + time::Duration::milliseconds(i64::try_from(lease.as_millis()).unwrap_or(i64::MAX))
+}
+
 /// Jitter the idle sleep so a fleet of workers does not poll in lockstep.
 fn idle_sleep(idle: Duration) -> Duration {
     if idle.is_zero() {
@@ -258,15 +264,7 @@ pub async fn run_retention(
             _ = ticker.tick() => {}
         }
 
-        let seconds = i64::try_from(
-            retention
-                .as_secs()
-                .min(100 * 365 * 86_400),
-        )
-        .unwrap_or(i64::MAX);
-        let cutoff = time::OffsetDateTime::now_utc() - time::Duration::seconds(seconds);
-
-        match store.prune_terminal(cutoff).await {
+        match store.prune_terminal(retention).await {
             Ok(0) => {}
             Ok(removed) => {
                 metrics::counter!(metric_names::JOBS_PRUNED_TOTAL).increment(removed);
@@ -375,6 +373,16 @@ mod tests {
             parent_span_id: None,
             idempotency: None,
         }
+    }
+
+    #[test]
+    fn lease_deadlines_keep_sub_second_precision() {
+        let before = time::OffsetDateTime::now_utc();
+        let deadline = lease_deadline(Duration::from_millis(1_500));
+        let delta = deadline - before;
+
+        assert!(delta >= time::Duration::milliseconds(1_499));
+        assert!(delta <= time::Duration::milliseconds(2_000));
     }
 
     fn config() -> WorkerConfig {
@@ -550,7 +558,7 @@ mod tests {
         assert_eq!(finished.error.expect("error").code, "connector_panic");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_hung_connector_times_out_and_fails_the_job() {
         let store = InMemoryJobStore::new();
         let job = store

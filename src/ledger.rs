@@ -1083,22 +1083,18 @@ pub(crate) async fn verify_tenant(
 
 /// Deletes whole runs older than the retention window. Rows, membership, and
 /// the run's head disappear together, so every surviving chain starts at 1.
-pub(crate) async fn prune_runs(
-    pool: &PgPool,
-    retention: Duration,
-    now: OffsetDateTime,
-) -> Result<u64, sqlx::Error> {
+pub(crate) async fn prune_runs(pool: &PgPool, retention: Duration) -> Result<u64, sqlx::Error> {
     if retention.is_zero() {
         return Ok(0);
     }
 
-    // A hundred years is longer than any deployment and keeps the duration
-    // arithmetic away from overflow, matching the audit pruner.
+    // `run_state.updated_at` is written by the database. Compare it to the
+    // database clock, not the replica's, so skew cannot prune a live run or
+    // keep a dead one.
     let seconds = retention
         .as_secs()
         .min(100 * 365 * 86_400);
-    let cutoff =
-        now - time::Duration::seconds(i64::try_from(seconds).unwrap_or(100 * 365 * 86_400));
+    let seconds = i64::try_from(seconds).unwrap_or(100 * 365 * 86_400);
     let mut removed = 0_u64;
 
     loop {
@@ -1112,12 +1108,12 @@ pub(crate) async fn prune_runs(
         let runs = sqlx::query(
             "SELECT tenant_id, principal, run_id
              FROM run_state
-             WHERE updated_at < $1
+             WHERE updated_at < now() - ($1::bigint * interval '1 second')
              ORDER BY updated_at
              LIMIT $2
              FOR UPDATE",
         )
-        .bind(cutoff)
+        .bind(seconds)
         .bind(PRUNE_BATCH)
         .fetch_all(&mut *transaction)
         .await?;
@@ -1191,7 +1187,7 @@ pub(crate) async fn run_retention(pool: PgPool, retention: Duration) {
 
         let started = Instant::now();
 
-        match prune_runs(&pool, retention, OffsetDateTime::now_utc()).await {
+        match prune_runs(&pool, retention).await {
             Ok(0) => {}
             Ok(removed) => tracing::info!(
                 runs = removed,
@@ -2079,13 +2075,9 @@ mod tests {
         .await
         .expect("age run");
 
-        let removed = prune_runs(
-            &pool,
-            std::time::Duration::from_secs(86_400),
-            OffsetDateTime::now_utc(),
-        )
-        .await
-        .expect("prune");
+        let removed = prune_runs(&pool, std::time::Duration::from_secs(86_400))
+            .await
+            .expect("prune");
         assert!(
             removed >= 1,
             "the old run is removed; unrelated stale rows may also be pruned"
@@ -2138,13 +2130,9 @@ mod tests {
         .await
         .expect("age alice");
 
-        let removed = prune_runs(
-            &pool,
-            std::time::Duration::from_secs(86_400),
-            OffsetDateTime::now_utc(),
-        )
-        .await
-        .expect("prune");
+        let removed = prune_runs(&pool, std::time::Duration::from_secs(86_400))
+            .await
+            .expect("prune");
         assert!(removed >= 1, "alice's run is removed");
 
         assert!(matches!(

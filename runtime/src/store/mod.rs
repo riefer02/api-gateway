@@ -7,6 +7,8 @@
 pub mod memory;
 pub mod postgres;
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -71,9 +73,10 @@ pub trait JobStore: Send + Sync {
         claim: &Claim,
     ) -> Result<Job, StoreError>;
 
-    /// Deletes terminal jobs older than `before` and returns how many rows were
-    /// removed. Non-terminal jobs are never deleted.
-    async fn prune_terminal(&self, before: OffsetDateTime) -> Result<u64, StoreError>;
+    /// Deletes terminal jobs older than `retention` and returns how many rows
+    /// were removed. Non-terminal jobs are never deleted. The Postgres store
+    /// compares against the database clock, matching `updated_at`.
+    async fn prune_terminal(&self, retention: Duration) -> Result<u64, StoreError>;
 
     /// A cheap liveness check for `/ready`.
     async fn ping(&self) -> Result<(), StoreError>;

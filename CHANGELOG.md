@@ -50,6 +50,12 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- **Temporal practice is unified.** Retention compares database-owned
+  `updated_at` to the database clock (the gateway ledger's whole-run prune and
+  the runtime's job retention); the runtime lease deadline keeps millisecond
+  precision; runtime evidence timestamps are truncated to Postgres's
+  microsecond precision; the hung-connector test uses paused time.
+
 - **The call ledger accepts principals up to 512 bytes.** OAuth subjects are
   bounded at 256 bytes and API-key client ids at 128, so the old 128-byte cap
   truncated the namespaced principal. The column now uses `octet_length`

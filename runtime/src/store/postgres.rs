@@ -1,6 +1,8 @@
 //! The Postgres job store. One owner for the `jobs` table; no other module
 //! queries it.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use sqlx::{PgPool, Row, postgres::PgRow, types::Json};
 use time::OffsetDateTime;
@@ -226,13 +228,18 @@ impl JobStore for PgJobStore {
             .await
     }
 
-    async fn prune_terminal(&self, before: OffsetDateTime) -> Result<u64, StoreError> {
+    async fn prune_terminal(&self, retention: Duration) -> Result<u64, StoreError> {
+        // `updated_at` is written by the database; compare it to the database
+        // clock so replica skew cannot prune early.
+        let seconds = retention
+            .as_secs()
+            .min(100 * 365 * 86_400);
         let result = sqlx::query(
             "DELETE FROM jobs
              WHERE state IN ('succeeded', 'failed', 'cancelled', 'expired')
-               AND updated_at < $1",
+               AND updated_at < now() - ($1::bigint * interval '1 second')",
         )
-        .bind(before)
+        .bind(i64::try_from(seconds).unwrap_or(i64::MAX))
         .execute(&self.pool)
         .await?;
 
@@ -597,7 +604,7 @@ mod tests {
             .expect("age the job");
 
         let removed = store
-            .prune_terminal(OffsetDateTime::now_utc() - time::Duration::days(30))
+            .prune_terminal(Duration::from_secs(30 * 86_400))
             .await
             .expect("prune");
         assert_eq!(removed, 1);

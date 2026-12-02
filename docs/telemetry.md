@@ -26,6 +26,40 @@ namespace and includes API-key clients; the subject names a user. A run id is
 unique only inside `(tenant, principal)`. The runtime's `job_id` is its own
 durable identity; it does not reuse the gateway's `run_id`.
 
+## Time and clocks
+
+- **Absolute timestamps are UTC.** Application code uses `time::OffsetDateTime`;
+  Postgres uses `timestamptz`. There is no local-time arithmetic.
+- **Durations use the monotonic clock.** `std::time::Instant` is for timeouts,
+  cache freshness, breakers, rate limits, and request/job latency. A wall-clock
+  change must not extend a lease or reset a limiter.
+- **Ownership decides the clock.**
+  - `created_at`/`updated_at` on database rows are written by the database
+    (`now()`); retention for those rows compares against `now()` in SQL. This
+    covers the runtime job table and the gateway `run_state`.
+  - Application-generated `occurred_at` (gateway data audit, ledger rows) uses
+    the replica clock, and retention for those rows compares against the replica
+    clock.
+  - The runtime lease deadline is computed from the replica clock, stored, and
+    compared to the replica clock; the fencing token, not the timestamp, decides
+    ownership.
+- **Precision is microseconds.** Postgres `timestamptz` stores microseconds; the
+  ledger truncates `occurred_at` before hashing, and the runtime truncates
+  evidence `occurred_at` before emitting. Nanosecond values would not round-trip
+  through the store.
+- **Token time has leeway.** OAuth validation uses `OAUTH_CLOCK_SKEW_SECS`
+  (default 30, maximum 300) and validates `nbf`.
+- **Lease vs timeout.** The runtime validates `job_timeout < job_lease`, so a
+  hung connector fails before another worker can claim the job. A process that
+  dies is recovered by the lease sweep after the lease expires.
+- **Replica skew is a real assumption.** Replicas are expected to be NTP-synced.
+  The database clock is authoritative for DB-owned timestamps; the replica clock
+  is authoritative for app-generated rows. Do not compare an app-generated
+  timestamp to a DB-owned timestamp in a correctness decision.
+- **Tests.** Prefer explicit timestamps and `tokio::time::pause`/`advance` for
+  timers. Existing gateway tests that use real sleeps for `std::time::Instant`
+  state are a slow-test gap, not runtime behavior.
+
 The gateway strips caller-supplied `traceparent`/`tracestate`/`baggage` and
 injects its own active context into the upstream request. The runtime parses that
 `traceparent` at admission and persists `parent_trace_id`/`parent_span_id`.
