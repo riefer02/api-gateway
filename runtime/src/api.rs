@@ -44,10 +44,17 @@ async fn create_job(
 ) -> Result<Response, ApiError> {
     let Json(body) = body.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
     let claims = authenticate(&state, &headers).await?;
+    validate(&body)?;
 
-    if body.job_type.trim().is_empty() {
-        return Err(ApiError::bad_request("`type` must not be blank"));
-    }
+    // The token's customer is the grant; the body may narrow it but never
+    // widen it. The runtime is the only component that sees both.
+    let customer_id = match (&body.customer_id, &claims.customer_id) {
+        (Some(requested), Some(granted)) if requested == granted => Some(requested.clone()),
+        (Some(_), _) => {
+            return Err(ApiError::forbidden("customer is outside the token's grant"));
+        }
+        (None, granted) => granted.clone(),
+    };
 
     let idempotency = idempotency(&headers, &body)?;
 
@@ -57,7 +64,7 @@ async fn create_job(
             job_type: body.job_type,
             input: body.input,
             tenant_id: claims.tenant_id,
-            customer_id: body.customer_id,
+            customer_id,
             subject: Some(claims.subject),
             actor: claims.actor,
             parent_request_id: claims.parent_request_id,
@@ -110,9 +117,12 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Claims, A
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| ApiError::unauthorized("missing authorization"))?;
-    let token = value
-        .strip_prefix("Bearer ")
+    let (scheme, token) = value
+        .split_once(' ')
         .ok_or_else(|| ApiError::unauthorized("expected a bearer token"))?;
+    if !scheme.eq_ignore_ascii_case("Bearer") || token.is_empty() {
+        return Err(ApiError::unauthorized("expected a bearer token"));
+    }
 
     state
         .tokens
@@ -123,6 +133,35 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Claims, A
 
 fn parse_id(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::bad_request("job id must be a UUID"))
+}
+
+fn validate(body: &CreateJob) -> Result<(), ApiError> {
+    let mut chars = body.job_type.chars();
+    let starts_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase());
+    let body_ok =
+        chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'));
+
+    if !starts_ok || !body_ok || body.job_type.chars().count() > 128 {
+        return Err(ApiError::bad_request(
+            "`type` must match ^[a-z][a-z0-9_.-]*$ and be at most 128 characters",
+        ));
+    }
+
+    if let Some(customer_id) = &body.customer_id
+        && (customer_id.is_empty() || customer_id.chars().count() > 128)
+    {
+        return Err(ApiError::bad_request(
+            "`customer_id` must be 1..=128 characters",
+        ));
+    }
+
+    if !body.input.is_object() {
+        return Err(ApiError::bad_request("`input` must be an object"));
+    }
+
+    Ok(())
 }
 
 fn idempotency(headers: &HeaderMap, body: &CreateJob) -> Result<Option<Idempotency>, ApiError> {
@@ -196,6 +235,10 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, "conflict", message)
     }
 
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "forbidden", message)
+    }
+
     fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)
     }
@@ -265,11 +308,22 @@ mod tests {
         }
     }
 
+    fn claims_with_customer(tenant: &str, subject: &str, customer: &str) -> Claims {
+        Claims {
+            customer_id: Some(customer.to_owned()),
+            ..claims(tenant, subject)
+        }
+    }
+
     fn app() -> Router {
         let tokens = StaticValidator::new([
             ("alpha".to_owned(), claims("acme", "user-1")),
             ("beta".to_owned(), claims("other", "user-2")),
             ("gamma".to_owned(), claims("acme", "user-3")),
+            (
+                "delta".to_owned(),
+                claims_with_customer("acme", "user-4", "customer-1"),
+            ),
         ]);
 
         router(AppState {
@@ -295,7 +349,7 @@ mod tests {
             .expect("request")
     }
 
-    fn post_with(token: &str, key: Option<&str>, body: &'static str) -> Request<Body> {
+    fn post_with(token: &str, key: Option<&str>, body: &str) -> Request<Body> {
         let mut builder = Request::builder()
             .method("POST")
             .uri("/jobs")
@@ -307,7 +361,7 @@ mod tests {
         }
 
         builder
-            .body(Body::from(body))
+            .body(Body::from(body.to_owned()))
             .expect("request")
     }
 
@@ -430,6 +484,102 @@ mod tests {
     }
 
     const IDEMPOTENT_BODY: &str = r#"{"type":"report.generate","input":{}}"#;
+
+    #[tokio::test]
+    async fn a_customer_outside_the_token_grant_is_forbidden() {
+        let app = app();
+        let allowed = app
+            .clone()
+            .oneshot(post_with(
+                "delta",
+                None,
+                r#"{"type":"report.generate","input":{},"customer_id":"customer-1"}"#,
+            ))
+            .await
+            .expect("allowed");
+        assert_eq!(allowed.status(), StatusCode::ACCEPTED);
+
+        let denied = app
+            .oneshot(post_with(
+                "delta",
+                None,
+                r#"{"type":"report.generate","input":{},"customer_id":"customer-2"}"#,
+            ))
+            .await
+            .expect("denied");
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_token_customer_is_used_when_the_body_omits_it() {
+        let response = app()
+            .oneshot(post_with("delta", None, IDEMPOTENT_BODY))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        let body = to_bytes(response.into_body(), 16_384)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(body["customer_id"], "customer-1");
+    }
+
+    #[tokio::test]
+    async fn the_job_type_must_match_the_contract_pattern() {
+        let response = app()
+            .oneshot(post_with(
+                "alpha",
+                None,
+                r#"{"type":"Bad Type","input":{}}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn the_input_must_be_an_object() {
+        let response = app()
+            .oneshot(post_with(
+                "alpha",
+                None,
+                r#"{"type":"report.generate","input":42}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn an_overlong_customer_id_is_a_bad_request() {
+        let body = format!(
+            r#"{{"type":"report.generate","input":{{}},"customer_id":"{}"}}"#,
+            "c".repeat(129)
+        );
+        let response = app()
+            .oneshot(post_with("alpha", None, &body))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn the_bearer_scheme_is_case_insensitive() {
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/jobs")
+                    .header("authorization", "bearer alpha")
+                    .header("content-type", "application/json")
+                    .body(Body::from(IDEMPOTENT_BODY))
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
 
     #[tokio::test]
     async fn a_replayed_idempotency_key_returns_the_same_job() {

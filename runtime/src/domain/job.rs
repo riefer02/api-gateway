@@ -100,7 +100,7 @@ pub struct JobError {
 
 /// One durable job. `input` is job-specific and never serialized into a
 /// response or an evidence event; everything else is identifiers or state.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Job {
     pub id: Uuid,
     #[serde(rename = "type")]
@@ -144,7 +144,7 @@ pub struct Idempotency {
 
 /// The fields a caller supplies to start a job. The runtime, not the caller,
 /// mints the id and owns the timestamps and state.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NewJob {
     pub job_type: String,
     pub input: serde_json::Value,
@@ -154,6 +154,46 @@ pub struct NewJob {
     pub actor: Option<Actor>,
     pub parent_request_id: Option<String>,
     pub idempotency: Option<Idempotency>,
+}
+
+/// Job input is not a secret, but it is payload. A log line must not turn it
+/// into one: `Debug` never prints it.
+impl std::fmt::Debug for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Job")
+            .field("id", &self.id)
+            .field("job_type", &self.job_type)
+            .field("state", &self.state)
+            .field("tenant_id", &self.tenant_id)
+            .field("customer_id", &self.customer_id)
+            .field("subject", &self.subject)
+            .field("actor", &self.actor)
+            .field("parent_request_id", &self.parent_request_id)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .field("progress", &self.progress)
+            .field("outcome", &self.outcome)
+            .field("error", &self.error)
+            .field("attempts", &self.attempts)
+            .field("lease_id", &self.lease_id)
+            .field("input", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for NewJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewJob")
+            .field("job_type", &self.job_type)
+            .field("tenant_id", &self.tenant_id)
+            .field("customer_id", &self.customer_id)
+            .field("subject", &self.subject)
+            .field("actor", &self.actor)
+            .field("parent_request_id", &self.parent_request_id)
+            .field("idempotency", &self.idempotency)
+            .field("input", &"<redacted>")
+            .finish()
+    }
 }
 
 /// A request to move a job. `None` leaves the existing value in place, which

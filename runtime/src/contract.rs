@@ -114,7 +114,9 @@ impl JobEvidence {
     pub fn for_job(event_type: &str, environment: &str, job: &Job, outcome: &str) -> Self {
         Self {
             schema_version: 1,
-            event_id: format!("runtime-{event_type}-{}", job.id),
+            // A retry emits the same event type again; the id must be unique
+            // per emission, not per (job, type).
+            event_id: Uuid::new_v4().to_string(),
             occurred_at: OffsetDateTime::now_utc(),
             service: Service {
                 name: "api-runtime".to_owned(),
@@ -209,6 +211,15 @@ mod tests {
         assert_eq!(value["job_id"], Uuid::nil().to_string());
         assert_eq!(value["request_id"], "req-1");
         assert_eq!(value["outcome"], "succeeded");
+        assert!(
+            Uuid::parse_str(
+                value["event_id"]
+                    .as_str()
+                    .expect("event_id")
+            )
+            .is_ok(),
+            "every emission must have a unique UUID"
+        );
         assert!(
             !value
                 .to_string()
