@@ -115,7 +115,8 @@ keeps approval rows after the job would otherwise be pruned.
 
 `GET /dashboard` serves a dependency-free console over the same JSON endpoints. It
 prompts for a bearer token and keeps it in session storage; it is a read model plus
-the decision/revoke actions, not a second source of truth.
+the decision/revoke actions, not a second source of truth. With gateway token
+exchange configured, `just runtime-route` proxies `/agent/*` to this listener.
 
 Per-item manifest decisions are available at
 `POST /approvals/{id}/items/{actionId}/decision`; the request decision remains the

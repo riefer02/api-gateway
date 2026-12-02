@@ -62,9 +62,10 @@ approval workflow; see "The runtime" below.
 ### The runtime
 
 v1 implements validation, the job state machine, queue, workers, leases, admission-time
-cancellation, and evidence. Token refresh, persisted delegated tokens, checkpoints
-(`progress`), approvals, and direct authenticated calls to internal systems are specified
-here but are not wired yet; the first connector defines the persisted token contract.
+cancellation, evidence, the approval lifecycle, and the connector checkpoint. Token
+refresh, persisted delegated tokens, `progress` checkpoints, and direct authenticated
+calls to internal systems remain future work; the first connector defines the persisted
+token contract.
 
 - Validates the token itself. It never trusts a forwarded identity header.
 - Owns the job state machine, queue, workers, lease-based retries, and

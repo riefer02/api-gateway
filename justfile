@@ -133,6 +133,13 @@ mcp-route:
         --request-timeout-ms 120000 \
         --tool-policy '{"mode":"allow_list","roles":{"service":["search_tickets"]}}'
 
+# Optional gateway front door for the runtime. Requires OAuth token exchange
+# configured in the gateway; the runtime audience is `runtime`.
+runtime-route:
+    cargo run --quiet -- admin upstream put runtime --base-url ${RUNTIME_URL:-http://127.0.0.1:8081} --audience runtime
+    cargo run --quiet -- admin route put runtime-jobs --prefix /agent --upstream runtime \
+        --method POST --method GET --method DELETE --scope runtime:jobs
+
 docker:
     docker build -t api-gateway:dev .
 
