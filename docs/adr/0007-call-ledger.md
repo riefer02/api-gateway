@@ -2,6 +2,10 @@
 
 Status: accepted · 2026-11-30 · supersedes the data-plane paragraph of [ADR 0003](0003-audit-chain.md)
 
+> The run key in this ADR is `(tenant_id, run_id)`. [ADR 0009](0009-principal-scoped-runs.md)
+> replaced it with `(tenant_id, principal, run_id)`. Read this ADR for the chain
+> design, not for the current key.
+
 ## Context
 
 ADR 0003 drew a line between the control plane and the data plane. The control
