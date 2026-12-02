@@ -408,7 +408,8 @@ mod tests {
     use tokio::sync::Mutex;
 
     use super::*;
-    use crate::domain::Idempotency;
+    use crate::domain::{ActionIntent, ApprovalMode, Decision, Idempotency, RiskClass};
+    use crate::store::approval::{ApprovalStore, ApprovalStoreError, NewApproval, PgApprovalStore};
 
     /// `claim_next` is intentionally global, so DB tests that claim must
     /// serialise; otherwise one test steals the other's queued job.
@@ -455,6 +456,257 @@ mod tests {
             parent_trace_flags: None,
             idempotency: None,
         }
+    }
+
+    #[tokio::test]
+    async fn an_approval_round_trips_and_is_consumed_once_per_attempt() {
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
+            return;
+        };
+
+        let jobs = PgJobStore::new(pool.clone());
+        let approvals = PgApprovalStore::new(pool.clone());
+        let tenant = format!("runtime-approval-{}", Uuid::new_v4());
+        let job = jobs
+            .create(new_job(&tenant))
+            .await
+            .expect("create job");
+        let now = OffsetDateTime::now_utc();
+        let action = ActionIntent::new(
+            job.id,
+            "reconcile",
+            0,
+            "invoice.update",
+            serde_json::json!({"invoice": 1}),
+            Some("invoice:1".to_owned()),
+            vec![RiskClass::ArtifactWrite],
+            "policy-1",
+            now,
+        )
+        .expect("action");
+
+        let created = approvals
+            .create(NewApproval {
+                job_id: job.id,
+                tenant_id: tenant.clone(),
+                customer_id: None,
+                mode: ApprovalMode::Single,
+                actions: vec![action.clone()],
+                requested_by: Actor {
+                    sub: "user-1".to_owned(),
+                    iss: None,
+                },
+                created_at: now,
+                expires_at: now + time::Duration::hours(1),
+            })
+            .await
+            .expect("create approval");
+
+        assert_eq!(created.items.len(), 1);
+        assert!(
+            created.request.verify_manifest(
+                &created
+                    .items
+                    .iter()
+                    .map(|item| item.action.clone())
+                    .collect::<Vec<_>>()
+            )
+        );
+        let update = sqlx::query("UPDATE approval_requests SET tenant_id = 'other' WHERE id = $1")
+            .bind(created.request.id)
+            .execute(&pool)
+            .await;
+        assert!(update.is_err(), "approval rows are append-only");
+
+        let pending = approvals
+            .pending(&tenant, OffsetDateTime::now_utc(), 10)
+            .await
+            .expect("pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            approvals
+                .for_job(&tenant, job.id)
+                .await
+                .expect("for job")
+                .len(),
+            1
+        );
+
+        let retry = approvals
+            .create(NewApproval {
+                job_id: job.id,
+                tenant_id: tenant.clone(),
+                customer_id: None,
+                mode: ApprovalMode::Single,
+                actions: vec![action.clone()],
+                requested_by: Actor {
+                    sub: "user-1".to_owned(),
+                    iss: None,
+                },
+                created_at: now,
+                expires_at: now + time::Duration::hours(1),
+            })
+            .await
+            .expect("identical retry");
+        assert_eq!(retry.request.id, created.request.id);
+
+        let changed = ActionIntent::new(
+            job.id,
+            "reconcile",
+            0,
+            "invoice.update",
+            serde_json::json!({"invoice": 1, "amount": 99}),
+            Some("invoice:1".to_owned()),
+            vec![RiskClass::ArtifactWrite],
+            "policy-1",
+            now,
+        )
+        .expect("changed action");
+        let changed_request = approvals
+            .create(NewApproval {
+                job_id: job.id,
+                tenant_id: tenant.clone(),
+                customer_id: None,
+                mode: ApprovalMode::Single,
+                actions: vec![changed.clone()],
+                requested_by: Actor {
+                    sub: "user-1".to_owned(),
+                    iss: None,
+                },
+                created_at: now,
+                expires_at: now + time::Duration::hours(1),
+            })
+            .await
+            .expect("changed payload");
+        assert_ne!(changed_request.request.id, created.request.id);
+        assert_ne!(changed_request.items[0].action.id, action.id);
+
+        assert!(matches!(
+            approvals
+                .create(NewApproval {
+                    job_id: job.id,
+                    tenant_id: "another-tenant".to_owned(),
+                    customer_id: None,
+                    mode: ApprovalMode::Single,
+                    actions: vec![
+                        ActionIntent::new(
+                            job.id,
+                            "reconcile",
+                            1,
+                            "invoice.update",
+                            serde_json::json!({"invoice": 2}),
+                            None,
+                            vec![RiskClass::ArtifactWrite],
+                            "policy-1",
+                            now,
+                        )
+                        .expect("action")
+                    ],
+                    requested_by: Actor {
+                        sub: "user-1".to_owned(),
+                        iss: None,
+                    },
+                    created_at: now,
+                    expires_at: now + time::Duration::hours(1),
+                })
+                .await,
+            Err(ApprovalStoreError::Approval(
+                crate::domain::ApprovalError::NotFound
+            ))
+        ));
+
+        let decided = approvals
+            .decide(
+                &tenant,
+                created.request.id,
+                OffsetDateTime::now_utc(),
+                Actor {
+                    sub: "approver-1".to_owned(),
+                    iss: None,
+                },
+                Decision::Allow,
+                Some("ok".to_owned()),
+            )
+            .await
+            .expect("decide");
+        assert_eq!(
+            decided
+                .decision
+                .as_ref()
+                .map(|decision| decision.decision),
+            Some(Decision::Allow)
+        );
+
+        assert!(matches!(
+            approvals
+                .decide(
+                    &tenant,
+                    created.request.id,
+                    OffsetDateTime::now_utc(),
+                    Actor {
+                        sub: "approver-1".to_owned(),
+                        iss: None,
+                    },
+                    Decision::Deny,
+                    None,
+                )
+                .await,
+            Err(ApprovalStoreError::Approval(
+                crate::domain::ApprovalError::AlreadyDecided
+            ))
+        ));
+        assert!(matches!(
+            approvals
+                .consume(
+                    &tenant,
+                    created.request.id,
+                    OffsetDateTime::now_utc(),
+                    &changed,
+                    1,
+                )
+                .await,
+            Err(ApprovalStoreError::Approval(
+                crate::domain::ApprovalError::NotApproved
+            ))
+        ));
+
+        let action = created.items[0].action.clone();
+        approvals
+            .consume(
+                &tenant,
+                created.request.id,
+                OffsetDateTime::now_utc(),
+                &action,
+                1,
+            )
+            .await
+            .expect("consume attempt 1");
+        assert!(matches!(
+            approvals
+                .consume(
+                    &tenant,
+                    created.request.id,
+                    OffsetDateTime::now_utc(),
+                    &action,
+                    1
+                )
+                .await,
+            Err(ApprovalStoreError::Approval(
+                crate::domain::ApprovalError::AlreadyConsumed
+            ))
+        ));
+        approvals
+            .consume(
+                &tenant,
+                created.request.id,
+                OffsetDateTime::now_utc(),
+                &action,
+                2,
+            )
+            .await
+            .expect("consume attempt 2");
     }
 
     /// The runtime owns a separate database. This test skips unless

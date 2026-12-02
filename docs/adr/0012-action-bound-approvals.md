@@ -35,14 +35,22 @@ action executes:
 
 ```text
 action_id, job_id, step_id, action_index, tool_name,
-canonical_arguments, target, risk_class,
+canonical_arguments, target, risk_classes,
 payload_hash, policy_version, created_at
 ```
 
-`action_id` is deterministic: `(job_id, step_id, action_index)`. `payload_hash`
-is SHA-256 over a versioned canonical encoding of the tool name, canonical
-arguments, target, and action identity. The action is frozen at creation; it is
-never edited.
+`action_id` is deterministic: `(job_id, step_id, action_index, payload_hash)`.
+The payload hash is part of the id, so re-planning the same step with different
+arguments is a **new action** with a new id; an old approval cannot be reused
+for the new payload. `payload_hash` is SHA-256 over a versioned canonical
+encoding of the tool name, canonical arguments, target, risks, policy version,
+and action identity. The action is frozen at creation; it is never edited.
+
+Canonicalization is over the parsed `serde_json::Value`, not raw request bytes.
+Arguments must therefore be I-JSON: a cross-language caller that parses numbers
+with a different precision model can execute a different payload than the one
+hashed. If exact large integers or high-precision decimals are needed, this
+decision has to be revisited with a shared canonical number model.
 
 `risk_class` is a policy input, not the connector's self-assessment. A tool or
 route declares what approval it needs, for example:
@@ -61,8 +69,8 @@ approved in bulk.
 An **approval request** covers one or more action intents:
 
 ```text
-approval_id, job_id, mode, manifest_hash,
-requested_by, tenant_id, customer_id, created_at, expires_at
+approval_id, job_id, mode, manifest_hash, request_hash,
+requested_by (sub/iss), tenant_id, customer_id, created_at, expires_at
 ```
 
 `approval_request_items` binds the request to each action:
@@ -99,7 +107,18 @@ approval_consumptions(
 The application role has `INSERT`/`SELECT` on these tables, not `UPDATE` or
 `DELETE`. A correction is a new event (`revoked`, `superseded`), never an edit.
 The only delete is retention cascading from a terminal job; that is recorded as
-a retention action, not an approval mutation.
+a retention action, not an approval mutation. `BEFORE UPDATE` triggers reject an
+update even if a future code path forgets the rule.
+
+`request_hash` covers the request identity, job/tenant/customer, mode, manifest
+hash, requester, and both timestamps. The decision hash covers its id, request,
+approver, decision, reason, and `decided_at`. A row edited outside the append-only
+path is detected on read as `Corrupt`.
+
+Both hashes are unkeyed SHA-256. They detect edits by a party without INSERT,
+not a database role that can forge a self-consistent row. Authenticity needs an
+HMAC or signature with a key outside the database; that is an open question, not
+a v1 claim.
 
 The database is the system of record. Evidence events are the export:
 
@@ -136,11 +155,17 @@ decision, not a code default.
 ### Retries and consumption
 
 A retry with the same `action_id` and `payload_hash` can reuse the approval; a
-changed payload cannot. The consumption row is unique per `(action_id, attempt)`,
-so two attempts cannot both consume the same approval. If a worker crashes after
-consumption but before the action completes, the job is indeterminate and must
-not silently re-run a write; that is the connector's idempotency contract, not
-something the approval can solve.
+changed payload has a different action id and cannot. The consumption row is
+unique per `(action_id, attempt)`, so two attempts cannot both consume the same
+approval. If a worker crashes after consumption but before the action completes,
+the job is indeterminate and must not silently re-run a write; that is the
+connector's idempotency contract, not something the approval can solve.
+
+`create` is idempotent for an identical single-action retry: it returns the
+existing pending/allowed request instead of creating a second one. A denied or
+expired request is not reused; a new request may reference the same immutable
+action intent. The store takes `now` from the caller for decision, consumption,
+and pending queries, so one request is judged against one clock.
 
 ### Dashboard
 
@@ -195,6 +220,25 @@ is a policy/UI choice, not a second data model.
   hard to revoke per action; the database record is the authority.
 - **Only evidence, no approval table.** Rejected: stdout evidence is
   at-most-once and cannot be the sole record of a security decision.
+
+## Implementation status
+
+v1 of this ADR is being built in slices:
+
+- **Landed:** the immutable action intent and canonical hash (with the hash in
+  the action id), risk classes, approval request/decision/consumption records,
+  Postgres and in-memory stores, migration `0010_approvals` with append-only
+  triggers, idempotent single-action create, batched per-job reads, and the
+  store-level invariant tests (decision single-use, consumption per attempt,
+  changed-payload denial, tenant and expiry checks, trigger enforcement).
+- **Next:** the `awaiting_approval` state and transitions, atomic admission
+  (job + action + approval in one transaction), the decision/resume API with an
+  approver role, the dashboard read model, per-item manifest decisions
+  (`approval_item_decisions`, additive), revocation rows, and the connector
+  checkpoint that returns "needs approval".
+- **Not enabled:** no write tool may ship until the API/worker path and the
+  atomic admission transaction land. The store foundation is not a silent
+  approval bypass: it has no connector caller yet.
 
 ## Open questions
 

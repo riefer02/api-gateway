@@ -16,6 +16,16 @@ versions follow [Semantic Versioning](https://semver.org).
   Empty identifiers, control characters, invalid issuers, and missing fixture
   keys are rejected before a token is minted; an HTTP-level test covers the
   form endpoint.
+- **The action-bound approval foundation is implemented.** An immutable action
+  intent with a versioned canonical payload hash and risk classes; approval
+  request/decision/consumption records; Postgres and in-memory stores; and
+  migration `0010_approvals` with append-only triggers. The action id includes
+  the payload hash, so a changed payload is a new action; identical single-action
+  creates are idempotent; the store enforces one decision per request,
+  consumption per attempt, tenant/expiry checks, caller-supplied clocks, and
+  rejects a changed payload hash. Admission, the decision/resume API, the
+  dashboard, per-item manifest decisions, and the connector checkpoint are the
+  next slice; no write tool is enabled by this change.
 - **Action-bound approvals are specified in ADR 0012.** The primitive is an
   immutable action intent with a payload hash and risk class; an approval
   request covers one item (single action) or many (manifest), using the same

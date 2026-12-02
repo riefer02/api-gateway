@@ -1,11 +1,16 @@
-//! Job persistence.
+//! Job and approval persistence.
 //!
 //! The `JobStore` trait is the seam between the API/worker and Postgres. The
 //! API tests use the in-memory implementation; production uses Postgres. Both
 //! enforce the same transition table from `job.rs`.
 
+pub mod approval;
 pub mod memory;
 pub mod postgres;
+
+pub use approval::{
+    ApprovalStore, ApprovalStoreError, InMemoryApprovalStore, NewApproval, PgApprovalStore,
+};
 
 use std::time::Duration;
 
