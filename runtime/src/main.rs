@@ -49,8 +49,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = Arc::new(engine::Engine::new(Arc::new(engine::UnconfiguredConnector)));
     let evidence: Arc<dyn evidence::EvidenceSink> = Arc::new(evidence::TracingEvidenceSink);
     let worker_config = Arc::new(worker::WorkerConfig {
+        id: config.worker_id.clone(),
         environment: config.environment.clone(),
         timeout: config.job_timeout,
+        lease: config.job_lease,
     });
 
     tokio::spawn(worker::run_forever(

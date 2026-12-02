@@ -1,7 +1,7 @@
 //! An in-memory `JobStore` for API and worker tests. It is not a production
 //! store: it does not survive a restart and is not shared across processes.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use time::OffsetDateTime;
@@ -11,9 +11,16 @@ use uuid::Uuid;
 use super::{JobStore, StoreError};
 use crate::domain::{Job, JobState, NewJob, Progress, Transition};
 
+#[derive(Clone, Debug)]
+struct StoredJob {
+    job: Job,
+    claimed_by: Option<String>,
+    lease_expires_at: Option<OffsetDateTime>,
+}
+
 #[derive(Clone, Default)]
 pub struct InMemoryJobStore {
-    jobs: Arc<Mutex<HashMap<Uuid, Job>>>,
+    jobs: Arc<Mutex<HashMap<Uuid, StoredJob>>>,
 }
 
 impl InMemoryJobStore {
@@ -51,10 +58,14 @@ impl JobStore for InMemoryJobStore {
             input: new.input,
         };
 
-        self.jobs
-            .lock()
-            .await
-            .insert(job.id, job.clone());
+        self.jobs.lock().await.insert(
+            job.id,
+            StoredJob {
+                job: job.clone(),
+                claimed_by: None,
+                lease_expires_at: None,
+            },
+        );
 
         Ok(job)
     }
@@ -62,24 +73,24 @@ impl JobStore for InMemoryJobStore {
     async fn get(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError> {
         let jobs = self.jobs.lock().await;
         jobs.get(&id)
-            .filter(|job| job.tenant_id == tenant_id)
-            .cloned()
+            .filter(|stored| stored.job.tenant_id == tenant_id)
+            .map(|stored| stored.job.clone())
             .ok_or(StoreError::NotFound)
     }
 
     async fn cancel(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError> {
         let mut jobs = self.jobs.lock().await;
-        let job = jobs
+        let stored = jobs
             .get_mut(&id)
-            .filter(|job| job.tenant_id == tenant_id)
+            .filter(|stored| stored.job.tenant_id == tenant_id)
             .ok_or(StoreError::NotFound)?;
 
-        if job.state.is_terminal() {
-            return Ok(job.clone());
+        if stored.job.state.is_terminal() {
+            return Ok(stored.job.clone());
         }
 
         apply(
-            job,
+            &mut stored.job,
             Transition {
                 state: JobState::Cancelled,
                 outcome: None,
@@ -87,27 +98,33 @@ impl JobStore for InMemoryJobStore {
                 progress: None,
             },
         )?;
+        stored.claimed_by = None;
+        stored.lease_expires_at = None;
 
-        Ok(job.clone())
+        Ok(stored.job.clone())
     }
 
-    async fn claim_next(&self) -> Result<Option<Job>, StoreError> {
+    async fn claim_next(
+        &self,
+        worker_id: &str,
+        lease: Duration,
+    ) -> Result<Option<Job>, StoreError> {
         let mut jobs = self.jobs.lock().await;
         let next = jobs
             .values()
-            .filter(|job| job.state == JobState::Queued)
-            .min_by_key(|job| (job.created_at, job.id))
-            .map(|job| job.id);
+            .filter(|stored| stored.job.state == JobState::Queued)
+            .min_by_key(|stored| (stored.job.created_at, stored.job.id))
+            .map(|stored| stored.job.id);
 
         let Some(id) = next else {
             return Ok(None);
         };
 
-        let job = jobs
+        let stored = jobs
             .get_mut(&id)
             .ok_or(StoreError::NotFound)?;
         apply(
-            job,
+            &mut stored.job,
             Transition {
                 state: JobState::Running,
                 outcome: None,
@@ -115,8 +132,42 @@ impl JobStore for InMemoryJobStore {
                 progress: None,
             },
         )?;
+        stored.claimed_by = Some(worker_id.to_owned());
+        stored.lease_expires_at = Some(lease_deadline(lease));
 
-        Ok(Some(job.clone()))
+        Ok(Some(stored.job.clone()))
+    }
+
+    async fn requeue_expired(&self, now: OffsetDateTime) -> Result<u64, StoreError> {
+        let mut jobs = self.jobs.lock().await;
+        let mut requeued = 0;
+
+        for stored in jobs.values_mut() {
+            if stored.job.state != JobState::Running {
+                continue;
+            }
+            let Some(expires_at) = stored.lease_expires_at else {
+                continue;
+            };
+            if expires_at >= now {
+                continue;
+            }
+
+            apply(
+                &mut stored.job,
+                Transition {
+                    state: JobState::Queued,
+                    outcome: None,
+                    error: None,
+                    progress: None,
+                },
+            )?;
+            stored.claimed_by = None;
+            stored.lease_expires_at = None;
+            requeued += 1;
+        }
+
+        Ok(requeued)
     }
 
     async fn transition(
@@ -126,14 +177,19 @@ impl JobStore for InMemoryJobStore {
         next: Transition,
     ) -> Result<Job, StoreError> {
         let mut jobs = self.jobs.lock().await;
-        let job = jobs
+        let stored = jobs
             .get_mut(&id)
-            .filter(|job| job.tenant_id == tenant_id)
+            .filter(|stored| stored.job.tenant_id == tenant_id)
             .ok_or(StoreError::NotFound)?;
 
-        apply(job, next)?;
+        apply(&mut stored.job, next)?;
 
-        Ok(job.clone())
+        if stored.job.state.is_terminal() || stored.job.state == JobState::Queued {
+            stored.claimed_by = None;
+            stored.lease_expires_at = None;
+        }
+
+        Ok(stored.job.clone())
     }
 }
 
@@ -160,10 +216,14 @@ fn apply(job: &mut Job, next: Transition) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn lease_deadline(lease: Duration) -> OffsetDateTime {
+    OffsetDateTime::now_utc()
+        + time::Duration::milliseconds(i64::try_from(lease.as_millis()).unwrap_or(i64::MAX))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::JobError;
 
     fn new_job(tenant: &str) -> NewJob {
         NewJob {
@@ -175,6 +235,14 @@ mod tests {
             actor: None,
             parent_request_id: Some("req-1".to_owned()),
         }
+    }
+
+    async fn claim(store: &InMemoryJobStore) -> Job {
+        store
+            .claim_next("worker-1", Duration::from_secs(30))
+            .await
+            .expect("claim")
+            .expect("queued job")
     }
 
     #[tokio::test]
@@ -208,24 +276,16 @@ mod tests {
             .await
             .expect("second");
 
-        let first = store
-            .claim_next()
-            .await
-            .expect("claim")
-            .expect("job");
+        let first = claim(&store).await;
         assert_eq!(first.state, JobState::Running);
 
-        let second = store
-            .claim_next()
-            .await
-            .expect("claim")
-            .expect("job");
+        let second = claim(&store).await;
         assert_ne!(first.id, second.id);
         assert_eq!(second.state, JobState::Running);
 
         assert!(
             store
-                .claim_next()
+                .claim_next("worker-1", Duration::from_secs(30))
                 .await
                 .expect("empty")
                 .is_none()
@@ -239,7 +299,7 @@ mod tests {
             .create(new_job("acme"))
             .await
             .expect("create");
-        store.claim_next().await.expect("claim");
+        claim(&store).await;
 
         store
             .transition(
@@ -262,7 +322,7 @@ mod tests {
                 Transition {
                     state: JobState::Failed,
                     outcome: None,
-                    error: Some(JobError {
+                    error: Some(crate::domain::JobError {
                         code: "late".to_owned(),
                         message: "too late".to_owned(),
                     }),
@@ -294,10 +354,82 @@ mod tests {
         assert_eq!(cancelled.state, JobState::Cancelled);
         assert!(
             store
-                .claim_next()
+                .claim_next("worker-1", Duration::from_secs(30))
                 .await
                 .expect("claim")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn an_expired_lease_returns_the_job_to_the_queue() {
+        let store = InMemoryJobStore::new();
+        let job = store
+            .create(new_job("acme"))
+            .await
+            .expect("create");
+
+        let claimed = store
+            .claim_next("worker-1", Duration::from_millis(1))
+            .await
+            .expect("claim")
+            .expect("job");
+        assert_eq!(claimed.id, job.id);
+
+        let requeued = store
+            .requeue_expired(OffsetDateTime::now_utc() + time::Duration::seconds(1))
+            .await
+            .expect("requeue");
+        assert_eq!(requeued, 1);
+
+        let reclaimed = claim(&store).await;
+        assert_eq!(reclaimed.id, job.id);
+        assert_eq!(reclaimed.state, JobState::Running);
+    }
+
+    #[tokio::test]
+    async fn a_live_lease_is_not_requeued() {
+        let store = InMemoryJobStore::new();
+        store
+            .create(new_job("acme"))
+            .await
+            .expect("create");
+        claim(&store).await;
+
+        let requeued = store
+            .requeue_expired(OffsetDateTime::now_utc())
+            .await
+            .expect("sweep");
+        assert_eq!(requeued, 0);
+    }
+
+    #[tokio::test]
+    async fn a_terminal_job_is_not_requeued() {
+        let store = InMemoryJobStore::new();
+        let job = store
+            .create(new_job("acme"))
+            .await
+            .expect("create");
+        claim(&store).await;
+
+        store
+            .transition(
+                "acme",
+                job.id,
+                Transition {
+                    state: JobState::Succeeded,
+                    outcome: Some("done".to_owned()),
+                    error: None,
+                    progress: None,
+                },
+            )
+            .await
+            .expect("succeed");
+
+        let requeued = store
+            .requeue_expired(OffsetDateTime::now_utc() + time::Duration::hours(1))
+            .await
+            .expect("sweep");
+        assert_eq!(requeued, 0);
     }
 }

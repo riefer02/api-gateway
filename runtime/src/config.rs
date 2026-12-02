@@ -26,9 +26,12 @@ pub struct Config {
     pub database_url: DatabaseUrl,
     pub runtime_audience: String,
     pub environment: String,
+    pub worker_id: String,
     pub worker_idle: Duration,
     /// A connector that hangs must not hold the worker forever.
     pub job_timeout: Duration,
+    /// The lease a worker holds on a claimed job. Must outlive `job_timeout`.
+    pub job_lease: Duration,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -84,13 +87,32 @@ impl Config {
             return Err(ConfigError::Invalid("RUNTIME_JOB_TIMEOUT_MS"));
         }
 
+        let job_lease = match get("RUNTIME_JOB_LEASE_MS") {
+            None => Duration::from_secs(600),
+            Some(raw) => Duration::from_millis(
+                raw.parse()
+                    .map_err(|_| ConfigError::Invalid("RUNTIME_JOB_LEASE_MS"))?,
+            ),
+        };
+        if job_lease.is_zero() || job_timeout >= job_lease {
+            return Err(ConfigError::Invalid("RUNTIME_JOB_LEASE_MS"));
+        }
+
+        let worker_id =
+            get("RUNTIME_WORKER_ID").unwrap_or_else(|| format!("runtime-{}", std::process::id()));
+        if worker_id.trim().is_empty() {
+            return Err(ConfigError::Invalid("RUNTIME_WORKER_ID"));
+        }
+
         Ok(Self {
             bind,
             database_url: DatabaseUrl(database_url),
             runtime_audience,
             environment,
+            worker_id,
             worker_idle,
             job_timeout,
+            job_lease,
         })
     }
 }
@@ -140,6 +162,8 @@ mod tests {
         assert_eq!(config.environment, "development");
         assert_eq!(config.worker_idle, Duration::from_secs(1));
         assert_eq!(config.job_timeout, Duration::from_secs(300));
+        assert_eq!(config.job_lease, Duration::from_secs(600));
+        assert!(!config.worker_id.is_empty());
     }
 
     #[test]
@@ -179,6 +203,15 @@ mod tests {
         assert_eq!(
             Config::from_source(source(&pairs)).unwrap_err(),
             ConfigError::Invalid("RUNTIME_JOB_TIMEOUT_MS")
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_JOB_TIMEOUT_MS", "600000"));
+        pairs.push(("RUNTIME_JOB_LEASE_MS", "600000"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_JOB_LEASE_MS"),
+            "the execution timeout must be shorter than the lease"
         );
     }
 

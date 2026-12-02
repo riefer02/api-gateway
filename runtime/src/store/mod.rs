@@ -7,7 +7,10 @@
 pub mod memory;
 pub mod postgres;
 
+use std::time::Duration;
+
 use async_trait::async_trait;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::{Job, JobState, Transition};
@@ -29,8 +32,16 @@ pub trait JobStore: Send + Sync {
     async fn create(&self, new: crate::domain::NewJob) -> Result<Job, StoreError>;
     async fn get(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError>;
     async fn cancel(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError>;
-    /// The oldest queued job, moved to `running`. At most one caller wins.
-    async fn claim_next(&self) -> Result<Option<Job>, StoreError>;
+    /// The oldest queued job, moved to `running` under a lease. At most one
+    /// caller wins. A lease that expires without a transition returns the job
+    /// to the queue.
+    async fn claim_next(&self, worker_id: &str, lease: Duration)
+    -> Result<Option<Job>, StoreError>;
+
+    /// Returns running jobs whose lease expired to the queue. A crashed worker
+    /// must not strand a job in `running`.
+    async fn requeue_expired(&self, now: OffsetDateTime) -> Result<u64, StoreError>;
+
     async fn transition(
         &self,
         tenant_id: &str,

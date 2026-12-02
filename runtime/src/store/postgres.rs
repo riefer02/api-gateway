@@ -1,6 +1,8 @@
 //! The Postgres job store. One owner for the `jobs` table; no other module
 //! queries it.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use sqlx::{PgPool, Row, postgres::PgRow, types::Json};
 use time::OffsetDateTime;
@@ -97,11 +99,19 @@ impl JobStore for PgJobStore {
         .await
     }
 
-    async fn claim_next(&self) -> Result<Option<Job>, StoreError> {
+    async fn claim_next(
+        &self,
+        worker_id: &str,
+        lease: Duration,
+    ) -> Result<Option<Job>, StoreError> {
         // One statement, so the row is selected and moved under the same lock.
         // `SKIP LOCKED` lets replicas claim different jobs instead of queueing.
+        let lease_ms = i64::try_from(lease.as_millis()).unwrap_or(i64::MAX);
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE jobs SET state = 'running', updated_at = now()
+            "UPDATE jobs
+             SET state = 'running', claimed_by = $1,
+                 lease_expires_at = now() + ($2::bigint * interval '1 millisecond'),
+                 updated_at = now()
              WHERE id = (
                  SELECT id FROM jobs
                  WHERE state = 'queued'
@@ -111,6 +121,8 @@ impl JobStore for PgJobStore {
              )
              RETURNING {COLUMNS}"
         )))
+        .bind(worker_id)
+        .bind(lease_ms)
         .fetch_optional(&self.pool)
         .await?;
 
@@ -118,6 +130,22 @@ impl JobStore for PgJobStore {
             .map(row_to_job)
             .transpose()
             .map_err(StoreError::from)
+    }
+
+    async fn requeue_expired(&self, now: OffsetDateTime) -> Result<u64, StoreError> {
+        let result = sqlx::query(
+            "UPDATE jobs
+             SET state = 'queued', claimed_by = NULL, lease_expires_at = NULL,
+                 updated_at = now()
+             WHERE state = 'running'
+               AND lease_expires_at IS NOT NULL
+               AND lease_expires_at < $1",
+        )
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected())
     }
 
     async fn transition(
@@ -154,7 +182,16 @@ impl JobStore for PgJobStore {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE jobs
              SET state = $3, outcome = $4, error_code = $5, error_message = $6,
-                 progress = COALESCE($7, progress), updated_at = now()
+                 progress = COALESCE($7, progress),
+                 claimed_by = CASE
+                     WHEN $3 IN ('succeeded', 'failed', 'cancelled', 'expired', 'queued')
+                     THEN NULL ELSE claimed_by
+                 END,
+                 lease_expires_at = CASE
+                     WHEN $3 IN ('succeeded', 'failed', 'cancelled', 'expired', 'queued')
+                     THEN NULL ELSE lease_expires_at
+                 END,
+                 updated_at = now()
              WHERE tenant_id = $1 AND id = $2 AND state = $8
              RETURNING {COLUMNS}"
         )))
@@ -230,7 +267,22 @@ fn row_to_job(row: &PgRow) -> Result<Job, sqlx::Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::OnceLock;
+
+    use tokio::sync::Mutex;
+
     use super::*;
+
+    /// `claim_next` is intentionally global, so DB tests that claim must
+    /// serialise; otherwise one test steals the other's queued job.
+    fn claim_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    async fn claim_guard() -> tokio::sync::MutexGuard<'static, ()> {
+        claim_lock().lock().await
+    }
 
     async fn pool() -> Option<PgPool> {
         let url = std::env::var("RUNTIME_DATABASE_URL").ok()?;
@@ -263,6 +315,7 @@ mod tests {
     /// gateway's database with runtime migrations.
     #[tokio::test]
     async fn a_job_round_trips_and_transitions() {
+        let _guard = claim_guard().await;
         let Some(pool) = pool().await else {
             eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
             return;
@@ -293,7 +346,7 @@ mod tests {
         // The state machine only allows `running -> succeeded`. A test that
         // skipped the claim hid an illegal transition until the DB path ran.
         let claimed = store
-            .claim_next()
+            .claim_next("test-worker", Duration::from_secs(30))
             .await
             .expect("claim")
             .expect("queued job");
@@ -321,6 +374,48 @@ mod tests {
         assert_eq!(done.state, JobState::Succeeded);
         assert_eq!(done.outcome.as_deref(), Some("ok"));
         assert_eq!(done.progress.steps_completed, 1);
+
+        sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+            .bind(&tenant)
+            .execute(&pool)
+            .await
+            .ok();
+    }
+
+    #[tokio::test]
+    async fn an_expired_lease_returns_the_job_to_the_queue() {
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
+            return;
+        };
+
+        let store = PgJobStore::new(pool.clone());
+        let tenant = format!("runtime-lease-{}", Uuid::new_v4());
+        let job = store
+            .create(new_job(&tenant))
+            .await
+            .expect("create");
+
+        let claimed = store
+            .claim_next("worker-1", Duration::from_millis(1))
+            .await
+            .expect("claim")
+            .expect("queued job");
+        assert_eq!(claimed.id, job.id);
+
+        let requeued = store
+            .requeue_expired(OffsetDateTime::now_utc() + time::Duration::seconds(1))
+            .await
+            .expect("requeue");
+        assert_eq!(requeued, 1);
+
+        let reclaimed = store
+            .claim_next("worker-2", Duration::from_secs(30))
+            .await
+            .expect("claim")
+            .expect("queued job");
+        assert_eq!(reclaimed.id, job.id);
 
         sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
             .bind(&tenant)

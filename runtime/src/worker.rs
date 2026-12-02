@@ -13,9 +13,13 @@ use crate::{
 
 #[derive(Clone, Debug)]
 pub struct WorkerConfig {
+    /// The worker instance that holds the lease.
+    pub id: String,
     pub environment: String,
-    /// A connector that hangs must not hold the worker forever.
+    /// Kept below the lease: a hung connector fails before another worker can
+    /// claim the same job.
     pub timeout: Duration,
+    pub lease: Duration,
 }
 
 /// Claims and executes one job. Returns `false` when the queue is empty.
@@ -25,7 +29,10 @@ pub async fn process_one(
     evidence: &dyn EvidenceSink,
     config: &WorkerConfig,
 ) -> Result<bool, StoreError> {
-    let Some(job) = store.claim_next().await? else {
+    let Some(job) = store
+        .claim_next(&config.id, config.lease)
+        .await?
+    else {
         return Ok(false);
     };
 
@@ -137,7 +144,19 @@ pub async fn run_forever(
         .await
         {
             Ok(true) => {}
-            Ok(false) => tokio::time::sleep(idle).await,
+            Ok(false) => {
+                match store
+                    .requeue_expired(time::OffsetDateTime::now_utc())
+                    .await
+                {
+                    Ok(0) => {}
+                    Ok(requeued) => {
+                        tracing::warn!(requeued, "requeued jobs with expired leases");
+                    }
+                    Err(error) => tracing::warn!(%error, "lease sweep failed"),
+                }
+                tokio::time::sleep(idle).await;
+            }
             Err(error) => {
                 tracing::warn!(%error, "worker iteration failed");
                 tokio::time::sleep(idle).await;
@@ -171,8 +190,10 @@ mod tests {
 
     fn config() -> WorkerConfig {
         WorkerConfig {
+            id: "worker-test".to_owned(),
             environment: "test".to_owned(),
             timeout: Duration::from_secs(1),
+            lease: Duration::from_secs(30),
         }
     }
 
@@ -266,8 +287,10 @@ mod tests {
         let engine = Engine::new(Arc::new(SlowConnector));
         let evidence = RecordingSink::new();
         let config = WorkerConfig {
+            id: "worker-test".to_owned(),
             environment: "test".to_owned(),
             timeout: Duration::from_millis(1),
+            lease: Duration::from_secs(30),
         };
 
         assert!(

@@ -56,7 +56,8 @@ impl JobState {
 
     /// The complete transition table. Cancellation and expiry may happen while
     /// queued or running; completion and failure only from running. A terminal
-    /// state never moves.
+    /// state never moves. `running -> queued` is the lease-expiry retry: the
+    /// store, not a caller, returns an abandoned job to the queue.
     pub fn can_transition(self, next: Self) -> bool {
         matches!(
             (self, next),
@@ -67,6 +68,7 @@ impl JobState {
                 | (Self::Running, Self::Failed)
                 | (Self::Running, Self::Cancelled)
                 | (Self::Running, Self::Expired)
+                | (Self::Running, Self::Queued)
         )
     }
 }
@@ -189,6 +191,7 @@ mod tests {
                         | (JobState::Running, JobState::Failed)
                         | (JobState::Running, JobState::Cancelled)
                         | (JobState::Running, JobState::Expired)
+                        | (JobState::Running, JobState::Queued)
                 );
                 assert_eq!(from.can_transition(to), allowed, "{from:?} -> {to:?}");
             }
