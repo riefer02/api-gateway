@@ -19,7 +19,9 @@ directly. A run id is caller-chosen, and two users must not be able to collide.
 A run is identified by **`(tenant_id, principal, run_id)`**.
 
 - `principal` is the authenticated identity: the OAuth `sub`, or the client id
-  for an API key. `Principal::run_principal` is the one place that decides.
+  for an API key. `Principal::run_principal` is the one place that decides. The
+  column accepts the same 512-byte range as the subject claim; a 128-byte cap
+  would turn a long subject into a fail-closed denial.
 - The ledger, `run_state`, and `run_tools` are keyed by the three-part key. The
   unique index on `call_ledger` becomes `(tenant_id, principal, run_id, seq)`.
 - `RunKey` is the only handle. No production function takes a bare `run_id`

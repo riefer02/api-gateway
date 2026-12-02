@@ -1443,6 +1443,34 @@ mod tests {
             .ok();
     }
 
+    /// OAuth subjects are bounded at 512 bytes; the principal column must
+    /// accept the same range or a long subject denies every tool call.
+    #[tokio::test]
+    async fn a_principal_longer_than_the_old_limit_is_recorded() {
+        let Some(pool) = crate::testing::pg_pool().await else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+
+        let tenant = crate::testing::unique("long-principal");
+        let principal = "u".repeat(200);
+        let run_id = crate::testing::unique("run");
+        let context = context_for(&tenant, &principal, &run_id);
+
+        record_calls(&pool, &policy(), &context, &[call("search")])
+            .await
+            .expect("a 200-byte principal is a valid run key");
+
+        let run = RunKey::new(tenant.as_str(), principal.as_str(), run_id.as_str());
+        let rows = list_run(&pool, &run, None, 10)
+            .await
+            .expect("page");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].run.principal, principal);
+
+        cleanup(&pool, &tenant).await;
+    }
+
     /// The bug this type exists to prevent: a run id is caller-chosen, so two
     /// principals in one tenant must never share a chain or a budget.
     #[tokio::test]
