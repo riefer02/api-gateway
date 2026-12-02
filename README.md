@@ -172,7 +172,7 @@ runtime creates its own `api_runtime` database and serves the approval console a
 manifests for both services live in `deploy/k8s/`. With OAuth token exchange
 configured, `just runtime-route` puts the runtime behind `/agent` on the gateway,
 including the dashboard at `/agent/dashboard`; callers use the runtime API directly
-otherwise.
+otherwise. `just smoke-runtime-proxy` exercises that path against the mock IdP.
 
 The first connector is the read-only HTTP JSON reference client in
 [`runtime/src/connector.rs`](runtime/src/connector.rs): one configured origin, an
