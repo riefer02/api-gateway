@@ -751,6 +751,67 @@ async fn an_upstream_base_url_must_not_carry_a_query_or_fragment() {
 }
 
 #[tokio::test]
+async fn the_data_audit_read_model_exposes_the_promoted_columns() {
+    let Some(pool) = pg_pool().await else {
+        eprintln!("skipping: DATABASE_URL is not set");
+        return;
+    };
+
+    let tenant = unique("data-audit-promoted");
+    sqlx::query(
+        "INSERT INTO data_audit_events
+            (occurred_at, tenant_id, auth_method, decision, status, run_id,
+             sequence_rule, trace_id, span_id, detail)
+         VALUES (now(), $1, 'oauth', 'allow', 200, 'run-1', 'max_calls',
+                 '4bf92f3577b34da6a3ce929d0e0e4736',
+                 '00f067aa0ba902b7', '{}'::jsonb)",
+    )
+    .bind(&tenant)
+    .execute(&pool)
+    .await
+    .expect("insert audit row");
+
+    let store: Arc<dyn ApiKeyStore> = Arc::new(auth::store::InMemoryApiKeyStore::default());
+    let service = AdminService::new(
+        pool.clone(),
+        Arc::new(KeyVerifier::new(crate::config::SecretString::new("pepper"))),
+        crate::routing::test_routing(),
+        store,
+        std::time::Duration::from_secs(300),
+        false,
+    );
+
+    let page = PageRequest::new(Some(10), None).expect("page");
+    let entries = service
+        .list_data_audit(page, None, Some(&tenant))
+        .await
+        .expect("read audit");
+
+    assert_eq!(entries.items.len(), 1);
+    assert_eq!(entries.items[0].run_id.as_deref(), Some("run-1"));
+    assert_eq!(
+        entries.items[0]
+            .sequence_rule
+            .as_deref(),
+        Some("max_calls")
+    );
+    assert_eq!(
+        entries.items[0].trace_id.as_deref(),
+        Some("4bf92f3577b34da6a3ce929d0e0e4736")
+    );
+    assert_eq!(
+        entries.items[0].span_id.as_deref(),
+        Some("00f067aa0ba902b7")
+    );
+
+    sqlx::query("DELETE FROM data_audit_events WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .ok();
+}
+
+#[tokio::test]
 async fn the_schema_refuses_an_oversized_control_plane_id() {
     let Some(pool) = pg_pool().await else {
         eprintln!("skipping: DATABASE_URL is not set");

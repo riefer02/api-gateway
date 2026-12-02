@@ -140,7 +140,7 @@ impl AdminService {
         let rows = sqlx::query(
             "SELECT id, occurred_at, tenant_id, subject, assistant, auth_method, mcp_method,
                     route_id, tool_name, decision, status, latency_ms, request_id, token_id,
-                    detail
+                    run_id, sequence_rule, trace_id, span_id, detail
              FROM data_audit_events
              WHERE ($1::timestamptz IS NULL OR (occurred_at, id) < ($1, $2))
                AND ($3::timestamptz IS NULL OR occurred_at >= $3)
@@ -208,6 +208,18 @@ impl AdminService {
                             .map_err(AdminError::Store)?,
                         token_id: row
                             .try_get("token_id")
+                            .map_err(AdminError::Store)?,
+                        run_id: row
+                            .try_get("run_id")
+                            .map_err(AdminError::Store)?,
+                        sequence_rule: row
+                            .try_get("sequence_rule")
+                            .map_err(AdminError::Store)?,
+                        trace_id: row
+                            .try_get("trace_id")
+                            .map_err(AdminError::Store)?,
+                        span_id: row
+                            .try_get("span_id")
                             .map_err(AdminError::Store)?,
                         detail: row
                             .try_get("detail")

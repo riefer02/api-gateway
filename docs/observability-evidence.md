@@ -200,11 +200,12 @@ The gateway does not keep a second evidence table. One `data_audit_events` row i
 
 - `id` is the durable event identity, exported as `data-audit-<id>`.
 - The typed columns are the attribution/decision fields.
-- `detail` is the domain detail (`claims`, `run_id`, `sequence_rule`) plus optional
-  `trace_id`/`span_id` and the producer stamps `environment`/`service_version`/
-  `schema_version`. The envelope promotes those to top-level fields and removes the
-  repeated keys; it does not replace the row. An exporter falls back to its own environment/version only for rows
-  written before the stamp existed.
+- `run_id`, `sequence_rule`, `trace_id`, and `span_id` are first-class nullable columns
+  because they are the join/investigation keys. `detail` is the remaining domain detail
+  (`claims`) plus the producer stamps `environment`/`service_version`/`schema_version`.
+  The envelope promotes all of them to top-level fields; it does not replace the row. An
+  exporter falls back to its own environment/version only for rows written before the
+  stamp existed.
 - The export is a read-only projection. The row remains the system of record, and the
   data-plane audit remains bounded/best-effort; the opt-in ledger is the fail-closed path
   for routes that require stronger admission evidence.
@@ -219,9 +220,9 @@ The gateway is the reference producer for `gateway.admission`:
   as one JSON envelope per line. The default `table` format is unchanged.
 - [`deploy/otel-collector.example.yaml`](../deploy/otel-collector.example.yaml) shows
   the collector split: sampled traces, unsampled evidence, and attribute redaction.
-- The gateway puts `trace_id`/`span_id` in an audit row's `detail` when OTel is active,
-  and stamps `environment`/`service_version`/`schema_version` at the sink. The envelope
-  promotes them and removes the repeated keys from `detail`.
+- The gateway writes `run_id`, `sequence_rule`, `trace_id`, and `span_id` as columns, and
+  stamps `environment`/`service_version`/`schema_version` into `detail` at the sink. The
+  envelope exposes all of them at the top level.
 
 The runtime is a separate producer. Its job record persists `parent_request_id`,
 `parent_trace_id`, `parent_span_id`, and `job_id`; its evidence uses the same schema and

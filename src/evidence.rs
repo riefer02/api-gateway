@@ -67,6 +67,10 @@ struct AuditFields<'a> {
     assistant: Option<&'a str>,
     decision: &'a str,
     request_id: Option<&'a str>,
+    run_id: Option<&'a str>,
+    sequence_rule: Option<&'a str>,
+    trace_id: Option<&'a str>,
+    span_id: Option<&'a str>,
     detail: &'a Value,
 }
 
@@ -80,6 +84,10 @@ impl<'a> From<&'a DataAuditEntry> for AuditFields<'a> {
             assistant: entry.assistant.as_deref(),
             decision: &entry.decision,
             request_id: entry.request_id.as_deref(),
+            run_id: entry.run_id.as_deref(),
+            sequence_rule: entry.sequence_rule.as_deref(),
+            trace_id: entry.trace_id.as_deref(),
+            span_id: entry.span_id.as_deref(),
             detail: &entry.detail,
         }
     }
@@ -123,13 +131,13 @@ impl<'a> EvidenceView<'a> {
                 .assistant
                 .map(|sub| Actor { sub, iss: None }),
             request_id: fields.request_id,
-            run_id: detail_str(fields.detail, "run_id"),
+            run_id: fields.run_id,
             job_id: detail_str(fields.detail, "job_id"),
-            trace_id: detail_str(fields.detail, "trace_id"),
-            span_id: detail_str(fields.detail, "span_id"),
+            trace_id: fields.trace_id,
+            span_id: fields.span_id,
             event_type: GATEWAY_EVENT_TYPE,
             decision: fields.decision,
-            rule: detail_str(fields.detail, "sequence_rule"),
+            rule: fields.sequence_rule,
             detail: without_promoted_fields(fields.detail),
         }
     }
@@ -183,12 +191,11 @@ mod tests {
             latency_ms: Some(3),
             request_id: Some("req-1".to_owned()),
             token_id: None,
-            detail: serde_json::json!({
-                "run_id": "run-1",
-                "sequence_rule": "max_calls",
-                "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
-                "span_id": "00f067aa0ba902b7"
-            }),
+            run_id: Some("run-1".to_owned()),
+            sequence_rule: Some("max_calls".to_owned()),
+            trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".to_owned()),
+            span_id: Some("00f067aa0ba902b7".to_owned()),
+            detail: serde_json::json!({}),
         }
     }
 
@@ -221,10 +228,10 @@ mod tests {
     #[test]
     fn producer_metadata_beats_the_exporter_defaults() {
         let mut entry = entry();
+        entry.run_id = Some("run-1".to_owned());
         entry.detail = serde_json::json!({
             "environment": "staging",
-            "service_version": "9.9.9",
-            "run_id": "run-1"
+            "service_version": "9.9.9"
         });
 
         let value = serde_json::to_value(EvidenceView::from_entry(&entry, "development"))
@@ -250,6 +257,10 @@ mod tests {
         entry.subject = None;
         entry.assistant = None;
         entry.request_id = None;
+        entry.run_id = None;
+        entry.sequence_rule = None;
+        entry.trace_id = None;
+        entry.span_id = None;
         entry.detail = serde_json::json!({});
 
         let value =

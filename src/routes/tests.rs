@@ -1932,11 +1932,8 @@ async fn a_route_without_a_sequence_block_is_byte_identical_and_never_touches_po
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].decision, "allow");
     assert_eq!(events[0].tool_name.as_deref(), Some("search"));
-    assert_eq!(
-        events[0].detail,
-        serde_json::json!({"run_id": "run-unchanged"}),
-        "no sequence block must not add a ledger rule or any other audit field"
-    );
+    assert_eq!(events[0].run_id.as_deref(), Some("run-unchanged"));
+    assert_eq!(events[0].detail, serde_json::json!({}));
 }
 
 #[tokio::test]
@@ -2061,7 +2058,10 @@ async fn a_ledger_write_failure_denies_the_call_before_dispatch() {
     let events = recorder.events();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].decision, "deny");
-    assert_eq!(events[0].detail["sequence_rule"], "ledger_write_failed");
+    assert_eq!(
+        events[0].sequence_rule.as_deref(),
+        Some("ledger_write_failed")
+    );
 }
 
 #[tokio::test]
@@ -2162,7 +2162,7 @@ async fn a_sequence_denial_writes_a_ledger_row_and_never_reaches_the_upstream() 
     let events = recorder.events();
     let denied = events.last().expect("denial audited");
     assert_eq!(denied.decision, "deny");
-    assert_eq!(denied.detail["sequence_rule"], "max_calls");
+    assert_eq!(denied.sequence_rule.as_deref(), Some("max_calls"));
 
     crate::ledger::delete_run_for_test(&pool, "tenant-in-memory", &run_id).await;
 }
@@ -2340,7 +2340,7 @@ async fn a_partially_denied_batch_forwards_only_the_allowed_calls() {
     let events = recorder.events();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].decision, "deny");
-    assert_eq!(events[0].detail["sequence_rule"], "max_calls");
+    assert_eq!(events[0].sequence_rule.as_deref(), Some("max_calls"));
 
     crate::ledger::delete_run_for_test(&pool, "tenant-in-memory", &run_id).await;
 }

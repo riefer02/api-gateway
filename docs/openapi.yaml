@@ -1067,12 +1067,26 @@ components:
           type: [string, "null"]
         token_id:
           type: [string, "null"]
+        run_id:
+          type: [string, "null"]
+          maxLength: 128
+          description: Caller-supplied `X-Run-Id`, when the route used it.
+        sequence_rule:
+          type: [string, "null"]
+          maxLength: 128
+          description: First sequence rule that denied a call in this request.
+        trace_id:
+          type: [string, "null"]
+          pattern: "^[0-9a-f]{32}$"
+        span_id:
+          type: [string, "null"]
+          pattern: "^[0-9a-f]{16}$"
         detail:
           type: object
           description: |
-            Configured token claims (`AUDIT_CLAIMS`), the caller's `X-Run-Id`, and
-            evidence metadata (trace/span, environment, service version). Identifiers
-            only, never payloads.
+            Configured token claims (`AUDIT_CLAIMS`) and producer metadata
+            (environment, service version, schema version). Identifiers only,
+            never payloads.
           additionalProperties: true
     AuditList:
       type: object

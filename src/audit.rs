@@ -33,10 +33,13 @@ pub(crate) struct DataAuditEvent {
     pub(crate) latency_ms: u64,
     pub(crate) request_id: Option<String>,
     pub(crate) token_id: Option<String>,
-    /// Identifiers only: configured token claims, the caller's run id, the
-    /// trace/span ids when OTel is active, and the producer metadata stamped
-    /// by the sink. The evidence envelope projects them without adding another
-    /// event type.
+    /// Correlation and policy keys promoted from the free-form detail.
+    pub(crate) run_id: Option<String>,
+    pub(crate) sequence_rule: Option<String>,
+    pub(crate) trace_id: Option<String>,
+    pub(crate) span_id: Option<String>,
+    /// Identifiers only: configured token claims and the producer metadata
+    /// stamped by the sink. The promoted run/trace/rule fields are columns.
     pub(crate) detail: serde_json::Value,
 }
 
@@ -67,8 +70,12 @@ pub(crate) struct DataAuditEntry {
     pub(crate) latency_ms: Option<u32>,
     pub(crate) request_id: Option<String>,
     pub(crate) token_id: Option<String>,
-    /// Configured claims, the caller's run id, and the evidence metadata.
-    /// Identifiers only; this is what makes a claim worth recording.
+    pub(crate) run_id: Option<String>,
+    pub(crate) sequence_rule: Option<String>,
+    pub(crate) trace_id: Option<String>,
+    pub(crate) span_id: Option<String>,
+    /// Configured claims and the producer metadata. Promoted fields are
+    /// columns; identifiers only.
     pub(crate) detail: serde_json::Value,
 }
 
@@ -146,8 +153,8 @@ impl AuditDraft {
         self.sequence_rule = Some(rule.to_owned());
     }
 
-    /// The `detail` value as it will be written. Exposed so the ledger can
-    /// carry the same identifiers without duplicating the assembly.
+    /// The remaining free-form detail: configured claims only. Run, rule,
+    /// and trace ids are typed fields on the event and the ledger row.
     pub(crate) fn detail(&self) -> serde_json::Value {
         let mut detail = serde_json::Map::new();
 
@@ -155,20 +162,6 @@ impl AuditDraft {
             detail.insert(
                 "claims".to_owned(),
                 serde_json::to_value(&self.asserted).unwrap_or_default(),
-            );
-        }
-
-        if let Some(run_id) = &self.run_id {
-            detail.insert(
-                "run_id".to_owned(),
-                serde_json::Value::String(run_id.clone()),
-            );
-        }
-
-        if let Some(rule) = &self.sequence_rule {
-            detail.insert(
-                "sequence_rule".to_owned(),
-                serde_json::Value::String(rule.clone()),
             );
         }
 
@@ -188,11 +181,16 @@ impl AuditDraft {
             .decision
             .unwrap_or(if status < 400 { "allow" } else { "deny" });
 
-        if let Some(object) = detail.as_object_mut()
-            && let (Some(trace_id), Some(span_id)) = current_trace()
-        {
-            object.insert("trace_id".to_owned(), serde_json::json!(trace_id));
-            object.insert("span_id".to_owned(), serde_json::json!(span_id));
+        let run_id = self.run_id.clone();
+        let sequence_rule = self.sequence_rule.clone();
+        let (trace_id, span_id) = current_trace();
+
+        // The promoted fields are columns; keep `detail` for the remaining
+        // dynamic identifiers only.
+        if let Some(object) = detail.as_object_mut() {
+            for key in ["run_id", "sequence_rule", "trace_id", "span_id"] {
+                object.remove(key);
+            }
         }
 
         Some(DataAuditEvent {
@@ -209,6 +207,10 @@ impl AuditDraft {
             latency_ms: u64::try_from(latency.as_millis()).unwrap_or(u64::MAX),
             request_id: crate::request_context::current(),
             token_id: self.token_id,
+            run_id,
+            sequence_rule,
+            trace_id,
+            span_id,
             detail,
         })
     }
@@ -472,7 +474,8 @@ async fn insert(pool: &PgPool, events: &[DataAuditEvent]) -> Result<(), sqlx::Er
     let mut query = QueryBuilder::new(
         "INSERT INTO data_audit_events
          (occurred_at, tenant_id, subject, assistant, auth_method, mcp_method, route_id,
-          tool_name, decision, status, latency_ms, request_id, token_id, detail)
+          tool_name, decision, status, latency_ms, request_id, token_id, run_id,
+          sequence_rule, trace_id, span_id, detail)
          ",
     );
 
@@ -490,6 +493,10 @@ async fn insert(pool: &PgPool, events: &[DataAuditEvent]) -> Result<(), sqlx::Er
             .push_bind(i32::try_from(event.latency_ms).unwrap_or(i32::MAX))
             .push_bind(&event.request_id)
             .push_bind(&event.token_id)
+            .push_bind(&event.run_id)
+            .push_bind(&event.sequence_rule)
+            .push_bind(&event.trace_id)
+            .push_bind(&event.span_id)
             .push_bind(sqlx::types::Json(&event.detail));
     });
 
@@ -607,9 +614,9 @@ mod tests {
         let tenant = crate::testing::unique("data-audit");
         let mut event = event();
         event.tenant_id = tenant.clone();
+        event.run_id = Some("run-1".to_owned());
         event.detail = serde_json::json!({
-            "claims": {"project_id": "proj-42"},
-            "run_id": "run-1"
+            "claims": {"project_id": "proj-42"}
         });
 
         insert(&pool, &[event.clone()])
@@ -627,8 +634,9 @@ mod tests {
 
         // The detail is the whole point of the claims and run id: read it back
         // through the same path an operator uses, not out of the insert.
-        let stored: (String, String, serde_json::Value) = sqlx::query_as(
-            "SELECT decision, auth_method, detail FROM data_audit_events WHERE tenant_id = $1",
+        let stored: (String, String, serde_json::Value, Option<String>) = sqlx::query_as(
+            "SELECT decision, auth_method, detail, run_id
+             FROM data_audit_events WHERE tenant_id = $1",
         )
         .bind(&tenant)
         .fetch_one(&pool)
@@ -638,7 +646,8 @@ mod tests {
         assert_eq!(stored.0, "allow");
         assert_eq!(stored.1, "oauth");
         assert_eq!(stored.2["claims"]["project_id"], "proj-42");
-        assert_eq!(stored.2["run_id"], "run-1");
+        assert_eq!(stored.3.as_deref(), Some("run-1"));
+        assert!(stored.2.get("run_id").is_none());
 
         sqlx::query("DELETE FROM data_audit_events WHERE tenant_id = $1")
             .bind(&tenant)
@@ -667,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn the_detail_carries_claims_and_the_run_id() {
+    fn the_detail_carries_claims_and_the_run_id_is_promoted() {
         let mut draft = AuditDraft::default();
         draft.identity("acme", Some("user-1"), Some("client"), "oauth", None);
         draft.route("api");
@@ -682,11 +691,12 @@ mod tests {
             .expect("event");
 
         assert_eq!(event.detail["claims"]["project_id"], "proj-42");
-        assert_eq!(event.detail["run_id"], "run-1");
+        assert_eq!(event.run_id.as_deref(), Some("run-1"));
+        assert!(event.detail.get("run_id").is_none());
     }
 
     #[test]
-    fn a_sequence_rule_joins_the_detail_for_an_opted_in_route() {
+    fn a_sequence_rule_is_promoted_for_an_opted_in_route() {
         let mut draft = AuditDraft::default();
         draft.identity("acme", None, None, "api_key", None);
         draft.route("mcp");
@@ -699,8 +709,8 @@ mod tests {
             .finish(200, Duration::from_millis(5))
             .expect("event");
 
-        assert_eq!(event.detail["run_id"], "run-1");
-        assert_eq!(event.detail["sequence_rule"], "max_calls");
+        assert_eq!(event.run_id.as_deref(), Some("run-1"));
+        assert_eq!(event.sequence_rule.as_deref(), Some("max_calls"));
     }
 
     #[test]
@@ -799,6 +809,10 @@ mod tests {
             latency_ms: 1,
             request_id: None,
             token_id: None,
+            run_id: None,
+            sequence_rule: None,
+            trace_id: None,
+            span_id: None,
             detail: serde_json::json!({}),
         }
     }

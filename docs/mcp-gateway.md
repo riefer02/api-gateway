@@ -112,7 +112,7 @@ The gateway validates tokens and enforces policy; it never issues tokens.
 | Tenant-bound routes | `src/routing.rs`, migration | `routes.tenant_id`; a tenant route is invisible to other tenants and no shorter prefix is used as a fallback. |
 | Tool policy | `src/mcp/`, `routes.tool_policy` | Role → tools; `*` role/tool supported. `tools/call` denied as a JSON-RPC error; `tools/list` responses are filtered (`server/discover` carries no catalogue and passes through); policy mode requests JSON and an unparseable or non-JSON response fails closed rather than streaming unfiltered. API keys act as the `service` role. Batch requests are enforced on every call; the audit row records the first method/tool. A filtered catalogue removes entries and sets `cacheScope`/drops `ttlMs`; each retained tool object and each forwarded batch message is passed through as raw JSON, so schema numbers are not re-encoded. Other MCP methods (`resources/read`, `prompts/get`, and similar) are not covered by the tool allow-list; the upstream must authorize them. |
 | Upstream token exchange | `src/auth/exchange.rs` | RFC 8693, per-`(subject, audience, scope)` cache, short TTL, `basic` or `client_secret_post`, no inbound-token passthrough. |
-| Per-call audit | `src/audit.rs`, `data_audit_events` | Tenant, subject, assistant, method, tool, decision, status, latency, request id, token id, and a bounded `detail` holding configured token claims, the caller's run id, the sequence rule, and stream completion flags. Recorded when the response body completes, so a stream error is a `deny` with `stream_error`. A long-lived SSE row is emitted at disconnect and `latency_ms` is the stream lifetime; `incomplete` means the body was not fully delivered. Bounded queue, drop metric, batched insert, retention. |
+| Per-call audit | `src/audit.rs`, `data_audit_events` | Tenant, subject, assistant, method, tool, decision, status, latency, request id, token id, caller run id, sequence rule, and trace/span ids as typed columns. A bounded `detail` holds configured token claims, producer metadata, and stream completion flags. Recorded when the response body completes, so a stream error is a `deny` with `stream_error`. A long-lived SSE row is emitted at disconnect and `latency_ms` is the stream lifetime; `incomplete` means the body was not fully delivered. Bounded queue, drop metric, batched insert, retention. |
 | Per-run call ledger | `src/ledger.rs`, `call_ledger` | Opt-in with a `sequence` policy and `X-Run-Id`. Synchronous, gap-free `seq` per `(tenant_id, run_id)`, per-run SHA-256 chain, integer units/cost, whole-run retention. A ledger write failure denies the call. `admin ledger verify` walks one run or a tenant. |
 | Per-route timing | `routing.rs`, migration | `request_timeout_ms`, `max_response_bytes` (`0` = unlimited); streamed bodies have an idle timeout; global values are defaults and `MAX_REQUEST_TIMEOUT_SECS` is the hard cap. |
 | CORS and Origin validation | `src/app.rs` | Exact origins only, when configured; preflight before auth; a present unlisted `Origin` is refused; upstream `Access-Control-*` headers are stripped. Add vendor origins if the assistant sends one. Browser clients that use tools annotated with `x-mcp-header` need their `Mcp-Param-*` request headers added by the edge/proxy; the gateway's CORS header list is fixed to the standard MCP headers today. ChatGPT/Claude server-side calls do not. |
@@ -175,7 +175,11 @@ CREATE TABLE data_audit_events (
     latency_ms INTEGER,
     request_id TEXT,
     token_id TEXT,
-    detail JSONB NOT NULL DEFAULT '{}' -- claims, run id, sequence rule, stream flags
+    run_id TEXT,
+    sequence_rule TEXT,
+    trace_id TEXT,
+    span_id TEXT,
+    detail JSONB NOT NULL DEFAULT '{}' -- claims, producer metadata, stream flags
 );
 ```
 
@@ -220,7 +224,7 @@ CREATE TABLE call_ledger (
 `seq` is gap-free inside a run. `chain_hash = sha256(prev_hash ||
 canonical_encoding(row))`, and the first row links to a 32-byte zero genesis.
 Retention deletes whole runs, so a retained chain always starts at `seq = 1`.
-The audit's `detail.run_id` and the ledger's `run_id` are the same caller value,
+The audit's `run_id` column and the ledger's `run_id` are the same caller value,
 namespaced by the authenticated tenant.
 
 A sequence policy is optional and independent of the tool allow-list:

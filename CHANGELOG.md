@@ -38,6 +38,10 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- **The hot data-audit fields are first-class columns.** `run_id`, `sequence_rule`,
+  `trace_id`, and `span_id` moved out of the `detail` JSONB into nullable columns with
+  checks and partial indexes. Existing rows are backfilled from `detail` in the same
+  migration; the evidence envelope is unchanged and still exposes them at the top level.
 - **Control-plane strings and arrays are bounded before compilation.** Route prefixes,
   rewrites, methods, scopes, upstream base URLs, exchange scopes, audiences, and entity
   ids have shared limits in the admin write path and the compiler, with matching

@@ -1168,7 +1168,11 @@ struct DataAuditView {
     latency_ms: Option<u32>,
     request_id: Option<String>,
     token_id: Option<String>,
-    /// Configured claims, the caller's run id, and evidence metadata.
+    run_id: Option<String>,
+    sequence_rule: Option<String>,
+    trace_id: Option<String>,
+    span_id: Option<String>,
+    /// Configured claims and producer metadata. Promoted fields are columns.
     /// Identifiers only.
     detail: serde_json::Value,
 }
@@ -1214,6 +1218,10 @@ async fn list_data_audit(
                 latency_ms: entry.latency_ms,
                 request_id: entry.request_id,
                 token_id: entry.token_id,
+                run_id: entry.run_id,
+                sequence_rule: entry.sequence_rule,
+                trace_id: entry.trace_id,
+                span_id: entry.span_id,
                 detail: entry.detail,
             })
             .collect(),
