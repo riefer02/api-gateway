@@ -34,7 +34,7 @@ required fields against the checked-in JSON Schema. Adapters depend inward.
 ```bash
 just db-up            # gateway Postgres from compose.yml
 just db-up-runtime    # creates the separate api_runtime database
-export DATABASE_URL=postgres://api_gateway:...@127.0.0.1:5432/api_runtime
+export RUNTIME_DATABASE_URL=postgres://api_gateway:...@127.0.0.1:5432/api_runtime
 export RUNTIME_AUDIENCE=runtime
 cd runtime && cargo run
 ```
@@ -46,7 +46,7 @@ this database.
 
 | Variable | Default | Notes |
 |---|---|---|
-| `DATABASE_URL` | required | The runtime database; must be `postgres://` or `postgresql://` |
+| `RUNTIME_DATABASE_URL` | required | The runtime database; must be `postgres://` or `postgresql://`. There is no fallback to the gateway's `DATABASE_URL`. |
 | `RUNTIME_BIND` | `127.0.0.1:8081` | HTTP listener |
 | `RUNTIME_AUDIENCE` | required | Reserved for the JWKS validator |
 | `RUNTIME_WORKER_ID` | `runtime-<pid>` | Lease owner shown in the database |

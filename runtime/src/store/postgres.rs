@@ -1,19 +1,17 @@
 //! The Postgres job store. One owner for the `jobs` table; no other module
 //! queries it.
 
-use std::time::Duration;
-
 use async_trait::async_trait;
 use sqlx::{PgPool, Row, postgres::PgRow, types::Json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{JobStore, StoreError};
+use super::{Claim, JobStore, StoreError};
 use crate::domain::{Actor, Job, JobError, JobState, NewJob, Progress, Transition};
 
 const COLUMNS: &str = "id, tenant_id, job_type, state, customer_id, subject, actor, \
      parent_request_id, input, outcome, error_code, error_message, progress, \
-     created_at, updated_at, attempts";
+     created_at, updated_at, attempts, lease_id";
 
 #[derive(Clone)]
 pub struct PgJobStore {
@@ -125,37 +123,48 @@ impl JobStore for PgJobStore {
     }
 
     async fn cancel(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError> {
-        let job = self.get(tenant_id, id).await?;
-        if job.state.is_terminal() {
-            return Ok(job);
+        // One statement: a claim that races with the cancel either wins the
+        // state transition or is cancelled, never a spurious 409.
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE jobs
+             SET state = 'cancelled', claimed_by = NULL, lease_expires_at = NULL,
+                 updated_at = now()
+             WHERE tenant_id = $1 AND id = $2 AND state IN ('queued', 'running')
+             RETURNING {COLUMNS}"
+        )))
+        .bind(tenant_id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if let Some(row) = row {
+            return Ok(row_to_job(&row)?);
         }
 
-        self.transition(
-            tenant_id,
-            id,
-            Transition {
-                state: JobState::Cancelled,
-                outcome: None,
-                error: None,
-                progress: None,
-            },
-        )
-        .await
+        let job = self.get(tenant_id, id).await?;
+        if job.state.is_terminal() {
+            Ok(job)
+        } else {
+            Err(StoreError::Conflict {
+                from: job.state,
+                to: JobState::Cancelled,
+            })
+        }
     }
 
     async fn claim_next(
         &self,
         worker_id: &str,
-        lease: Duration,
+        lease_expires_at: OffsetDateTime,
     ) -> Result<Option<Job>, StoreError> {
         // One statement, so the row is selected and moved under the same lock.
         // `SKIP LOCKED` lets replicas claim different jobs instead of queueing.
-        let lease_ms = i64::try_from(lease.as_millis()).unwrap_or(i64::MAX);
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE jobs
              SET state = 'running', claimed_by = $1,
                  attempts = attempts + 1,
-                 lease_expires_at = now() + ($2::bigint * interval '1 millisecond'),
+                 lease_id = lease_id + 1,
+                 lease_expires_at = $2,
                  updated_at = now()
              WHERE id = (
                  SELECT id FROM jobs
@@ -167,7 +176,7 @@ impl JobStore for PgJobStore {
              RETURNING {COLUMNS}"
         )))
         .bind(worker_id)
-        .bind(lease_ms)
+        .bind(lease_expires_at)
         .fetch_optional(&self.pool)
         .await?;
 
@@ -199,6 +208,43 @@ impl JobStore for PgJobStore {
         id: Uuid,
         next: Transition,
     ) -> Result<Job, StoreError> {
+        self.transition_inner(tenant_id, id, next, None)
+            .await
+    }
+
+    async fn transition_claimed(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        next: Transition,
+        claim: &Claim,
+    ) -> Result<Job, StoreError> {
+        self.transition_inner(tenant_id, id, next, Some(claim))
+            .await
+    }
+
+    async fn prune_terminal(&self, before: OffsetDateTime) -> Result<u64, StoreError> {
+        let result = sqlx::query(
+            "DELETE FROM jobs
+             WHERE state IN ('succeeded', 'failed', 'cancelled', 'expired')
+               AND updated_at < $1",
+        )
+        .bind(before)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected())
+    }
+}
+
+impl PgJobStore {
+    async fn transition_inner(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        next: Transition,
+        claim: Option<&Claim>,
+    ) -> Result<Job, StoreError> {
         let current = self.get(tenant_id, id).await?;
         let Transition {
             state,
@@ -221,12 +267,20 @@ impl JobStore for PgJobStore {
             .as_ref()
             .map(|error| error.message.as_str());
         let progress = progress.map(Json);
+        let worker_id = claim.map(|claim| claim.worker_id.as_str());
+        let lease_id = claim
+            .map(|claim| claim.lease_id)
+            .unwrap_or(0);
 
-        // The `AND state = $8` is a compare-and-swap. A concurrent writer that
-        // already moved the job loses rather than overwriting it.
+        // `state = $8` is the transition CAS; `$9`/`$10` fence the writer to
+        // the claim it still owns. A stale worker gets `LeaseLost`, not a
+        // conflict it might retry.
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE jobs
-             SET state = $3, outcome = $4, error_code = $5, error_message = $6,
+             SET state = $3,
+                 outcome = COALESCE($4, outcome),
+                 error_code = COALESCE($5, error_code),
+                 error_message = COALESCE($6, error_message),
                  progress = COALESCE($7, progress),
                  claimed_by = CASE
                      WHEN $3 IN ('succeeded', 'failed', 'cancelled', 'expired', 'queued')
@@ -238,6 +292,7 @@ impl JobStore for PgJobStore {
                  END,
                  updated_at = now()
              WHERE tenant_id = $1 AND id = $2 AND state = $8
+               AND ($9::text IS NULL OR (claimed_by = $9 AND lease_id = $10))
              RETURNING {COLUMNS}"
         )))
         .bind(tenant_id)
@@ -248,11 +303,14 @@ impl JobStore for PgJobStore {
         .bind(error_message)
         .bind(progress)
         .bind(current.state.as_str())
+        .bind(worker_id)
+        .bind(lease_id)
         .fetch_optional(&self.pool)
         .await?;
 
         match row {
             Some(row) => Ok(row_to_job(&row)?),
+            None if claim.is_some() => Err(StoreError::LeaseLost),
             None => {
                 // Distinguish a lost race from a vanished job. Re-reading is
                 // cheaper than guessing, and the caller sees a conflict.
@@ -263,19 +321,6 @@ impl JobStore for PgJobStore {
                 })
             }
         }
-    }
-
-    async fn prune_terminal(&self, before: OffsetDateTime) -> Result<u64, StoreError> {
-        let result = sqlx::query(
-            "DELETE FROM jobs
-             WHERE state IN ('succeeded', 'failed', 'cancelled', 'expired')
-               AND updated_at < $1",
-        )
-        .bind(before)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(result.rows_affected())
     }
 }
 
@@ -321,6 +366,7 @@ fn row_to_job(row: &PgRow) -> Result<Job, sqlx::Error> {
         },
         input,
         attempts: u32::try_from(row.try_get::<i32, _>("attempts")?).unwrap_or(0),
+        lease_id: row.try_get::<i64, _>("lease_id")?,
     })
 }
 
@@ -407,7 +453,10 @@ mod tests {
         // The state machine only allows `running -> succeeded`. A test that
         // skipped the claim hid an illegal transition until the DB path ran.
         let claimed = store
-            .claim_next("test-worker", Duration::from_secs(30))
+            .claim_next(
+                "test-worker",
+                OffsetDateTime::now_utc() + time::Duration::seconds(30),
+            )
             .await
             .expect("claim")
             .expect("queued job");
@@ -553,25 +602,117 @@ mod tests {
             .expect("create");
 
         let claimed = store
-            .claim_next("worker-1", Duration::from_millis(1))
+            .claim_next(
+                "worker-1",
+                OffsetDateTime::now_utc() - time::Duration::seconds(1),
+            )
             .await
             .expect("claim")
             .expect("queued job");
         assert_eq!(claimed.id, job.id);
 
         let requeued = store
-            .requeue_expired(OffsetDateTime::now_utc() + time::Duration::seconds(1))
+            .requeue_expired(OffsetDateTime::now_utc())
             .await
             .expect("requeue");
         assert_eq!(requeued, 1);
 
         let reclaimed = store
-            .claim_next("worker-2", Duration::from_secs(30))
+            .claim_next(
+                "worker-2",
+                OffsetDateTime::now_utc() + time::Duration::seconds(30),
+            )
             .await
             .expect("claim")
             .expect("queued job");
         assert_eq!(reclaimed.id, job.id);
         assert_eq!(reclaimed.attempts, 2);
+
+        sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+            .bind(&tenant)
+            .execute(&pool)
+            .await
+            .ok();
+    }
+
+    #[tokio::test]
+    async fn a_stale_lease_cannot_write_the_terminal_state() {
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
+            return;
+        };
+
+        let store = PgJobStore::new(pool.clone());
+        let tenant = format!("runtime-fence-{}", Uuid::new_v4());
+        let job = store
+            .create(new_job(&tenant))
+            .await
+            .expect("create");
+
+        let stale = store
+            .claim_next(
+                "worker-a",
+                OffsetDateTime::now_utc() - time::Duration::seconds(1),
+            )
+            .await
+            .expect("claim")
+            .expect("queued job");
+        assert_eq!(
+            store
+                .requeue_expired(OffsetDateTime::now_utc())
+                .await
+                .expect("requeue"),
+            1
+        );
+
+        let live = store
+            .claim_next(
+                "worker-b",
+                OffsetDateTime::now_utc() + time::Duration::seconds(30),
+            )
+            .await
+            .expect("claim")
+            .expect("queued job");
+        assert_eq!(live.lease_id, stale.lease_id + 1);
+
+        let rejected = store
+            .transition_claimed(
+                &tenant,
+                job.id,
+                Transition {
+                    state: JobState::Succeeded,
+                    outcome: Some("stale".to_owned()),
+                    error: None,
+                    progress: None,
+                },
+                &Claim {
+                    worker_id: "worker-a".to_owned(),
+                    lease_id: stale.lease_id,
+                },
+            )
+            .await;
+        assert!(matches!(rejected, Err(StoreError::LeaseLost)));
+
+        let finished = store
+            .transition_claimed(
+                &tenant,
+                job.id,
+                Transition {
+                    state: JobState::Succeeded,
+                    outcome: Some("live".to_owned()),
+                    error: None,
+                    progress: None,
+                },
+                &Claim {
+                    worker_id: "worker-b".to_owned(),
+                    lease_id: live.lease_id,
+                },
+            )
+            .await
+            .expect("live transition");
+        assert_eq!(finished.state, JobState::Succeeded);
+        assert_eq!(finished.outcome.as_deref(), Some("live"));
 
         sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
             .bind(&tenant)

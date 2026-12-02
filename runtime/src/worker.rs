@@ -8,7 +8,7 @@ use crate::{
     domain::{Job, JobError, JobState, Transition},
     engine::Engine,
     evidence::EvidenceSink,
-    store::{JobStore, StoreError},
+    store::{Claim, JobStore, StoreError},
 };
 
 #[derive(Clone, Debug)]
@@ -30,11 +30,18 @@ pub async fn process_one(
     evidence: &dyn EvidenceSink,
     config: &WorkerConfig,
 ) -> Result<bool, StoreError> {
+    let lease_expires_at = time::OffsetDateTime::now_utc()
+        + time::Duration::seconds(i64::try_from(config.lease.as_secs()).unwrap_or(i64::MAX));
     let Some(job) = store
-        .claim_next(&config.id, config.lease)
+        .claim_next(&config.id, lease_expires_at)
         .await?
     else {
         return Ok(false);
+    };
+
+    let claim = Claim {
+        worker_id: config.id.clone(),
+        lease_id: job.lease_id,
     };
 
     if job.attempts > config.max_attempts {
@@ -43,6 +50,7 @@ pub async fn process_one(
             evidence,
             config,
             &job,
+            &claim,
             Transition {
                 state: JobState::Failed,
                 outcome: None,
@@ -76,6 +84,7 @@ pub async fn process_one(
                 evidence,
                 config,
                 &job,
+                &claim,
                 Transition {
                     state: JobState::Succeeded,
                     outcome: Some(outcome),
@@ -92,6 +101,7 @@ pub async fn process_one(
                 evidence,
                 config,
                 &job,
+                &claim,
                 Transition {
                     state: JobState::Failed,
                     outcome: None,
@@ -111,6 +121,7 @@ pub async fn process_one(
                 evidence,
                 config,
                 &job,
+                &claim,
                 Transition {
                     state: JobState::Failed,
                     outcome: None,
@@ -134,11 +145,12 @@ async fn finish(
     evidence: &dyn EvidenceSink,
     config: &WorkerConfig,
     job: &Job,
+    claim: &Claim,
     transition: Transition,
     outcome: &str,
 ) -> Result<(), StoreError> {
     let finished = store
-        .transition(&job.tenant_id, job.id, transition)
+        .transition_claimed(&job.tenant_id, job.id, clip_transition(transition), claim)
         .await?;
 
     evidence.emit(&JobEvidence::for_job(
@@ -151,8 +163,23 @@ async fn finish(
     Ok(())
 }
 
-/// Runs until the process is stopped. A failed iteration is logged and the
-/// loop continues; a poisoned queue must not kill the worker.
+/// The database checks constrain these fields. Clipping here keeps arbitrary
+/// connector text from turning a terminal write into a retry loop.
+fn clip_transition(mut transition: Transition) -> Transition {
+    if let Some(outcome) = &transition.outcome {
+        transition.outcome = Some(clip(outcome, 128));
+    }
+    if let Some(error) = &mut transition.error {
+        error.code = clip(&error.code, 128);
+        error.message = clip(&error.message, 1024);
+    }
+    transition
+}
+
+fn clip(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
 /// Jitter the idle sleep so a fleet of workers does not poll in lockstep.
 fn idle_sleep(idle: Duration) -> Duration {
     if idle.is_zero() {
@@ -191,6 +218,28 @@ pub async fn run_retention(store: Arc<dyn JobStore>, retention: Duration, interv
     }
 }
 
+/// Returns abandoned leases to the queue on a timer, independent of whether
+/// this process ever sees an empty queue.
+pub async fn run_lease_sweep(store: Arc<dyn JobStore>, interval: Duration) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        ticker.tick().await;
+
+        match store
+            .requeue_expired(time::OffsetDateTime::now_utc())
+            .await
+        {
+            Ok(0) => {}
+            Ok(requeued) => tracing::warn!(requeued, "requeued jobs with expired leases"),
+            Err(error) => tracing::warn!(%error, "lease sweep failed"),
+        }
+    }
+}
+
+/// Runs until the process is stopped. A failed iteration is logged and the
+/// loop continues; a poisoned queue must not kill the worker.
 pub async fn run_forever(
     store: Arc<dyn JobStore>,
     engine: Arc<Engine>,
@@ -208,19 +257,7 @@ pub async fn run_forever(
         .await
         {
             Ok(true) => {}
-            Ok(false) => {
-                match store
-                    .requeue_expired(time::OffsetDateTime::now_utc())
-                    .await
-                {
-                    Ok(0) => {}
-                    Ok(requeued) => {
-                        tracing::warn!(requeued, "requeued jobs with expired leases");
-                    }
-                    Err(error) => tracing::warn!(%error, "lease sweep failed"),
-                }
-                tokio::time::sleep(idle_sleep(idle)).await;
-            }
+            Ok(false) => tokio::time::sleep(idle_sleep(idle)).await,
             Err(error) => {
                 tracing::warn!(%error, "worker iteration failed");
                 tokio::time::sleep(idle_sleep(idle)).await;
@@ -354,12 +391,15 @@ mod tests {
         // Two abandoned attempts: claim and requeue each time.
         for _ in 0..2 {
             store
-                .claim_next("dead-worker", Duration::from_millis(1))
+                .claim_next(
+                    "dead-worker",
+                    time::OffsetDateTime::now_utc() - time::Duration::seconds(1),
+                )
                 .await
                 .expect("claim")
                 .expect("job");
             store
-                .requeue_expired(time::OffsetDateTime::now_utc() + time::Duration::seconds(1))
+                .requeue_expired(time::OffsetDateTime::now_utc())
                 .await
                 .expect("requeue");
         }

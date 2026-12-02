@@ -57,9 +57,12 @@ impl Config {
     }
 
     pub fn from_source(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        let database_url = required(&get, "DATABASE_URL")?;
+        // Never fall back to the gateway's `DATABASE_URL`: a runtime boot with
+        // the wrong URL would apply `runtime/migrations` to the gateway
+        // database. A missing runtime URL is a configuration error.
+        let database_url = required(&get, "RUNTIME_DATABASE_URL")?;
         if !database_url.starts_with("postgres://") && !database_url.starts_with("postgresql://") {
-            return Err(ConfigError::Invalid("DATABASE_URL"));
+            return Err(ConfigError::Invalid("RUNTIME_DATABASE_URL"));
         }
 
         let bind = get("RUNTIME_BIND")
@@ -202,7 +205,10 @@ mod tests {
 
     fn base() -> Vec<(&'static str, &'static str)> {
         vec![
-            ("DATABASE_URL", "postgres://user:pass@localhost/runtime"),
+            (
+                "RUNTIME_DATABASE_URL",
+                "postgres://user:pass@localhost/runtime",
+            ),
             ("RUNTIME_AUDIENCE", "runtime"),
         ]
     }
@@ -227,15 +233,15 @@ mod tests {
     fn the_database_url_is_required_and_must_be_postgres() {
         assert_eq!(
             Config::from_source(source(&[("RUNTIME_AUDIENCE", "runtime")])).unwrap_err(),
-            ConfigError::Missing("DATABASE_URL")
+            ConfigError::Missing("RUNTIME_DATABASE_URL")
         );
         assert_eq!(
             Config::from_source(source(&[
-                ("DATABASE_URL", "mysql://localhost/runtime"),
+                ("RUNTIME_DATABASE_URL", "mysql://localhost/runtime"),
                 ("RUNTIME_AUDIENCE", "runtime"),
             ]))
             .unwrap_err(),
-            ConfigError::Invalid("DATABASE_URL")
+            ConfigError::Invalid("RUNTIME_DATABASE_URL")
         );
     }
 

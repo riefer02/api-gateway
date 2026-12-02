@@ -84,6 +84,7 @@ mod tests {
             error: None,
             input: serde_json::json!({"secret": "not evidence"}),
             attempts: 0,
+            lease_id: 0,
         }
     }
 

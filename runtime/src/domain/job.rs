@@ -128,6 +128,9 @@ pub struct Job {
     /// Claims so far. Internal: never part of the API response.
     #[serde(skip)]
     pub attempts: u32,
+    /// Fencing token for the current claim. Internal.
+    #[serde(skip)]
+    pub lease_id: i64,
 }
 
 /// A caller-chosen replay key and the hash of the admission request it binds.

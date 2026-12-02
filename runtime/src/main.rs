@@ -69,6 +69,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
 
+    tokio::spawn(worker::run_lease_sweep(
+        Arc::clone(&jobs),
+        std::time::Duration::from_secs(30),
+    ));
+
     if !config.job_retention.is_zero() {
         tokio::spawn(worker::run_retention(
             Arc::clone(&jobs),

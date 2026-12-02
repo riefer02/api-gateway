@@ -159,6 +159,7 @@ mod tests {
             error: None,
             input: serde_json::json!({"secret_marker": "do-not-export"}),
             attempts: 1,
+            lease_id: 1,
         }
     }
 

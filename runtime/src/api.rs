@@ -229,6 +229,7 @@ impl From<StoreError> for ApiError {
             StoreError::IdempotencyConflict => {
                 Self::conflict("idempotency key was reused with a different request")
             }
+            StoreError::LeaseLost => Self::conflict("the job is owned by another worker"),
             StoreError::Store(_) | StoreError::Json(_) => Self::unavailable(),
         }
     }
