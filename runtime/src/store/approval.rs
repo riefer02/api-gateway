@@ -26,8 +26,6 @@ pub enum ApprovalStoreError {
     Approval(#[from] ApprovalError),
     #[error("approval store unavailable")]
     Store(#[from] sqlx::Error),
-    #[error("approval conflict: {0}")]
-    Conflict(&'static str),
     #[error("stored approval is inconsistent: {0}")]
     Corrupt(&'static str),
 }
@@ -273,7 +271,6 @@ fn consumption_from_row(
         action_id: computed,
         attempt: row.try_get::<i32, _>("attempt")? as u32,
         consumed_at: row.try_get("consumed_at")?,
-        outcome: row.try_get("outcome")?,
     })
 }
 
@@ -312,7 +309,7 @@ async fn record_for(
     let decision = sqlx::query(
         "SELECT id, approval_id, approver_sub, approver_iss, decision, reason,
                 decided_at, decision_hash
-         FROM approval_decisions WHERE approval_id = $1 AND kind = 'decision'",
+         FROM approval_decisions WHERE approval_id = $1",
     )
     .bind(request.id)
     .fetch_optional(&mut **transaction)
@@ -320,7 +317,7 @@ async fn record_for(
     .map(|row| decision_from_row(&row))
     .transpose()?;
     let consumption_rows = sqlx::query(
-        "SELECT c.approval_id, c.action_id, c.attempt, c.consumed_at, c.outcome,
+        "SELECT c.approval_id, c.action_id, c.attempt, c.consumed_at,
                 a.job_id, a.step_id, a.action_index, a.payload_hash
          FROM approval_consumptions c
          JOIN action_intents a ON a.id = c.action_id
@@ -366,12 +363,18 @@ impl ApprovalStore for PgApprovalStore {
 
         // The tenant must own the job. A missing job and another tenant's job
         // are the same answer.
-        let job_tenant: Option<String> =
-            sqlx::query_scalar("SELECT tenant_id FROM jobs WHERE id = $1")
-                .bind(new.job_id)
-                .fetch_optional(&mut *transaction)
-                .await?;
-        if job_tenant.as_deref() != Some(request.tenant_id.as_str()) {
+        let job = sqlx::query("SELECT tenant_id, subject FROM jobs WHERE id = $1")
+            .bind(new.job_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let Some(job) = job else {
+            return Err(ApprovalError::NotFound.into());
+        };
+        let job_tenant: String = job.try_get("tenant_id")?;
+        let job_subject: Option<String> = job.try_get("subject")?;
+        if job_tenant != request.tenant_id
+            || job_subject.as_deref() != Some(request.requested_by.sub.as_str())
+        {
             return Err(ApprovalError::NotFound.into());
         }
 
@@ -379,12 +382,16 @@ impl ApprovalStore for PgApprovalStore {
         // covers this exact action. A denied or expired request is not reused;
         // a new request may reference the same immutable action intent.
         if new.actions.len() == 1 {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)")
+                .bind(new.actions[0].id.as_str())
+                .execute(&mut *transaction)
+                .await?;
+
             let existing = sqlx::query(
                 "SELECT r.id, r.expires_at, d.decision
                  FROM approval_request_items i
                  JOIN approval_requests r ON r.id = i.approval_id
-                 LEFT JOIN approval_decisions d
-                   ON d.approval_id = r.id AND d.kind = 'decision'
+                 LEFT JOIN approval_decisions d ON d.approval_id = r.id
                  WHERE i.action_id = $1 AND r.tenant_id = $2
                  ORDER BY r.created_at DESC, r.id
                  LIMIT 1",
@@ -435,14 +442,7 @@ impl ApprovalStore for PgApprovalStore {
             .bind(&action.policy_version)
             .bind(action.created_at)
             .execute(&mut *transaction)
-            .await
-            .map_err(|error| {
-                if unique_violation(&error) {
-                    ApprovalStoreError::Conflict("action intent already exists")
-                } else {
-                    ApprovalStoreError::Store(error)
-                }
-            })?;
+            .await?;
         }
 
         sqlx::query(
@@ -506,13 +506,11 @@ impl ApprovalStore for PgApprovalStore {
         if now >= request.expires_at {
             return Err(ApprovalError::Expired.into());
         }
-        let already: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM approval_decisions
-                 WHERE approval_id = $1 AND kind = 'decision'",
-        )
-        .bind(id)
-        .fetch_optional(&mut *transaction)
-        .await?;
+        let already: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM approval_decisions WHERE approval_id = $1")
+                .bind(id)
+                .fetch_optional(&mut *transaction)
+                .await?;
         if already.is_some() {
             return Err(ApprovalError::AlreadyDecided.into());
         }
@@ -555,13 +553,11 @@ impl ApprovalStore for PgApprovalStore {
         if now >= request.expires_at {
             return Err(ApprovalError::Expired.into());
         }
-        let decision: Option<String> = sqlx::query_scalar(
-            "SELECT decision FROM approval_decisions
-                 WHERE approval_id = $1 AND kind = 'decision'",
-        )
-        .bind(id)
-        .fetch_optional(&mut *transaction)
-        .await?;
+        let decision: Option<String> =
+            sqlx::query_scalar("SELECT decision FROM approval_decisions WHERE approval_id = $1")
+                .bind(id)
+                .fetch_optional(&mut *transaction)
+                .await?;
         if decision.as_deref() != Some("allow") {
             return Err(ApprovalError::NotApproved.into());
         }
@@ -619,7 +615,6 @@ impl ApprovalStore for PgApprovalStore {
             action_id: action.id.clone(),
             attempt: attempt as u32,
             consumed_at: now,
-            outcome: None,
         })
     }
 
@@ -728,7 +723,7 @@ impl ApprovalStore for PgApprovalStore {
             "SELECT id, approval_id, approver_sub, approver_iss, decision, reason,
                     decided_at, decision_hash
              FROM approval_decisions
-             WHERE approval_id = ANY($1) AND kind = 'decision'",
+             WHERE approval_id = ANY($1)",
         )
         .bind(&ids)
         .fetch_all(&mut *transaction)
@@ -740,7 +735,7 @@ impl ApprovalStore for PgApprovalStore {
         }
 
         let consumption_rows = sqlx::query(
-            "SELECT c.approval_id, c.action_id, c.attempt, c.consumed_at, c.outcome,
+            "SELECT c.approval_id, c.action_id, c.attempt, c.consumed_at,
                     a.job_id, a.step_id, a.action_index, a.payload_hash
              FROM approval_consumptions c
              JOIN action_intents a ON a.id = c.action_id
@@ -925,7 +920,6 @@ impl ApprovalStore for InMemoryApprovalStore {
             action_id: action.id.clone(),
             attempt,
             consumed_at: now,
-            outcome: None,
         };
         record
             .consumptions

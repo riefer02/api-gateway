@@ -2,12 +2,12 @@
 -- request covers one or more intents; a single-action approval and a manifest
 -- use the same rows.
 CREATE TABLE action_intents (
-    id            TEXT PRIMARY KEY,
+    id            TEXT PRIMARY KEY CHECK (length(id) BETWEEN 1 AND 512),
     job_id        UUID NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
     step_id       TEXT NOT NULL CHECK (length(step_id) BETWEEN 1 AND 128),
     action_index  INTEGER NOT NULL CHECK (action_index >= 0),
     tool_name     TEXT NOT NULL CHECK (length(tool_name) BETWEEN 1 AND 128),
-    arguments     JSONB NOT NULL,
+    arguments     JSONB NOT NULL CHECK (octet_length(arguments::text) <= 262144),
     target        TEXT CHECK (target IS NULL OR length(target) BETWEEN 1 AND 128),
     risk_classes  TEXT[] NOT NULL CHECK (
         cardinality(risk_classes) >= 1
@@ -54,26 +54,20 @@ CREATE INDEX approval_request_items_action_idx
 
 CREATE TABLE approval_decisions (
     id            UUID PRIMARY KEY,
-    approval_id   UUID NOT NULL REFERENCES approval_requests(id) ON DELETE CASCADE,
+    approval_id   UUID NOT NULL UNIQUE REFERENCES approval_requests(id) ON DELETE CASCADE,
     approver_sub  TEXT NOT NULL CHECK (length(approver_sub) BETWEEN 1 AND 512),
     approver_iss  TEXT CHECK (approver_iss IS NULL OR length(approver_iss) BETWEEN 1 AND 512),
-    kind          TEXT NOT NULL DEFAULT 'decision' CHECK (kind IN ('decision', 'revoked', 'superseded')),
     decision      TEXT NOT NULL CHECK (decision IN ('allow', 'deny')),
     reason        TEXT CHECK (reason IS NULL OR length(reason) BETWEEN 1 AND 1024),
     decided_at    TIMESTAMPTZ NOT NULL,
     decision_hash BYTEA NOT NULL CHECK (octet_length(decision_hash) = 32)
 );
 
-CREATE UNIQUE INDEX approval_decisions_decision_idx
-    ON approval_decisions (approval_id)
-    WHERE kind = 'decision';
-
 CREATE TABLE approval_consumptions (
     approval_id UUID NOT NULL,
     action_id   TEXT NOT NULL,
     attempt     INTEGER NOT NULL CHECK (attempt >= 0),
     consumed_at TIMESTAMPTZ NOT NULL,
-    outcome     TEXT CHECK (outcome IS NULL OR length(outcome) <= 128),
     PRIMARY KEY (approval_id, action_id, attempt),
     FOREIGN KEY (approval_id, action_id)
         REFERENCES approval_request_items (approval_id, action_id) ON DELETE CASCADE,
@@ -112,4 +106,4 @@ COMMENT ON TABLE approval_requests IS
 COMMENT ON TABLE approval_decisions IS
     'Append-only decisions. A revocation or correction is a new row, never an update.';
 COMMENT ON TABLE approval_consumptions IS
-    'One row per action attempt; an approval cannot be spent twice for the same attempt.';
+    'One row per action attempt; an approval cannot be spent twice for the same attempt. The execution outcome is a separate append-only event.';

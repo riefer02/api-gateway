@@ -95,20 +95,23 @@ approval_decisions(
   reason, decided_at, decision_hash
 )
 
-approval_item_decisions(
-  decision_id, action_id, decision
-)
-
 approval_consumptions(
-  approval_id, action_id, attempt, consumed_at, outcome
+  approval_id, action_id, attempt, consumed_at
 )
 ```
 
-The application role has `INSERT`/`SELECT` on these tables, not `UPDATE` or
-`DELETE`. A correction is a new event (`revoked`, `superseded`), never an edit.
-The only delete is retention cascading from a terminal job; that is recorded as
-a retention action, not an approval mutation. `BEFORE UPDATE` triggers reject an
-update even if a future code path forgets the rule.
+Per-item decisions (`approval_item_decisions`) are the next additive table for
+manifests. The consumption row is the reservation; the execution outcome is a
+separate append-only event, because an append-only row cannot be updated with
+it later.
+
+A correction is a new event, never an edit. `BEFORE UPDATE` triggers reject an
+update even if a future code path forgets the rule. `DELETE` is allowed only
+through retention cascading from a terminal job; deployment-specific database
+grants should restrict direct deletes, because the trigger cannot distinguish a
+retention cascade from a manual delete. (An earlier draft claimed the app role
+had no `DELETE`; the migration does not grant or revoke roles, so that claim is
+corrected here.)
 
 `request_hash` covers the request identity, job/tenant/customer, mode, manifest
 hash, requester, and both timestamps. The decision hash covers its id, request,
@@ -126,7 +129,8 @@ The database is the system of record. Evidence events are the export:
 runtime.job.approval_requested
 runtime.job.approval_granted | approval_denied
 runtime.job.approval_consumed
-runtime.job.approval_expired | approval_revoked
+runtime.job.approval_expired        (future expiry sweep)
+runtime.job.approval_revoked        (future revocation event)
 ```
 
 They carry `approval_id`, `job_id`, `action_id`, `step_id`, `tool_name`,
@@ -205,6 +209,10 @@ is a policy/UI choice, not a second data model.
   evidence events.
 - `policy_version` is frozen on the action intent, so a later policy change does
   not retroactively alter what an approval meant.
+- `attempt` is the job's monotonic attempt counter; `(action_id, attempt)` is
+  the consumption key. A new job attempt can spend the same approval again only
+  because it is a retry of the same exact action; the connector's idempotency
+  contract still governs duplicate side effects.
 - Approval latency becomes part of job latency; SLOs must exclude or account for
   the waiting state.
 - The payload hash and approver identity become join keys for audit; the payload
@@ -228,14 +236,35 @@ v1 of this ADR is being built in slices:
 - **Landed:** the immutable action intent and canonical hash (with the hash in
   the action id), risk classes, approval request/decision/consumption records,
   Postgres and in-memory stores, migration `0010_approvals` with append-only
-  triggers, idempotent single-action create, batched per-job reads, and the
+  triggers, idempotent single-action create with an advisory lock, batched
+  per-job reads, requester-subject checks in Postgres, redacted `Debug`, and the
   store-level invariant tests (decision single-use, consumption per attempt,
   changed-payload denial, tenant and expiry checks, trigger enforcement).
-- **Next:** the `awaiting_approval` state and transitions, atomic admission
-  (job + action + approval in one transaction), the decision/resume API with an
-  approver role, the dashboard read model, per-item manifest decisions
-  (`approval_item_decisions`, additive), revocation rows, and the connector
-  checkpoint that returns "needs approval".
+- **Next (blocked on a unit of work):** the current stores each open their own
+  transaction, and the job id is minted inside `JobStore::create`. Atomic
+  admission needs the job id before the action id is built, and atomic
+  consume-and-transition needs one transaction across jobs and approvals. Build
+  a transaction-scoped port (job id supplied by the caller, `*_in(&mut Tx)`
+  methods, or a `UnitOfWork`) before the admission/decision API. `consume` must
+  also take the worker's `Claim` so a stale lease cannot spend an approval.
+- **Also next:** `awaiting_approval` state and transitions, the decision/resume
+  API with an approver role, the dashboard read model, per-item manifest
+  decisions (`approval_item_decisions`, additive), revocation rows (a new
+  `kind`/event, not an update), the connector checkpoint that returns "needs
+  approval", and an append-only outcome event. The current consumption row is
+  the reservation; it intentionally has no `outcome` column, because the
+  append-only trigger would reject the later update.
+- **Identity and grant prerequisites:** the runtime `Claims` type does not yet
+  carry `iss`, roles, or scopes, so an approval cannot record an approver issuer
+  or authorize an approver, and the runtime cannot check that an action stays
+  inside the caller's original grant. Map and validate those claims before the
+  decision API. "Approval gates, it never grants."
+- **Evidence:** `JobEvidence` is job-only and the evidence schema closes
+  `outcome` to job states. Add an approval-event constructor and extend the
+  outcome vocabulary in the same change as the first approval writer.
+- **Retention:** approvals currently cascade with terminal jobs. That is not a
+  sufficient audit retention policy for real approvals; export them or give them
+  independent retention before production write tools.
 - **Not enabled:** no write tool may ship until the API/worker path and the
   atomic admission transaction land. The store foundation is not a silent
   approval bypass: it has no connector caller yet.

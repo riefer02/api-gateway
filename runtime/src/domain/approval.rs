@@ -282,7 +282,7 @@ fn validate_text(value: &str, max: usize, field: &'static str) -> Result<(), App
 }
 
 /// The immutable description of one action.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionIntent {
     pub id: ActionId,
     pub job_id: Uuid,
@@ -296,6 +296,25 @@ pub struct ActionIntent {
     pub payload_hash: [u8; 32],
     pub policy_version: String,
     pub created_at: OffsetDateTime,
+}
+
+impl std::fmt::Debug for ActionIntent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ActionIntent")
+            .field("id", &self.id)
+            .field("job_id", &self.job_id)
+            .field("step_id", &self.step_id)
+            .field("action_index", &self.action_index)
+            .field("tool_name", &self.tool_name)
+            .field("target", &self.target)
+            .field("risk_classes", &self.risk_classes)
+            .field("payload_hash", &hex(&self.payload_hash))
+            .field("policy_version", &self.policy_version)
+            .field("created_at", &self.created_at)
+            .field("arguments", &"<redacted>")
+            .finish()
+    }
 }
 
 impl ActionIntent {
@@ -570,8 +589,6 @@ pub struct ApprovalConsumption {
     pub action_id: ActionId,
     pub attempt: u32,
     pub consumed_at: OffsetDateTime,
-    /// The connector's outcome for this execution, when it has one.
-    pub outcome: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -908,6 +925,13 @@ mod tests {
         .expect("request");
         request.tenant_id = "other".to_owned();
         assert!(!request.verify_request_hash());
+    }
+
+    #[test]
+    fn debug_never_prints_the_action_arguments() {
+        let rendered = format!("{:?}", action(json!({"secret": "do-not-log"})));
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("do-not-log"));
     }
 
     #[test]
