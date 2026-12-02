@@ -2,11 +2,12 @@ openapi: 3.1.0
 info:
   title: Agent Runtime Job API
   version: 1.0.0
-  summary: The control-plane contract between the gateway and the agent runtime.
+  summary: The runtime job API contract. Callers currently use the runtime listener directly; gateway proxying is planned.
   description: |
-    The gateway proxies these routes and does not interpret job state. The
-    runtime owns every transition. This document is the language-neutral source
-    of truth for the boundary; see `docs/adr/0008-agent-runtime-boundary.md`.
+    The runtime owns every transition. Today this API is exposed on the runtime's
+    own listener and called directly; the gateway does not proxy it yet. When it
+    does, it will not interpret job state. This document is the language-neutral
+    source of truth for the boundary; see `docs/adr/0008-agent-runtime-boundary.md`.
 
     Coordinates:
     - `parent_request_id` is the gateway request that admitted the job.
@@ -15,7 +16,8 @@ info:
 
     States reuse the evidence envelope's `outcome` vocabulary:
     `queued` (evidence `accepted`), `running` (evidence `started`),
-    `succeeded`, `failed`, `cancelled`, `expired`.
+    `awaiting_approval` (no job evidence emitted yet), `succeeded`, `failed`,
+    `cancelled`, `expired`.
 servers:
   - url: https://runtime.internal
     description: Replace with the deployment's runtime origin.
