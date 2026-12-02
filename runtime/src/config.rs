@@ -32,6 +32,8 @@ pub struct Config {
     pub tenant_claim: String,
     pub customer_claim: String,
     pub parent_request_claim: String,
+    pub scope_claim: String,
+    pub roles_claim: String,
     pub environment: String,
     pub worker_id: String,
     /// How many jobs this process executes concurrently. One is a scalability
@@ -106,6 +108,8 @@ impl Config {
         let customer_claim = claim_name(&get, "RUNTIME_CUSTOMER_CLAIM", "customer_id")?;
         let parent_request_claim =
             claim_name(&get, "RUNTIME_PARENT_REQUEST_CLAIM", "parent_request_id")?;
+        let scope_claim = claim_name(&get, "RUNTIME_SCOPE_CLAIM", "scope")?;
+        let roles_claim = claim_name(&get, "RUNTIME_ROLES_CLAIM", "roles")?;
 
         let environment = get("APP_ENV").unwrap_or_else(|| "development".to_owned());
         let environment = environment.trim().to_owned();
@@ -195,6 +199,8 @@ impl Config {
             tenant_claim,
             customer_claim,
             parent_request_claim,
+            scope_claim,
+            roles_claim,
             environment,
             worker_id,
             worker_concurrency,
@@ -312,6 +318,8 @@ mod tests {
         assert_eq!(config.tenant_claim, "tenant");
         assert_eq!(config.customer_claim, "customer_id");
         assert_eq!(config.parent_request_claim, "parent_request_id");
+        assert_eq!(config.scope_claim, "scope");
+        assert_eq!(config.roles_claim, "roles");
         assert_eq!(config.job_timeout, Duration::from_secs(300));
         assert_eq!(config.job_lease, Duration::from_secs(600));
         assert_eq!(config.worker_concurrency, 4);

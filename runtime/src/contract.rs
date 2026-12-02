@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::domain::{Actor, Job, JobError, JobState, Progress};
+use crate::domain::{ActionIntent, Actor, Job, JobError, JobState, Progress};
 
 /// `CreateJob` in `schemas/job-api.v1.yaml`.
 #[derive(Debug, Deserialize)]
@@ -124,6 +124,55 @@ fn now_micros() -> OffsetDateTime {
 
 impl JobEvidence {
     pub fn for_job(event_type: &str, environment: &str, job: &Job, outcome: &str) -> Self {
+        Self::event(
+            event_type,
+            environment,
+            job,
+            outcome,
+            job.actor.clone(),
+            evidence_detail(job),
+        )
+    }
+
+    /// An approval event. The action payload never enters evidence; the detail
+    /// carries the identifiers and the payload hash an auditor needs to join.
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_approval(
+        event_type: &str,
+        environment: &str,
+        job: &Job,
+        outcome: &str,
+        actor: Option<Actor>,
+        approval_id: Uuid,
+        action: &ActionIntent,
+        attempt: u32,
+    ) -> Self {
+        Self::event(
+            event_type,
+            environment,
+            job,
+            outcome,
+            actor,
+            serde_json::json!({
+                "customer_id": job.customer_id,
+                "approval_id": approval_id.to_string(),
+                "action_id": action.id.as_str(),
+                "step_id": action.step_id,
+                "tool_name": action.tool_name,
+                "payload_hash": hex_hash(&action.payload_hash),
+                "attempt": attempt,
+            }),
+        )
+    }
+
+    fn event(
+        event_type: &str,
+        environment: &str,
+        job: &Job,
+        outcome: &str,
+        actor: Option<Actor>,
+        detail: serde_json::Value,
+    ) -> Self {
         Self {
             schema_version: 1,
             // A retry emits the same event type again; the id must be unique
@@ -137,16 +186,24 @@ impl JobEvidence {
             environment: environment.to_owned(),
             tenant_id: job.tenant_id.clone(),
             subject: job.subject.clone(),
-            actor: job.actor.clone(),
+            actor,
             request_id: job.parent_request_id.clone(),
             trace_id: job.parent_trace_id.clone(),
             span_id: job.parent_span_id.clone(),
             event_type: event_type.to_owned(),
             job_id: job.id.to_string(),
             outcome: outcome.to_owned(),
-            detail: evidence_detail(job),
+            detail,
         }
     }
+}
+
+fn hex_hash(hash: &[u8; 32]) -> String {
+    let mut rendered = String::with_capacity(64);
+    for byte in hash {
+        let _ = std::fmt::Write::write_fmt(&mut rendered, format_args!("{byte:02x}"));
+    }
+    rendered
 }
 
 /// Identifiers and classification only. The error message can carry connector
@@ -169,7 +226,7 @@ fn evidence_detail(job: &Job) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{Actor, JobState, Progress};
+    use crate::domain::{ActionIntent, Actor, JobState, Progress, RiskClass};
     use uuid::Uuid;
 
     fn job() -> Job {
@@ -287,6 +344,48 @@ mod tests {
                 .to_string()
                 .contains("private"),
             "the free-text message is not evidence"
+        );
+    }
+
+    #[test]
+    fn an_approval_event_carries_ids_and_hashes_but_not_arguments() {
+        let action = ActionIntent::new(
+            Uuid::nil(),
+            "reconcile",
+            0,
+            "invoice.update",
+            serde_json::json!({"secret_marker": "do-not-export"}),
+            Some("invoice:1".to_owned()),
+            vec![RiskClass::ArtifactWrite],
+            "policy-1",
+            OffsetDateTime::UNIX_EPOCH,
+        )
+        .expect("action");
+        let evidence = JobEvidence::for_approval(
+            "runtime.job.approval_granted",
+            "test",
+            &job(),
+            "granted",
+            Some(Actor {
+                sub: "approver-1".to_owned(),
+                iss: Some("https://issuer.test".to_owned()),
+            }),
+            Uuid::nil(),
+            &action,
+            1,
+        );
+        let value = serde_json::to_value(&evidence).expect("json");
+
+        assert_eq!(value["outcome"], "granted");
+        assert_eq!(value["detail"]["action_id"], action.id.as_str());
+        assert_eq!(value["detail"]["tool_name"], "invoice.update");
+        assert_eq!(value["detail"]["attempt"], 1);
+        assert_eq!(value["actor"]["sub"], "approver-1");
+        assert!(
+            !value
+                .to_string()
+                .contains("do-not-export"),
+            "approval evidence must not carry action arguments"
         );
     }
 

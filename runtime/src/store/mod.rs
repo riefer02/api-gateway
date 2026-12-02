@@ -9,7 +9,8 @@ pub mod memory;
 pub mod postgres;
 
 pub use approval::{
-    ApprovalStore, ApprovalStoreError, InMemoryApprovalStore, NewApproval, PgApprovalStore,
+    AdmissionError, AdmissionStore, ApprovalSpec, ApprovalStore, ApprovalStoreError,
+    InMemoryApprovalStore, NewApproval, PgApprovalStore,
 };
 
 use std::time::Duration;

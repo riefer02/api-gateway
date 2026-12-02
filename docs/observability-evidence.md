@@ -154,7 +154,7 @@ runtime.job.approval_revoked    approval_id                 (future revocation e
 ```
 
 The approval names come from [ADR 0012](adr/0012-action-bound-approvals.md); the
-runtime approval foundation emits none of them yet. Approval events carry
+runtime has an approval evidence constructor but no emitter yet. Approval events carry
 `approval_id`, `job_id`, `action_id`, `step_id`, `tool_name`, decision, approver
 identity, and `payload_hash` — never the payload.
 

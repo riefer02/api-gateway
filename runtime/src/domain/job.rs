@@ -15,6 +15,8 @@ use uuid::Uuid;
 pub enum JobState {
     Queued,
     Running,
+    /// A human decision is required before the action may run.
+    AwaitingApproval,
     Succeeded,
     Failed,
     Cancelled,
@@ -29,6 +31,7 @@ impl JobState {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
+            Self::AwaitingApproval => "awaiting_approval",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -40,6 +43,7 @@ impl JobState {
         match value {
             "queued" => Some(Self::Queued),
             "running" => Some(Self::Running),
+            "awaiting_approval" => Some(Self::AwaitingApproval),
             "succeeded" => Some(Self::Succeeded),
             "failed" => Some(Self::Failed),
             "cancelled" => Some(Self::Cancelled),
@@ -70,6 +74,10 @@ impl JobState {
                 | (Self::Running, Self::Cancelled)
                 | (Self::Running, Self::Expired)
                 | (Self::Running, Self::Queued)
+                | (Self::AwaitingApproval, Self::Queued)
+                | (Self::AwaitingApproval, Self::Failed)
+                | (Self::AwaitingApproval, Self::Cancelled)
+                | (Self::AwaitingApproval, Self::Expired)
         )
     }
 }
@@ -290,6 +298,10 @@ mod tests {
                         | (JobState::Running, JobState::Cancelled)
                         | (JobState::Running, JobState::Expired)
                         | (JobState::Running, JobState::Queued)
+                        | (JobState::AwaitingApproval, JobState::Queued)
+                        | (JobState::AwaitingApproval, JobState::Failed)
+                        | (JobState::AwaitingApproval, JobState::Cancelled)
+                        | (JobState::AwaitingApproval, JobState::Expired)
                 );
                 assert_eq!(from.can_transition(to), allowed, "{from:?} -> {to:?}");
             }
@@ -308,6 +320,7 @@ mod tests {
             for next in [
                 JobState::Queued,
                 JobState::Running,
+                JobState::AwaitingApproval,
                 JobState::Succeeded,
                 JobState::Failed,
                 JobState::Cancelled,

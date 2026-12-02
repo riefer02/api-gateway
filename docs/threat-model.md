@@ -17,7 +17,7 @@ never reads the gateway database. It inherits these risks:
 | Token/key substitution | No forwarded identity is believed; the runtime validates the token itself | `RUNTIME_JWKS_URL` over plaintext HTTP is a deployment error, not blocked outside production |
 | Unbounded work | `RUNTIME_*` queue/worker limits, body ceiling, lease + max attempts | No per-tenant job quota yet; the ingress rate limits are the backstop |
 | Evidence loss | Raw JSON evidence on stdout, `runtime_evidence_emitted_total`, dead-letter-free job log | stdout is at-most-once; a crash between commit and emit loses an event |
-| Approval bypass | Write tools are not shipped; the runtime approval store rejects updates and binds decisions to the action payload | The foundation has no admission, decision API, worker checkpoint, dashboard, or connector caller. Write tools stay disabled until all of them exist (ADR 0012) |
+| Approval bypass | Write tools are not shipped; the runtime approval store rejects updates, binds decisions to the action payload, and has an atomic admission/decision seam | No admission policy hook, decision API, worker checkpoint, dashboard, or connector caller exists. Write tools stay disabled until all of them exist (ADR 0012) |
 
 ## Trust boundaries
 
@@ -100,8 +100,9 @@ never reads the gateway database. It inherits these risks:
   database writer who recomputes the chain. Ship the audit and the ledger to an
   append-only sink if the threat includes database write access.
 - Approval for high-risk tools is not yet enforceable. The runtime has an
-  update-rejecting action-intent/approval store with payload-bound hashes (ADR 0012),
-  but no `awaiting_approval` state, admission, decision API, worker checkpoint,
-  dashboard, or connector caller. The gateway has no approval policy field or decision.
-  Do not enable write tools until that workflow is wired, and give approval records
-  independent retention/export instead of cascading them from job retention.
+  update-rejecting action-intent/approval store, payload-bound hashes,
+  `awaiting_approval`, and atomic admission/decision store methods (ADR 0012), but no
+  admission policy hook, decision API, worker checkpoint, dashboard, or connector
+  caller. The gateway has no approval policy field or decision. Do not enable write
+  tools until that workflow is wired, and give approval records independent
+  retention/export instead of cascading them from job retention.

@@ -40,6 +40,7 @@ struct Config {
     tenant: String,
     customer_id: Option<String>,
     scope: String,
+    roles: Vec<String>,
     ttl: Duration,
     allow_remote: bool,
 }
@@ -74,6 +75,11 @@ impl Config {
             tenant: env("MOCK_IDP_TENANT").unwrap_or_else(|| "acme".to_owned()),
             customer_id,
             scope: env("MOCK_IDP_SCOPE").unwrap_or_else(|| "mcp:read".to_owned()),
+            roles: env("MOCK_IDP_ROLES")
+                .unwrap_or_else(|| "approver".to_owned())
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
             ttl: Duration::from_secs(ttl_secs),
             allow_remote: env("MOCK_IDP_ALLOW_REMOTE").as_deref() == Some("true"),
         };
@@ -170,6 +176,8 @@ struct Claims {
     scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     azp: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    roles: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     act: Option<Actor>,
 }
@@ -314,6 +322,7 @@ fn base_claims(
         parent_request_id,
         scope,
         azp: Some(client_id.unwrap_or_else(|| "mock-client".to_owned())),
+        roles: state.config.roles.clone(),
         act: None,
     }
 }
@@ -536,6 +545,7 @@ mod tests {
             tenant: "acme".to_owned(),
             customer_id: Some("customer-1".to_owned()),
             scope: "mcp:read".to_owned(),
+            roles: vec!["approver".to_owned()],
             ttl: Duration::from_secs(900),
             allow_remote: false,
         }
@@ -585,6 +595,8 @@ mod tests {
                 tenant_claim: "tenant".to_owned(),
                 customer_claim: "customer_id".to_owned(),
                 parent_request_claim: "parent_request_id".to_owned(),
+                scope_claim: "scope".to_owned(),
+                roles_claim: "roles".to_owned(),
             },
             Arc::new(StaticJwks(jwks_set(state))),
         )

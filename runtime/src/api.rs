@@ -484,10 +484,13 @@ mod tests {
 
     fn claims(tenant: &str, subject: &str) -> Claims {
         Claims {
+            issuer: "https://issuer.test".to_owned(),
             subject: subject.to_owned(),
             tenant_id: tenant.to_owned(),
             customer_id: None,
             parent_request_id: Some("req-test".to_owned()),
+            scopes: Vec::new(),
+            roles: Vec::new(),
             actor: None,
         }
     }

@@ -4,14 +4,14 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sqlx::{PgPool, Row, postgres::PgRow, types::Json};
+use sqlx::{PgPool, Postgres, Row, postgres::PgRow, types::Json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{Cancellation, Claim, JobStore, StoreError};
 use crate::domain::{Actor, Job, JobError, JobState, NewJob, Progress, Transition};
 
-const COLUMNS: &str = "id, tenant_id, job_type, state, customer_id, subject, actor, \
+pub(crate) const COLUMNS: &str = "id, tenant_id, job_type, state, customer_id, subject, actor, \
      parent_request_id, parent_trace_id, parent_span_id, parent_trace_flags, input, \
      outcome, error_code, error_message, progress, created_at, updated_at, attempts, \
      lease_id";
@@ -34,9 +34,21 @@ impl PgJobStore {
     }
 }
 
-#[async_trait]
-impl JobStore for PgJobStore {
-    async fn create(&self, new: NewJob) -> Result<Job, StoreError> {
+pub(crate) struct CreateOutcome {
+    pub job: Job,
+    pub created: bool,
+}
+
+impl PgJobStore {
+    /// The one insert path for a job. Runs inside the caller's transaction so
+    /// admission can add the action and approval rows atomically. `created` is
+    /// false when idempotency matched an existing job; the caller must not
+    /// create a second approval.
+    pub(crate) async fn create_in(
+        transaction: &mut sqlx::Transaction<'_, Postgres>,
+        new: &NewJob,
+        state: JobState,
+    ) -> Result<CreateOutcome, StoreError> {
         let id = Uuid::new_v4();
         let actor = new
             .actor
@@ -59,7 +71,7 @@ impl JobStore for PgJobStore {
              (id, tenant_id, job_type, state, customer_id, subject, actor,
               parent_request_id, parent_trace_id, parent_span_id, parent_trace_flags,
               input, idempotency_key, request_hash)
-             VALUES ($1, $2, $3, 'queued', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             VALUES ($1, $2, $3, $14, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              ON CONFLICT (tenant_id, subject, idempotency_key)
                  WHERE idempotency_key IS NOT NULL
                  DO NOTHING
@@ -78,11 +90,15 @@ impl JobStore for PgJobStore {
         .bind(Json(&new.input))
         .bind(idempotency_key)
         .bind(request_hash.clone())
-        .fetch_optional(&self.pool)
+        .bind(state.as_str())
+        .fetch_optional(&mut **transaction)
         .await?;
 
         if let Some(row) = row {
-            return Ok(row_to_job(&row)?);
+            return Ok(CreateOutcome {
+                job: row_to_job(&row)?,
+                created: true,
+            });
         }
 
         let Some(idempotency_key) = idempotency_key else {
@@ -98,7 +114,7 @@ impl JobStore for PgJobStore {
         .bind(&new.tenant_id)
         .bind(&new.subject)
         .bind(idempotency_key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut **transaction)
         .await?
         .ok_or_else(|| {
             StoreError::Store(sqlx::Error::Protocol(
@@ -108,10 +124,24 @@ impl JobStore for PgJobStore {
 
         let stored_hash: Option<Vec<u8>> = existing.try_get("request_hash")?;
         if stored_hash.as_deref() == request_hash.as_deref() {
-            Ok(row_to_job(&existing)?)
+            Ok(CreateOutcome {
+                job: row_to_job(&existing)?,
+                created: false,
+            })
         } else {
             Err(StoreError::IdempotencyConflict)
         }
+    }
+}
+
+#[async_trait]
+impl JobStore for PgJobStore {
+    async fn create(&self, new: NewJob) -> Result<Job, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let outcome = Self::create_in(&mut transaction, &new, JobState::Queued).await?;
+        transaction.commit().await?;
+
+        Ok(outcome.job)
     }
 
     async fn get(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError> {
@@ -136,7 +166,7 @@ impl JobStore for PgJobStore {
             "UPDATE jobs
              SET state = 'cancelled', claimed_by = NULL, lease_expires_at = NULL,
                  updated_at = now()
-             WHERE tenant_id = $1 AND id = $2 AND state IN ('queued', 'running')
+             WHERE tenant_id = $1 AND id = $2 AND state IN ('queued', 'running', 'awaiting_approval')
              RETURNING {COLUMNS}"
         )))
         .bind(tenant_id)
@@ -309,11 +339,13 @@ impl PgJobStore {
                  error_message = COALESCE($6, error_message),
                  progress = COALESCE($7, progress),
                  claimed_by = CASE
-                     WHEN $3 IN ('succeeded', 'failed', 'cancelled', 'expired', 'queued')
+                     WHEN $3 IN ('succeeded', 'failed', 'cancelled', 'expired',
+                                 'queued', 'awaiting_approval')
                      THEN NULL ELSE claimed_by
                  END,
                  lease_expires_at = CASE
-                     WHEN $3 IN ('succeeded', 'failed', 'cancelled', 'expired', 'queued')
+                     WHEN $3 IN ('succeeded', 'failed', 'cancelled', 'expired',
+                                 'queued', 'awaiting_approval')
                      THEN NULL ELSE lease_expires_at
                  END,
                  updated_at = now()
@@ -350,7 +382,7 @@ impl PgJobStore {
     }
 }
 
-fn row_to_job(row: &PgRow) -> Result<Job, sqlx::Error> {
+pub(crate) fn row_to_job(row: &PgRow) -> Result<Job, sqlx::Error> {
     let state: String = row.try_get("state")?;
     let state = JobState::parse(&state)
         .ok_or_else(|| sqlx::Error::Protocol(format!("unknown job state `{state}`")))?;
@@ -409,7 +441,10 @@ mod tests {
 
     use super::*;
     use crate::domain::{ActionIntent, ApprovalMode, Decision, Idempotency, RiskClass};
-    use crate::store::approval::{ApprovalStore, ApprovalStoreError, NewApproval, PgApprovalStore};
+    use crate::store::approval::{
+        AdmissionStore, ApprovalSpec, ApprovalStore, ApprovalStoreError, NewApproval,
+        PgApprovalStore,
+    };
 
     /// `claim_next` is intentionally global, so DB tests that claim must
     /// serialise; otherwise one test steals the other's queued job.
@@ -707,6 +742,119 @@ mod tests {
             )
             .await
             .expect("consume attempt 2");
+    }
+
+    #[tokio::test]
+    async fn admission_and_approval_are_one_transaction() {
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
+            return;
+        };
+
+        let jobs = PgJobStore::new(pool.clone());
+        let approvals = PgApprovalStore::new(pool.clone());
+        let tenant = format!("runtime-admission-{}", Uuid::new_v4());
+        let now = OffsetDateTime::now_utc();
+        let spec = ApprovalSpec {
+            mode: ApprovalMode::Single,
+            risk_classes: vec![RiskClass::ArtifactWrite],
+            requested_by: Actor {
+                sub: "user-1".to_owned(),
+                iss: None,
+            },
+            policy_version: "test".to_owned(),
+            step_id: "job".to_owned(),
+            expires_at: now + time::Duration::hours(1),
+        };
+
+        let job = approvals
+            .create_with_approval(new_job(&tenant), spec.clone())
+            .await
+            .expect("create with approval");
+        assert_eq!(job.state, JobState::AwaitingApproval);
+        assert!(
+            jobs.claim_next(
+                "worker",
+                OffsetDateTime::now_utc() + time::Duration::seconds(30)
+            )
+            .await
+            .expect("claim")
+            .is_none(),
+            "an awaiting job must not be claimable"
+        );
+        let records = approvals
+            .for_job(&tenant, job.id)
+            .await
+            .expect("records");
+        assert_eq!(records.len(), 1);
+        let approval_id = records[0].request.id;
+
+        let (decided, resumed) = approvals
+            .decide_and_resume(
+                &tenant,
+                approval_id,
+                OffsetDateTime::now_utc(),
+                Actor {
+                    sub: "approver-1".to_owned(),
+                    iss: Some("https://issuer.test".to_owned()),
+                },
+                Decision::Allow,
+                Some("ok".to_owned()),
+            )
+            .await
+            .expect("allow");
+        assert_eq!(
+            decided
+                .decision
+                .as_ref()
+                .map(|decision| decision.decision),
+            Some(Decision::Allow)
+        );
+        assert_eq!(resumed.state, JobState::Queued);
+        assert!(
+            jobs.claim_next(
+                "worker",
+                OffsetDateTime::now_utc() + time::Duration::seconds(30)
+            )
+            .await
+            .expect("claim")
+            .is_some(),
+            "an approved job is claimable"
+        );
+
+        let denied_job = approvals
+            .create_with_approval(new_job(&tenant), spec)
+            .await
+            .expect("second job");
+        let denied_approval = approvals
+            .for_job(&tenant, denied_job.id)
+            .await
+            .expect("records")[0]
+            .request
+            .id;
+        let (_, denied) = approvals
+            .decide_and_resume(
+                &tenant,
+                denied_approval,
+                OffsetDateTime::now_utc(),
+                Actor {
+                    sub: "approver-1".to_owned(),
+                    iss: None,
+                },
+                Decision::Deny,
+                None,
+            )
+            .await
+            .expect("deny");
+        assert_eq!(denied.state, JobState::Failed);
+        assert_eq!(
+            denied
+                .error
+                .as_ref()
+                .map(|error| error.code.as_str()),
+            Some("approval_denied")
+        );
     }
 
     /// The runtime owns a separate database. This test skips unless

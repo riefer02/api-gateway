@@ -16,9 +16,11 @@ use uuid::Uuid;
 
 use crate::domain::{
     ActionId, ActionIntent, Actor, ApprovalConsumption, ApprovalDecision, ApprovalError,
-    ApprovalItem, ApprovalMode, ApprovalRecord, ApprovalRequest, ApprovalSummary, Decision,
-    RiskClass,
+    ApprovalItem, ApprovalMode, ApprovalRecord, ApprovalRequest, ApprovalSummary, Decision, Job,
+    JobState, NewJob, RiskClass,
 };
+use crate::store::StoreError;
+use crate::store::postgres::{COLUMNS, PgJobStore, row_to_job};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApprovalStoreError {
@@ -43,6 +45,64 @@ pub struct NewApproval {
     pub requested_by: Actor,
     pub created_at: OffsetDateTime,
     pub expires_at: OffsetDateTime,
+}
+
+/// The admission-side action built from a job's type and input. The store mints
+/// the job id first, inside one transaction, then builds the action and request.
+#[derive(Clone, Debug)]
+pub struct ApprovalSpec {
+    pub mode: ApprovalMode,
+    pub risk_classes: Vec<RiskClass>,
+    pub requested_by: Actor,
+    pub policy_version: String,
+    pub step_id: String,
+    pub expires_at: OffsetDateTime,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AdmissionError {
+    #[error(transparent)]
+    Approval(#[from] ApprovalStoreError),
+    #[error(transparent)]
+    Domain(#[from] ApprovalError),
+    #[error("job store: {0}")]
+    Job(StoreError),
+    #[error("job is not awaiting approval")]
+    NotAwaiting,
+    #[error("requester does not own the job")]
+    Requester,
+    #[error("database: {0}")]
+    Database(#[from] sqlx::Error),
+}
+
+impl From<StoreError> for AdmissionError {
+    fn from(error: StoreError) -> Self {
+        Self::Job(error)
+    }
+}
+
+#[async_trait]
+pub trait AdmissionStore: Send + Sync {
+    /// Insert the job, action intent, and approval request in one transaction.
+    /// An idempotent job replay returns the existing job and creates no second
+    /// approval.
+    async fn create_with_approval(
+        &self,
+        new: NewJob,
+        spec: ApprovalSpec,
+    ) -> Result<Job, AdmissionError>;
+
+    /// Append the decision and move the job out of `awaiting_approval` in one
+    /// transaction. A denial fails the job with `approval_denied`.
+    async fn decide_and_resume(
+        &self,
+        tenant_id: &str,
+        approval_id: Uuid,
+        now: OffsetDateTime,
+        approver: Actor,
+        decision: Decision,
+        reason: Option<String>,
+    ) -> Result<(ApprovalRecord, Job), AdmissionError>;
 }
 
 #[async_trait]
@@ -335,6 +395,77 @@ async fn record_for(
     ApprovalRecord::from_parts(request, items, decision, consumptions)
 }
 
+async fn insert_approval_records(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &ApprovalRequest,
+    actions: &[ActionIntent],
+) -> Result<(), ApprovalStoreError> {
+    for action in actions {
+        let risks: Vec<String> = action
+            .risk_classes
+            .iter()
+            .map(|risk| risk.as_str().to_owned())
+            .collect();
+        sqlx::query(
+            "INSERT INTO action_intents
+             (id, job_id, step_id, action_index, tool_name, arguments, target,
+              risk_classes, payload_hash, policy_version, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(action.id.as_str())
+        .bind(action.job_id)
+        .bind(&action.step_id)
+        .bind(
+            i32::try_from(action.action_index)
+                .map_err(|_| ApprovalError::Invalid("action_index is too large"))?,
+        )
+        .bind(&action.tool_name)
+        .bind(Json(&action.arguments))
+        .bind(&action.target)
+        .bind(&risks)
+        .bind(action.payload_hash.to_vec())
+        .bind(&action.policy_version)
+        .bind(action.created_at)
+        .execute(&mut **transaction)
+        .await?;
+    }
+
+    sqlx::query(
+        "INSERT INTO approval_requests
+         (id, job_id, tenant_id, customer_id, mode, manifest_hash, request_hash,
+          requested_by_sub, requested_by_iss, created_at, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+    )
+    .bind(request.id)
+    .bind(request.job_id)
+    .bind(&request.tenant_id)
+    .bind(&request.customer_id)
+    .bind(request.mode.as_str())
+    .bind(request.manifest_hash.to_vec())
+    .bind(request.request_hash.to_vec())
+    .bind(&request.requested_by.sub)
+    .bind(&request.requested_by.iss)
+    .bind(request.created_at)
+    .bind(request.expires_at)
+    .execute(&mut **transaction)
+    .await?;
+
+    for (index, action) in actions.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO approval_request_items (approval_id, action_id, item_index)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(request.id)
+        .bind(action.id.as_str())
+        .bind(i32::try_from(index).map_err(|_| ApprovalError::Invalid("too many items"))?)
+        .execute(&mut **transaction)
+        .await?;
+    }
+
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct PgApprovalStore {
     pool: PgPool,
@@ -414,69 +545,7 @@ impl ApprovalStore for PgApprovalStore {
             }
         }
 
-        for action in &new.actions {
-            let risks: Vec<String> = action
-                .risk_classes
-                .iter()
-                .map(|risk| risk.as_str().to_owned())
-                .collect();
-            sqlx::query(
-                "INSERT INTO action_intents
-                 (id, job_id, step_id, action_index, tool_name, arguments, target,
-                  risk_classes, payload_hash, policy_version, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-                 ON CONFLICT (id) DO NOTHING",
-            )
-            .bind(action.id.as_str())
-            .bind(action.job_id)
-            .bind(&action.step_id)
-            .bind(
-                i32::try_from(action.action_index)
-                    .map_err(|_| ApprovalError::Invalid("action_index is too large"))?,
-            )
-            .bind(&action.tool_name)
-            .bind(Json(&action.arguments))
-            .bind(&action.target)
-            .bind(&risks)
-            .bind(action.payload_hash.to_vec())
-            .bind(&action.policy_version)
-            .bind(action.created_at)
-            .execute(&mut *transaction)
-            .await?;
-        }
-
-        sqlx::query(
-            "INSERT INTO approval_requests
-             (id, job_id, tenant_id, customer_id, mode, manifest_hash, request_hash,
-              requested_by_sub, requested_by_iss, created_at, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-        )
-        .bind(request.id)
-        .bind(request.job_id)
-        .bind(&request.tenant_id)
-        .bind(&request.customer_id)
-        .bind(request.mode.as_str())
-        .bind(request.manifest_hash.to_vec())
-        .bind(request.request_hash.to_vec())
-        .bind(&request.requested_by.sub)
-        .bind(&request.requested_by.iss)
-        .bind(request.created_at)
-        .bind(request.expires_at)
-        .execute(&mut *transaction)
-        .await?;
-
-        for (index, action) in new.actions.iter().enumerate() {
-            sqlx::query(
-                "INSERT INTO approval_request_items (approval_id, action_id, item_index)
-                 VALUES ($1, $2, $3)",
-            )
-            .bind(request.id)
-            .bind(action.id.as_str())
-            .bind(i32::try_from(index).map_err(|_| ApprovalError::Invalid("too many items"))?)
-            .execute(&mut *transaction)
-            .await?;
-        }
-
+        insert_approval_records(&mut transaction, &request, &new.actions).await?;
         transaction.commit().await?;
         self.get(&request.tenant_id, request.id)
             .await
@@ -777,6 +846,142 @@ impl ApprovalStore for PgApprovalStore {
 
 /// Test/local adapter. It trusts the caller for the job/tenant relationship;
 /// the Postgres adapter verifies it against `jobs` in the same transaction.
+#[async_trait]
+impl AdmissionStore for PgApprovalStore {
+    async fn create_with_approval(
+        &self,
+        new: NewJob,
+        spec: ApprovalSpec,
+    ) -> Result<Job, AdmissionError> {
+        let now = OffsetDateTime::now_utc();
+        if spec.expires_at <= now {
+            return Err(ApprovalError::Invalid("expires_at must be in the future").into());
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        let outcome =
+            PgJobStore::create_in(&mut transaction, &new, JobState::AwaitingApproval).await?;
+        let job = outcome.job;
+
+        // An idempotent replay already has its job and (if it was gated) its
+        // approval. Never create a second request for the same admission.
+        if !outcome.created {
+            transaction.commit().await?;
+            return Ok(job);
+        }
+        if job.subject.as_deref() != Some(spec.requested_by.sub.as_str()) {
+            return Err(AdmissionError::Requester);
+        }
+
+        let action = ActionIntent::new(
+            job.id,
+            spec.step_id,
+            0,
+            job.job_type.clone(),
+            job.input.clone(),
+            job.customer_id.clone(),
+            spec.risk_classes,
+            spec.policy_version,
+            now,
+        )?;
+        let request = ApprovalRequest::new(
+            job.id,
+            job.tenant_id.clone(),
+            job.customer_id.clone(),
+            spec.mode,
+            std::slice::from_ref(&action),
+            spec.requested_by,
+            now,
+            spec.expires_at,
+        )?;
+
+        insert_approval_records(&mut transaction, &request, std::slice::from_ref(&action)).await?;
+        transaction.commit().await?;
+
+        Ok(job)
+    }
+
+    async fn decide_and_resume(
+        &self,
+        tenant_id: &str,
+        approval_id: Uuid,
+        now: OffsetDateTime,
+        approver: Actor,
+        decision: Decision,
+        reason: Option<String>,
+    ) -> Result<(ApprovalRecord, Job), AdmissionError> {
+        let mut transaction = self.pool.begin().await?;
+        let request = request_by_id(&mut transaction, tenant_id, approval_id, true).await?;
+
+        if now >= request.expires_at {
+            return Err(ApprovalError::Expired.into());
+        }
+        let already: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM approval_decisions WHERE approval_id = $1")
+                .bind(approval_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+        if already.is_some() {
+            return Err(ApprovalError::AlreadyDecided.into());
+        }
+
+        let decision_record = ApprovalDecision::new(approval_id, approver, decision, reason, now)?;
+        sqlx::query(
+            "INSERT INTO approval_decisions
+             (id, approval_id, approver_sub, approver_iss, decision, reason,
+              decided_at, decision_hash)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(decision_record.id)
+        .bind(decision_record.approval_id)
+        .bind(&decision_record.approver.sub)
+        .bind(&decision_record.approver.iss)
+        .bind(decision_record.decision.as_str())
+        .bind(&decision_record.reason)
+        .bind(decision_record.decided_at)
+        .bind(decision_record.decision_hash.to_vec())
+        .execute(&mut *transaction)
+        .await?;
+
+        let row = match decision {
+            Decision::Allow => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE jobs
+                 SET state = 'queued', updated_at = now()
+                 WHERE tenant_id = $1 AND id = $2 AND state = 'awaiting_approval'
+                 RETURNING {COLUMNS}"
+                )))
+                .bind(tenant_id)
+                .bind(request.job_id)
+                .fetch_optional(&mut *transaction)
+                .await?
+            }
+            Decision::Deny => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE jobs
+                 SET state = 'failed', error_code = 'approval_denied',
+                     error_message = 'approval was denied', updated_at = now()
+                 WHERE tenant_id = $1 AND id = $2 AND state = 'awaiting_approval'
+                 RETURNING {COLUMNS}"
+                )))
+                .bind(tenant_id)
+                .bind(request.job_id)
+                .fetch_optional(&mut *transaction)
+                .await?
+            }
+        };
+        let Some(row) = row else {
+            return Err(AdmissionError::NotAwaiting);
+        };
+        let job = row_to_job(&row)?;
+
+        transaction.commit().await?;
+        let record = self.get(tenant_id, approval_id).await?;
+
+        Ok((record, job))
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct InMemoryApprovalStore {
     approvals: Arc<Mutex<HashMap<Uuid, ApprovalRecord>>>,

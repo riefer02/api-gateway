@@ -34,6 +34,11 @@ const MAX_SUBJECT_LEN: usize = 512;
 const MAX_TENANT_LEN: usize = 128;
 const MAX_CUSTOMER_LEN: usize = 128;
 const MAX_REQUEST_LEN: usize = 128;
+const MAX_ISSUER_LEN: usize = 512;
+const MAX_SCOPES: usize = 64;
+const MAX_SCOPE_LEN: usize = 256;
+const MAX_ROLES: usize = 64;
+const MAX_ROLE_LEN: usize = 128;
 
 #[async_trait]
 pub trait JwksProvider: Send + Sync {
@@ -244,6 +249,8 @@ pub struct JwtConfig {
     pub tenant_claim: String,
     pub customer_claim: String,
     pub parent_request_claim: String,
+    pub scope_claim: String,
+    pub roles_claim: String,
 }
 
 pub struct JwtValidator {
@@ -286,6 +293,18 @@ impl JwtValidator {
             .get(&self.config.parent_request_claim)
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let scopes = claim_list(
+            &raw.extra,
+            &self.config.scope_claim,
+            MAX_SCOPES,
+            MAX_SCOPE_LEN,
+        )?;
+        let roles = claim_list(
+            &raw.extra,
+            &self.config.roles_claim,
+            MAX_ROLES,
+            MAX_ROLE_LEN,
+        )?;
 
         let actor_ok = raw.act.as_ref().is_none_or(|actor| {
             !actor.sub.trim().is_empty()
@@ -296,7 +315,10 @@ impl JwtValidator {
                     .is_none_or(|iss| iss.len() <= MAX_SUBJECT_LEN)
         });
 
-        let within_bounds = !raw.sub.is_empty()
+        let within_bounds = !raw.iss.is_empty()
+            && raw.iss.len() <= MAX_ISSUER_LEN
+            && !raw.iss.chars().any(char::is_control)
+            && !raw.sub.is_empty()
             && raw.sub.len() <= MAX_SUBJECT_LEN
             && tenant_id.len() <= MAX_TENANT_LEN
             && parent_request_id
@@ -308,17 +330,60 @@ impl JwtValidator {
         }
 
         Ok(Claims {
+            issuer: raw.iss,
             subject: raw.sub,
             tenant_id,
             customer_id,
             parent_request_id,
+            scopes,
+            roles,
             actor: raw.act,
         })
     }
 }
 
+fn claim_list(
+    extra: &serde_json::Map<String, Value>,
+    name: &str,
+    max_items: usize,
+    max_len: usize,
+) -> Result<Vec<String>, AuthError> {
+    let Some(value) = extra.get(name) else {
+        return Ok(Vec::new());
+    };
+
+    let raw: Vec<&str> = match value {
+        Value::String(value) => value.split_whitespace().collect(),
+        Value::Array(values) => values
+            .iter()
+            .map(|value| value.as_str().ok_or(AuthError::Invalid))
+            .collect::<Result<_, _>>()?,
+        _ => return Err(AuthError::Invalid),
+    };
+    if raw.len() > max_items {
+        return Err(AuthError::Invalid);
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::with_capacity(raw.len());
+    for item in raw {
+        let item = item.trim();
+        if item.is_empty()
+            || item.len() > max_len
+            || item.chars().any(char::is_control)
+            || !seen.insert(item.to_owned())
+        {
+            return Err(AuthError::Invalid);
+        }
+        items.push(item.to_owned());
+    }
+
+    Ok(items)
+}
+
 #[derive(Deserialize)]
 struct RawClaims {
+    iss: String,
     sub: String,
     #[serde(default)]
     act: Option<Actor>,
@@ -459,6 +524,8 @@ mod tests {
             tenant_claim: "tenant".to_owned(),
             customer_claim: "customer_id".to_owned(),
             parent_request_claim: "parent_request_id".to_owned(),
+            scope_claim: "scope".to_owned(),
+            roles_claim: "roles".to_owned(),
         }
     }
 
@@ -502,6 +569,34 @@ mod tests {
                 .as_ref()
                 .map(|actor| actor.sub.as_str()),
             Some("runtime")
+        );
+    }
+
+    #[tokio::test]
+    async fn scopes_and_roles_are_bounded_and_parsed() {
+        let mut raw = claims();
+        raw["scope"] = json!("mcp:read data:read");
+        raw["roles"] = json!(["approver", "viewer"]);
+        let mapped = validator()
+            .validate(&token(&raw))
+            .await
+            .expect("valid");
+        assert_eq!(mapped.scopes, ["mcp:read", "data:read"]);
+        assert_eq!(mapped.roles, ["approver", "viewer"]);
+        assert_eq!(mapped.issuer, ISSUER);
+
+        let mut too_many = claims();
+        too_many["roles"] = json!(
+            (0..65)
+                .map(|index| format!("role-{index}"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            validator()
+                .validate(&token(&too_many))
+                .await
+                .unwrap_err(),
+            AuthError::Invalid
         );
     }
 

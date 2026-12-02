@@ -127,7 +127,8 @@ queued ──claim──► running ──terminal──► succeeded | failed |
 ```
 
 `expired` is a reserved state for a queue-age policy; v1 does not emit it.
-`awaiting_approval` is specified in ADR 0012 but is not in the transition table yet.
+`awaiting_approval` is in the transition table; approval moves it to queued and denial
+to failed. No worker or API path uses it yet.
 A claim is a lease: `claimed_by`, `lease_expires_at`, an `attempts` counter, and a
 `lease_id` fencing token. The execution timeout is validated below the lease, so
 a hung connector fails before another worker can claim the job. A worker that
@@ -149,9 +150,9 @@ validation still bound a stale key; only an unknown `kid` waits for a fetch.
 
 Migration `0010_approvals` and the runtime domain/store implement immutable action
 intents, approval requests and items, decisions, and consumptions, with append-only
-triggers. The job state machine has no `awaiting_approval` state, and no API route,
-worker checkpoint, dashboard, or connector calls the store. A write tool must not ship
-until that path and the atomic admission unit of work exist
+triggers. `awaiting_approval` and the atomic `AdmissionStore` methods exist, but no API
+route, worker checkpoint, dashboard, connector, or admission policy hook calls the
+store. A write tool must not ship until that path is wired
 ([ADR 0012](adr/0012-action-bound-approvals.md)).
 
 ### Runtime evidence
@@ -225,7 +226,7 @@ enabling write tools.
   leeway, and claim names are configuration. The connector is unconfigured and the
   egress proxy is not wired.
 - Approvals are a foundation: the domain, store, and `0010_approvals` exist, but the
-  `awaiting_approval` state, admission, API, worker checkpoint, dashboard, connector
-  caller, and independent retention/export do not. Write tools stay disabled.
+  admission policy hook, API, worker checkpoint, dashboard, connector caller, and
+  independent retention/export do not. Write tools stay disabled.
 - Contract tests assert required fields; they are not a full JSON Schema
   validator.

@@ -59,9 +59,10 @@ cross-service identity, event, metric, and lifecycle map is [telemetry.md](telem
 Approval state is runtime-local: `domain/approval.rs` owns the action id and canonical
 hashes, and `store/approval.rs` owns `action_intents`, `approval_requests`,
 `approval_request_items`, `approval_decisions`, and `approval_consumptions`. Nothing in
-`api`, `worker`, or `main` calls that store yet, and the job state machine has no
-`awaiting_approval` state, so approvals are a foundation rather than an enforced
-workflow.
+`api`, `worker`, or `main` calls that store yet. The job state machine now has
+`awaiting_approval`, and `AdmissionStore` provides atomic admission and decision
+transactions, but no HTTP route or worker checkpoint uses them, so approvals are a
+foundation rather than an enforced workflow.
 
 ## Module map and dependency direction
 

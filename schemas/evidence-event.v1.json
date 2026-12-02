@@ -96,7 +96,21 @@
     },
     "outcome": {
       "type": ["string", "null"],
-      "enum": ["admitted", "accepted", "started", "succeeded", "failed", "cancelled", "expired", null]
+      "enum": [
+        "admitted",
+        "accepted",
+        "started",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "expired",
+        "requested",
+        "granted",
+        "denied",
+        "consumed",
+        "revoked",
+        null
+      ]
     },
     "detail": {
       "type": "object",

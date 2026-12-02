@@ -1,9 +1,9 @@
 # ADR 0012 — Action-bound human approvals
 
-Status: accepted · 2026-12-02 · domain/store foundation landed; admission, API,
-worker checkpoint, dashboard, and connector caller are not wired. The next step is a
-transaction-scoped unit of work. Per-action and manifest are one primitive; UI phasing
-and policy details are open.
+Status: accepted · 2026-12-02 · domain/store foundation and the transaction-scoped
+admission/decision seam landed. The API, worker checkpoint, dashboard, connector caller,
+and independent retention are not wired. Per-action and manifest are one primitive; UI
+phasing and policy details are open.
 
 ## Context
 
@@ -244,34 +244,34 @@ v1 of this ADR is being built in slices:
   per-job reads, requester-subject checks in Postgres, redacted `Debug`, and the
   store-level invariant tests (decision single-use, consumption per attempt,
   changed-payload denial, tenant and expiry checks, trigger enforcement).
-- **Next (blocked on a unit of work):** the current stores each open their own
-  transaction, and the job id is minted inside `JobStore::create`. Atomic
-  admission needs the job id before the action id is built, and atomic
-  consume-and-transition needs one transaction across jobs and approvals. Build
-  a transaction-scoped port (job id supplied by the caller, `*_in(&mut Tx)`
-  methods, or a `UnitOfWork`) before the admission/decision API. `consume` must
-  also take the worker's `Claim` so a stale lease cannot spend an approval.
-- **Also next:** `awaiting_approval` state and transitions, the decision/resume
-  API with an approver role, the dashboard read model, per-item manifest
-  decisions (`approval_item_decisions`, additive), revocation rows (a new
-  `kind`/event, not an update), the connector checkpoint that returns "needs
-  approval", and an append-only outcome event. The current consumption row is
-  the reservation; it intentionally has no `outcome` column, because the
-  append-only trigger would reject the later update.
-- **Identity and grant prerequisites:** the runtime `Claims` type does not yet
-  carry `iss`, roles, or scopes, so an approval cannot record an approver issuer
-  or authorize an approver, and the runtime cannot check that an action stays
-  inside the caller's original grant. Map and validate those claims before the
-  decision API. "Approval gates, it never grants."
-- **Evidence:** `JobEvidence` is job-only and the evidence schema closes
-  `outcome` to job states. Add an approval-event constructor and extend the
-  outcome vocabulary in the same change as the first approval writer.
+- **Landed:** `awaiting_approval` in the job state machine, and the atomic
+  `AdmissionStore` seam: `create_with_approval` inserts the job, action, and
+  request in one transaction; `decide_and_resume` appends the decision and moves
+  the job to queued/failed in one transaction. The job id is minted before the
+  action inside that transaction. Runtime claims now carry issuer, scopes, and
+  roles; evidence has an approval constructor.
+- **Next:** the admission policy hook, decision/resume API with an approver
+  role, dashboard read model, per-item manifest decisions
+  (`approval_item_decisions`, additive), revocation rows (a new kind/event, not
+  an update), the connector checkpoint that returns "needs approval", an
+  append-only outcome event, and independent approval retention/export. The
+  consumption row is the reservation; it intentionally has no `outcome` column,
+  because the append-only trigger would reject the later update. The worker
+  consume path must take the worker's `Claim` so a stale lease cannot spend an
+  approval.
+- **Identity and grant enforcement:** `Claims` now carries `iss`, scopes, and
+  roles, so an approval can record an approver issuer and the API can require an
+  approver role. The runtime still does not check that an action stays inside the
+  caller's original scope grant; enforce that at admission and consumption
+  before the connector can write. "Approval gates, it never grants."
+- **Evidence:** `JobEvidence` has an approval constructor and the evidence schema
+  has the approval outcome vocabulary, but no approval emitter exists yet.
 - **Retention:** approvals currently cascade with terminal jobs. That is not a
   sufficient audit retention policy for real approvals; export them or give them
   independent retention before production write tools.
-- **Not enabled:** no write tool may ship until the API/worker path and the
-  atomic admission transaction land. The store foundation is not a silent
-  approval bypass: it has no connector caller yet.
+- **Not enabled:** no write tool may ship until the admission policy hook, API,
+  worker checkpoint, dashboard, and independent retention land. The store is not a
+  silent approval bypass: no connector caller exists yet.
 
 ## Open questions
 

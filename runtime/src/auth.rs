@@ -18,10 +18,17 @@ use crate::domain::Actor;
 /// The identity the runtime acts for, parsed from a validated token.
 #[derive(Clone, Debug)]
 pub struct Claims {
+    /// The token issuer. Kept so an approver or evidence actor can carry the
+    /// issuer, not just the subject string.
+    pub issuer: String,
     pub subject: String,
     pub tenant_id: String,
     pub customer_id: Option<String>,
     pub parent_request_id: Option<String>,
+    /// Bounded scopes from the configured scope claim.
+    pub scopes: Vec<String>,
+    /// Bounded roles/groups from the configured roles claim.
+    pub roles: Vec<String>,
     /// The delegation chain (`act`), when the IdP issues one.
     pub actor: Option<Actor>,
 }
@@ -82,10 +89,13 @@ mod tests {
 
     fn claims() -> Claims {
         Claims {
+            issuer: "https://issuer.test".to_owned(),
             subject: "user-1".to_owned(),
             tenant_id: "acme".to_owned(),
             customer_id: None,
             parent_request_id: None,
+            scopes: Vec::new(),
+            roles: Vec::new(),
             actor: None,
         }
     }

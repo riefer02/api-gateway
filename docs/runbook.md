@@ -434,11 +434,12 @@ listener and called directly today; the gateway does not proxy job traffic yet.
   keys. A replay after retention starts a new job by design.
 - **Cancellation.** `DELETE /jobs/{id}` is tenant-scoped and idempotent. It marks the job
   cancelled; a connector already running is not interrupted in v1.
-- **Approvals.** The domain/store foundation and `0010_approvals` are in place:
-  immutable action intents, requests, decisions, and consumptions with append-only
-  triggers. There is no `awaiting_approval` state, approval API, worker checkpoint,
-  dashboard, or connector caller, and approvals cascade with job retention. Write tools
-  stay disabled until those land (ADR 0012).
+- **Approvals.** The domain/store foundation, `0010_approvals`, `awaiting_approval`,
+  and atomic admission/decision store methods are in place: immutable action intents,
+  requests, decisions, and consumptions with append-only triggers. There is no approval
+  policy hook, API route, worker checkpoint, dashboard, or connector caller, and
+  approvals cascade with job retention. Write tools stay disabled until those land
+  (ADR 0012).
 - **Migration.** Runtime migrations apply on boot from `runtime/migrations`; the runtime
   never reads the gateway database.
 

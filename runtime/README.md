@@ -64,6 +64,8 @@ this database.
 | `RUNTIME_TENANT_CLAIM` | `tenant` | Claim mapped to the job tenant |
 | `RUNTIME_CUSTOMER_CLAIM` | `customer_id` | Claim mapped to the data partition |
 | `RUNTIME_PARENT_REQUEST_CLAIM` | `parent_request_id` | Claim mapped to the gateway request |
+| `RUNTIME_SCOPE_CLAIM` | `scope` | Space-delimited scope claim (for example Entra uses `scp`) |
+| `RUNTIME_ROLES_CLAIM` | `roles` | Role/group claim used for approver authorization |
 | `RUNTIME_WORKER_ID` | `runtime-<pid>` | Lease owner shown in the database |
 | `RUNTIME_WORKER_CONCURRENCY` | `4` | Jobs executed concurrently per process |
 | `RUNTIME_DB_MAX_CONNECTIONS` | `10` | Pool size; must exceed the worker concurrency |
@@ -86,11 +88,12 @@ gets `LeaseLost` and cannot overwrite the live attempt's terminal state.
 `domain/approval.rs` and `store/approval.rs` implement immutable action intents,
 payload-bound canonical hashes, approval requests and items, decisions, and
 consumptions, with migration `0010_approvals` and append-only triggers. This is a
-foundation, not a workflow: no admission, API route, worker checkpoint, dashboard, or
-connector calls the store, and the job state machine has no `awaiting_approval` state.
-Write tools stay disabled until that path and the atomic admission unit of work exist.
-Approval rows also cascade from job retention; independent retention or export is
-required before production write tools (ADR 0012).
+foundation plus the atomic admission/decision seam (`create_with_approval`,
+`decide_and_resume`) and the `awaiting_approval` job state. It is still not a workflow:
+no admission policy hook, API route, worker checkpoint, dashboard, or connector calls
+the store. Write tools stay disabled until that path exists. Approval rows also cascade
+from job retention; independent retention or export is required before production write
+tools (ADR 0012).
 
 ## Mock identity provider (development only)
 
@@ -136,7 +139,8 @@ commented `OAUTH_*` block in `.env.example`.
 
 Configuration: `MOCK_IDP_BIND`, `MOCK_IDP_ISSUER`, `MOCK_IDP_GATEWAY_AUDIENCE`,
 `MOCK_IDP_RUNTIME_AUDIENCE`, `MOCK_IDP_TENANT`, `MOCK_IDP_CUSTOMER`,
-`MOCK_IDP_SCOPE`, `MOCK_IDP_TOKEN_TTL_SECS`, and `MOCK_IDP_ALLOW_REMOTE`. The
+`MOCK_IDP_SCOPE`, `MOCK_IDP_ROLES` (space-delimited, default `approver`),
+`MOCK_IDP_TOKEN_TTL_SECS`, and `MOCK_IDP_ALLOW_REMOTE`. The
 key lives in [`fixtures/`](fixtures/) and is public by design.
 
 Not implemented here: refresh tokens and job-bound claims (`job_id`, `run_id`).
@@ -188,10 +192,11 @@ the database path against a separate `api_runtime` database.
 
 - `engine::UnconfiguredConnector` fails every job rather than pretending to
   execute one. The first real connector is the next slice.
-- Approvals have a domain/store foundation but no admission, API, worker
-  checkpoint, dashboard, or connector caller, and no `awaiting_approval` state
-  (see above). Checkpoints (`progress`) and the egress proxy are also not wired.
-  Write tools do not ship without a payload-bound, wired approval.
+- Approvals have a domain/store foundation, `awaiting_approval`, and atomic
+  admission/decision methods, but no admission policy hook, API, worker checkpoint,
+  dashboard, or connector caller (see above). Checkpoints (`progress`) and the egress
+  proxy are also not wired. Write tools do not ship without a payload-bound, wired
+  approval.
 - Cancellation is observed between claims, not by a running connector: a
   `DELETE` on `running` marks the job cancelled and the worker's terminal write
   loses the fence, but the connector runs to completion. A cooperative

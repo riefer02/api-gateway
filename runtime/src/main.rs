@@ -79,6 +79,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tenant_claim: config.tenant_claim.clone(),
             customer_claim: config.customer_claim.clone(),
             parent_request_claim: config.parent_request_claim.clone(),
+            scope_claim: config.scope_claim.clone(),
+            roles_claim: config.roles_claim.clone(),
         },
         jwks,
     ));

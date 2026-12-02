@@ -267,9 +267,9 @@ components:
     JobState:
       type: string
       description: |
-        `queued` and `running` are non-terminal. `succeeded`, `failed`,
-        `cancelled`, and `expired` are terminal.
-      enum: [queued, running, succeeded, failed, cancelled, expired]
+        `queued`, `running`, and `awaiting_approval` are non-terminal.
+        `succeeded`, `failed`, `cancelled`, and `expired` are terminal.
+      enum: [queued, running, awaiting_approval, succeeded, failed, cancelled, expired]
     Progress:
       type: object
       additionalProperties: false
