@@ -61,10 +61,11 @@ impl<'a> EvidenceView<'a> {
     pub(crate) fn from_entry(entry: &'a DataAuditEntry, environment: &'a str) -> Self {
         // Prefer the producer's recorded metadata. A fallback is needed only
         // for rows written before the sink stamped it.
-        let environment = detail_str(&entry.detail, "environment").unwrap_or(environment);
+        let environment = detail_str(&entry.event.detail, "environment").unwrap_or(environment);
         let version =
-            detail_str(&entry.detail, "service_version").unwrap_or(env!("CARGO_PKG_VERSION"));
+            detail_str(&entry.event.detail, "service_version").unwrap_or(env!("CARGO_PKG_VERSION"));
         let schema_version = entry
+            .event
             .detail
             .get("schema_version")
             .and_then(Value::as_u64)
@@ -77,6 +78,7 @@ impl<'a> EvidenceView<'a> {
             // parallel notion of "which audit event is this".
             event_id: entry.event_id(),
             occurred_at: entry
+                .event
                 .occurred_at
                 .format(&Rfc3339)
                 .unwrap_or_default(),
@@ -85,21 +87,22 @@ impl<'a> EvidenceView<'a> {
                 version,
             },
             environment,
-            tenant_id: &entry.tenant_id,
-            subject: entry.subject.as_deref(),
+            tenant_id: &entry.event.tenant_id,
+            subject: entry.event.subject.as_deref(),
             actor: entry
+                .event
                 .assistant
                 .as_deref()
                 .map(|sub| Actor { sub, iss: None }),
-            request_id: entry.request_id.as_deref(),
-            run_id: entry.run_id.as_deref(),
-            job_id: detail_str(&entry.detail, "job_id"),
-            trace_id: entry.trace_id.as_deref(),
-            span_id: entry.span_id.as_deref(),
+            request_id: entry.event.request_id.as_deref(),
+            run_id: entry.event.run_id.as_deref(),
+            job_id: detail_str(&entry.event.detail, "job_id"),
+            trace_id: entry.event.trace_id.as_deref(),
+            span_id: entry.event.span_id.as_deref(),
             event_type: GATEWAY_EVENT_TYPE,
-            decision: &entry.decision,
-            rule: entry.sequence_rule.as_deref(),
-            detail: without_promoted_fields(&entry.detail),
+            decision: &entry.event.decision,
+            rule: entry.event.sequence_rule.as_deref(),
+            detail: without_promoted_fields(&entry.event.detail),
         }
     }
 }
@@ -130,24 +133,26 @@ mod tests {
     fn entry() -> DataAuditEntry {
         DataAuditEntry {
             id: 42,
-            occurred_at: time::OffsetDateTime::now_utc(),
-            tenant_id: "tenant-a".to_owned(),
-            subject: Some("user-1".to_owned()),
-            assistant: Some("client-1".to_owned()),
-            auth_method: "oauth".to_owned(),
-            mcp_method: Some("tools/call".to_owned()),
-            route_id: Some("mcp".to_owned()),
-            tool_name: Some("search".to_owned()),
-            decision: "allow".to_owned(),
-            status: Some(200),
-            latency_ms: Some(3),
-            request_id: Some("req-1".to_owned()),
-            token_id: None,
-            run_id: Some("run-1".to_owned()),
-            sequence_rule: Some("max_calls".to_owned()),
-            trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".to_owned()),
-            span_id: Some("00f067aa0ba902b7".to_owned()),
-            detail: serde_json::json!({}),
+            event: crate::audit::DataAuditEvent {
+                occurred_at: time::OffsetDateTime::now_utc(),
+                tenant_id: "tenant-a".to_owned(),
+                subject: Some("user-1".to_owned()),
+                assistant: Some("client-1".to_owned()),
+                auth_method: "oauth".to_owned(),
+                mcp_method: Some("tools/call".to_owned()),
+                route_id: Some("mcp".to_owned()),
+                tool_name: Some("search".to_owned()),
+                decision: "allow".to_owned(),
+                status: Some(200),
+                latency_ms: Some(3),
+                request_id: Some("req-1".to_owned()),
+                token_id: None,
+                run_id: Some("run-1".to_owned()),
+                sequence_rule: Some("max_calls".to_owned()),
+                trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".to_owned()),
+                span_id: Some("00f067aa0ba902b7".to_owned()),
+                detail: serde_json::json!({}),
+            },
         }
     }
 
@@ -180,8 +185,8 @@ mod tests {
     #[test]
     fn producer_metadata_beats_the_exporter_defaults() {
         let mut entry = entry();
-        entry.run_id = Some("run-1".to_owned());
-        entry.detail = serde_json::json!({
+        entry.event.run_id = Some("run-1".to_owned());
+        entry.event.detail = serde_json::json!({
             "environment": "staging",
             "service_version": "9.9.9"
         });
@@ -206,14 +211,14 @@ mod tests {
     #[test]
     fn the_envelope_omits_absent_optional_fields() {
         let mut entry = entry();
-        entry.subject = None;
-        entry.assistant = None;
-        entry.request_id = None;
-        entry.run_id = None;
-        entry.sequence_rule = None;
-        entry.trace_id = None;
-        entry.span_id = None;
-        entry.detail = serde_json::json!({});
+        entry.event.subject = None;
+        entry.event.assistant = None;
+        entry.event.request_id = None;
+        entry.event.run_id = None;
+        entry.event.sequence_rule = None;
+        entry.event.trace_id = None;
+        entry.event.span_id = None;
+        entry.event.detail = serde_json::json!({});
 
         let value =
             serde_json::to_value(EvidenceView::from_entry(&entry, "test")).expect("serialized");

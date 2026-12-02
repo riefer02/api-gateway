@@ -788,19 +788,26 @@ async fn the_data_audit_read_model_exposes_the_promoted_columns() {
         .expect("read audit");
 
     assert_eq!(entries.items.len(), 1);
-    assert_eq!(entries.items[0].run_id.as_deref(), Some("run-1"));
+    assert_eq!(entries.items[0].event.run_id.as_deref(), Some("run-1"));
     assert_eq!(
         entries.items[0]
+            .event
             .sequence_rule
             .as_deref(),
         Some("max_calls")
     );
     assert_eq!(
-        entries.items[0].trace_id.as_deref(),
+        entries.items[0]
+            .event
+            .trace_id
+            .as_deref(),
         Some("4bf92f3577b34da6a3ce929d0e0e4736")
     );
     assert_eq!(
-        entries.items[0].span_id.as_deref(),
+        entries.items[0]
+            .event
+            .span_id
+            .as_deref(),
         Some("00f067aa0ba902b7")
     );
 

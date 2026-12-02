@@ -1203,26 +1203,31 @@ async fn list_data_audit(
         items: entries
             .items
             .into_iter()
-            .map(|entry| DataAuditView {
-                event_id: entry.event_id(),
-                occurred_at: entry.occurred_at.to_string(),
-                tenant_id: entry.tenant_id,
-                subject: entry.subject,
-                assistant: entry.assistant,
-                auth_method: entry.auth_method,
-                mcp_method: entry.mcp_method,
-                route_id: entry.route_id,
-                tool_name: entry.tool_name,
-                decision: entry.decision,
-                status: entry.status,
-                latency_ms: entry.latency_ms,
-                request_id: entry.request_id,
-                token_id: entry.token_id,
-                run_id: entry.run_id,
-                sequence_rule: entry.sequence_rule,
-                trace_id: entry.trace_id,
-                span_id: entry.span_id,
-                detail: entry.detail,
+            .map(|entry| {
+                let event_id = entry.event_id();
+                let event = entry.event;
+
+                DataAuditView {
+                    event_id,
+                    occurred_at: event.occurred_at.to_string(),
+                    tenant_id: event.tenant_id,
+                    subject: event.subject,
+                    assistant: event.assistant,
+                    auth_method: event.auth_method,
+                    mcp_method: event.mcp_method,
+                    route_id: event.route_id,
+                    tool_name: event.tool_name,
+                    decision: event.decision,
+                    status: event.status,
+                    latency_ms: event.latency_ms,
+                    request_id: event.request_id,
+                    token_id: event.token_id,
+                    run_id: event.run_id,
+                    sequence_rule: event.sequence_rule,
+                    trace_id: event.trace_id,
+                    span_id: event.span_id,
+                    detail: event.detail,
+                }
             })
             .collect(),
         next_cursor: entries.next_cursor,

@@ -605,18 +605,20 @@ async fn run_audit_command(
             }
 
             for entry in &entries.items {
+                let event = &entry.event;
+
                 println!(
                     "{:<32} {:<12} {:<20} {:<18} {:<8} {}",
-                    entry.occurred_at.to_string(),
-                    entry.tenant_id,
-                    entry.subject.as_deref().unwrap_or("-"),
-                    entry
+                    event.occurred_at.to_string(),
+                    event.tenant_id,
+                    event.subject.as_deref().unwrap_or("-"),
+                    event
                         .tool_name
                         .as_deref()
-                        .or(entry.mcp_method.as_deref())
+                        .or(event.mcp_method.as_deref())
                         .unwrap_or("-"),
-                    entry.decision,
-                    entry
+                    event.decision,
+                    event
                         .status
                         .map(|status| status.to_string())
                         .unwrap_or_else(|| "-".to_owned())
@@ -625,7 +627,7 @@ async fn run_audit_command(
                 // Claims and the caller's run id are the point of recording
                 // them; printing them only when present keeps the common line
                 // readable. Envelope metadata alone is not worth a line.
-                let has_detail = entry
+                let has_detail = event
                     .detail
                     .as_object()
                     .is_some_and(|detail| {
@@ -642,7 +644,7 @@ async fn run_audit_command(
                     });
 
                 if has_detail {
-                    println!("  {}", entry.detail);
+                    println!("  {}", event.detail);
                 }
             }
 

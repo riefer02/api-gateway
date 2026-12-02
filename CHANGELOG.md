@@ -5,6 +5,13 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Changed
+
+- **The data-audit write and read models share one field definition.** A
+  `DataAuditEvent` is the event; `DataAuditEntry` adds the durable row id. Status and
+  latency are explicit `Option`s because old rows can lack them. No migration or
+  envelope change.
+
 ### Security
 
 - **An admin token belongs to exactly one identity.** Two `ADMIN_TOKENS` entries that

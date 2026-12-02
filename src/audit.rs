@@ -9,14 +9,13 @@ use std::{pin::Pin, sync::Arc, task::Poll, time::Duration};
 
 use axum::body::{BodyDataStream, Bytes};
 use futures_core::Stream;
-use sqlx::{PgPool, QueryBuilder};
+use sqlx::{PgPool, QueryBuilder, Row as _, postgres::PgRow};
 use tokio::sync::mpsc;
 
-/// What one proxied call did, in the terms a security team asks for.
+/// One proxy call, in the terms a security team asks for.
 ///
-/// This is the write model. [`DataAuditEntry`] is the read model; the evidence
-/// envelope projects through one shared field set. Add a field to both, the
-/// projection, and the schema in one change.
+/// This is the one field definition. `DataAuditEntry` adds the durable row id;
+/// status and latency are nullable only because old rows predate a value.
 #[derive(Clone, Debug)]
 pub(crate) struct DataAuditEvent {
     /// When the call finished, not when the batch reached Postgres.
@@ -24,13 +23,15 @@ pub(crate) struct DataAuditEvent {
     pub(crate) tenant_id: String,
     pub(crate) subject: Option<String>,
     pub(crate) assistant: Option<String>,
-    pub(crate) auth_method: &'static str,
+    pub(crate) auth_method: String,
     pub(crate) mcp_method: Option<String>,
     pub(crate) route_id: Option<String>,
     pub(crate) tool_name: Option<String>,
-    pub(crate) decision: &'static str,
-    pub(crate) status: u16,
-    pub(crate) latency_ms: u64,
+    pub(crate) decision: String,
+    /// Nullable only for rows written before the column carried a value;
+    /// `AuditDraft::finish` always sets `Some`.
+    pub(crate) status: Option<u16>,
+    pub(crate) latency_ms: Option<u32>,
     pub(crate) request_id: Option<String>,
     pub(crate) token_id: Option<String>,
     /// Correlation and policy keys promoted from the free-form detail.
@@ -47,36 +48,13 @@ pub(crate) struct DataAuditEvent {
 /// stay in v1; a breaking shape change bumps this.
 pub(crate) const EVIDENCE_SCHEMA_VERSION: u8 = 1;
 
-/// One data-plane call, as read back by an operator or SIEM exporter.
-///
-/// This is the read model. [`DataAuditEvent`] is the write model; the fields
-/// differ only where storage does (owned strings, nullable columns). Add a
-/// field to both, the evidence projection, and the schema in one change.
-#[derive(Debug)]
+/// A stored event: the durable row identity plus the event itself.
+#[derive(Clone, Debug)]
 pub(crate) struct DataAuditEntry {
     /// The durable row identity. The evidence envelope uses this as its
     /// `event_id`; it is not a request or run id.
     pub(crate) id: i64,
-    pub(crate) occurred_at: time::OffsetDateTime,
-    pub(crate) tenant_id: String,
-    pub(crate) subject: Option<String>,
-    pub(crate) assistant: Option<String>,
-    pub(crate) auth_method: String,
-    pub(crate) mcp_method: Option<String>,
-    pub(crate) route_id: Option<String>,
-    pub(crate) tool_name: Option<String>,
-    pub(crate) decision: String,
-    pub(crate) status: Option<u16>,
-    pub(crate) latency_ms: Option<u32>,
-    pub(crate) request_id: Option<String>,
-    pub(crate) token_id: Option<String>,
-    pub(crate) run_id: Option<String>,
-    pub(crate) sequence_rule: Option<String>,
-    pub(crate) trace_id: Option<String>,
-    pub(crate) span_id: Option<String>,
-    /// Configured claims and the producer metadata. Promoted fields are
-    /// columns; identifiers only.
-    pub(crate) detail: serde_json::Value,
+    pub(crate) event: DataAuditEvent,
 }
 
 impl DataAuditEntry {
@@ -84,6 +62,38 @@ impl DataAuditEntry {
     /// row id with a producer prefix; it is not a request or run id.
     pub(crate) fn event_id(&self) -> String {
         format!("data-audit-{}", self.id)
+    }
+
+    /// Decode one stored row. Kept here so the write and read shapes cannot
+    /// drift into two column lists.
+    pub(crate) fn from_row(row: PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            event: DataAuditEvent {
+                occurred_at: row.try_get("occurred_at")?,
+                tenant_id: row.try_get("tenant_id")?,
+                subject: row.try_get("subject")?,
+                assistant: row.try_get("assistant")?,
+                auth_method: row.try_get("auth_method")?,
+                mcp_method: row.try_get("mcp_method")?,
+                route_id: row.try_get("route_id")?,
+                tool_name: row.try_get("tool_name")?,
+                decision: row.try_get("decision")?,
+                status: row
+                    .try_get::<Option<i16>, _>("status")?
+                    .and_then(|status| u16::try_from(status).ok()),
+                latency_ms: row
+                    .try_get::<Option<i32>, _>("latency_ms")?
+                    .and_then(|latency| u32::try_from(latency).ok()),
+                request_id: row.try_get("request_id")?,
+                token_id: row.try_get("token_id")?,
+                run_id: row.try_get("run_id")?,
+                sequence_rule: row.try_get("sequence_rule")?,
+                trace_id: row.try_get("trace_id")?,
+                span_id: row.try_get("span_id")?,
+                detail: row.try_get("detail")?,
+            },
+        })
     }
 }
 
@@ -190,13 +200,13 @@ impl AuditDraft {
             tenant_id,
             subject: self.subject,
             assistant: self.assistant,
-            auth_method,
+            auth_method: auth_method.to_owned(),
             mcp_method: self.mcp_method,
             route_id: Some(route_id),
             tool_name: self.tool_name,
-            decision,
-            status,
-            latency_ms: u64::try_from(latency.as_millis()).unwrap_or(u64::MAX),
+            decision: decision.to_owned(),
+            status: Some(status),
+            latency_ms: Some(u32::try_from(latency.as_millis()).unwrap_or(u32::MAX)),
             request_id: crate::request_context::current(),
             token_id: self.token_id,
             run_id,
@@ -339,7 +349,7 @@ impl CompletionAudit {
         match completion {
             Completion::Complete => {}
             Completion::StreamError => {
-                event.decision = "deny";
+                event.decision = "deny".to_owned();
 
                 if let Some(detail) = event.detail.as_object_mut() {
                     detail.insert("stream_error".to_owned(), serde_json::Value::Bool(true));
@@ -356,7 +366,8 @@ impl CompletionAudit {
         }
 
         event.occurred_at = time::OffsetDateTime::now_utc();
-        event.latency_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        event.latency_ms =
+            Some(u32::try_from(self.started.elapsed().as_millis()).unwrap_or(u32::MAX));
         self.sink.record(event);
     }
 }
@@ -476,13 +487,21 @@ async fn insert(pool: &PgPool, events: &[DataAuditEvent]) -> Result<(), sqlx::Er
             .push_bind(&event.tenant_id)
             .push_bind(&event.subject)
             .push_bind(&event.assistant)
-            .push_bind(event.auth_method)
+            .push_bind(&event.auth_method)
             .push_bind(&event.mcp_method)
             .push_bind(&event.route_id)
             .push_bind(&event.tool_name)
-            .push_bind(event.decision)
-            .push_bind(i16::try_from(event.status).unwrap_or(0))
-            .push_bind(i32::try_from(event.latency_ms).unwrap_or(i32::MAX))
+            .push_bind(&event.decision)
+            .push_bind(
+                event
+                    .status
+                    .map(|status| i16::try_from(status).unwrap_or(0)),
+            )
+            .push_bind(
+                event
+                    .latency_ms
+                    .map(|latency| i32::try_from(latency).unwrap_or(i32::MAX)),
+            )
             .push_bind(&event.request_id)
             .push_bind(&event.token_id)
             .push_bind(&event.run_id)
@@ -792,13 +811,13 @@ mod tests {
             tenant_id: "acme".to_owned(),
             subject: None,
             assistant: None,
-            auth_method: "oauth",
+            auth_method: "oauth".to_owned(),
             mcp_method: None,
             route_id: None,
             tool_name: None,
-            decision: "allow",
-            status: 200,
-            latency_ms: 1,
+            decision: "allow".to_owned(),
+            status: Some(200),
+            latency_ms: Some(1),
             request_id: None,
             token_id: None,
             run_id: None,

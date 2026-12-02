@@ -160,73 +160,14 @@ impl AdminService {
         let entries = rows
             .into_iter()
             .map(|row| {
-                let occurred_at: OffsetDateTime = row
-                    .try_get("occurred_at")
-                    .map_err(AdminError::Store)?;
-                let id: i64 = row
-                    .try_get("id")
-                    .map_err(AdminError::Store)?;
+                let entry = DataAuditEntry::from_row(row).map_err(AdminError::Store)?;
+                let cursor = encode_timestamp_cursor(
+                    CursorKind::DataAudit,
+                    entry.event.occurred_at,
+                    &entry.id.to_string(),
+                );
 
-                Ok((
-                    DataAuditEntry {
-                        id,
-                        occurred_at,
-                        tenant_id: row
-                            .try_get("tenant_id")
-                            .map_err(AdminError::Store)?,
-                        subject: row
-                            .try_get("subject")
-                            .map_err(AdminError::Store)?,
-                        assistant: row
-                            .try_get("assistant")
-                            .map_err(AdminError::Store)?,
-                        auth_method: row
-                            .try_get("auth_method")
-                            .map_err(AdminError::Store)?,
-                        mcp_method: row
-                            .try_get("mcp_method")
-                            .map_err(AdminError::Store)?,
-                        route_id: row
-                            .try_get("route_id")
-                            .map_err(AdminError::Store)?,
-                        tool_name: row
-                            .try_get("tool_name")
-                            .map_err(AdminError::Store)?,
-                        decision: row
-                            .try_get("decision")
-                            .map_err(AdminError::Store)?,
-                        status: row
-                            .try_get::<Option<i16>, _>("status")
-                            .map_err(AdminError::Store)?
-                            .and_then(|status| u16::try_from(status).ok()),
-                        latency_ms: row
-                            .try_get::<Option<i32>, _>("latency_ms")
-                            .map_err(AdminError::Store)?
-                            .and_then(|latency| u32::try_from(latency).ok()),
-                        request_id: row
-                            .try_get("request_id")
-                            .map_err(AdminError::Store)?,
-                        token_id: row
-                            .try_get("token_id")
-                            .map_err(AdminError::Store)?,
-                        run_id: row
-                            .try_get("run_id")
-                            .map_err(AdminError::Store)?,
-                        sequence_rule: row
-                            .try_get("sequence_rule")
-                            .map_err(AdminError::Store)?,
-                        trace_id: row
-                            .try_get("trace_id")
-                            .map_err(AdminError::Store)?,
-                        span_id: row
-                            .try_get("span_id")
-                            .map_err(AdminError::Store)?,
-                        detail: row
-                            .try_get("detail")
-                            .map_err(AdminError::Store)?,
-                    },
-                    encode_timestamp_cursor(CursorKind::DataAudit, occurred_at, &id.to_string()),
-                ))
+                Ok((entry, cursor))
             })
             .collect::<Result<Vec<_>, AdminError>>()?;
 
