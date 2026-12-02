@@ -16,8 +16,8 @@ use uuid::Uuid;
 
 use crate::domain::{
     ActionId, ActionIntent, Actor, ApprovalConsumption, ApprovalDecision, ApprovalError,
-    ApprovalItem, ApprovalMode, ApprovalRecord, ApprovalRequest, ApprovalSummary, Decision, Job,
-    JobState, NewJob, RiskClass,
+    ApprovalEvent, ApprovalEventKind, ApprovalItem, ApprovalItemDecision, ApprovalMode,
+    ApprovalRecord, ApprovalRequest, ApprovalSummary, Decision, Job, JobState, NewJob, RiskClass,
 };
 use crate::store::postgres::{COLUMNS, PgJobStore, row_to_job};
 use crate::store::{Claim, StoreError};
@@ -57,9 +57,16 @@ pub struct NewApproval {
 pub struct ApprovalSpec {
     pub mode: ApprovalMode,
     pub risk_classes: Vec<RiskClass>,
+    pub scopes: Vec<String>,
     pub requested_by: Actor,
     pub policy_version: String,
     pub step_id: String,
+    pub expires_at: OffsetDateTime,
+}
+
+#[derive(Clone)]
+pub struct ParkSpec {
+    pub requested_by: Actor,
     pub expires_at: OffsetDateTime,
 }
 
@@ -73,6 +80,8 @@ pub enum AdmissionError {
     Job(StoreError),
     #[error("job is not awaiting approval")]
     NotAwaiting,
+    #[error("job is not running")]
+    NotRunning,
     #[error("requester does not own the job")]
     Requester,
     #[error("an existing job has no approval")]
@@ -90,30 +99,6 @@ impl From<StoreError> for AdmissionError {
 }
 
 #[async_trait]
-pub trait AdmissionStore: Send + Sync {
-    /// Insert the job, action intent, and approval request in one transaction.
-    /// An idempotent job replay returns the existing job and creates no second
-    /// approval.
-    async fn create_with_approval(
-        &self,
-        new: NewJob,
-        spec: ApprovalSpec,
-    ) -> Result<(Job, ApprovalRecord), AdmissionError>;
-
-    /// Append the decision and move the job out of `awaiting_approval` in one
-    /// transaction. A denial fails the job with `approval_denied`.
-    async fn decide_and_resume(
-        &self,
-        tenant_id: &str,
-        approval_id: Uuid,
-        now: OffsetDateTime,
-        approver: Actor,
-        decision: Decision,
-        reason: Option<String>,
-    ) -> Result<(ApprovalRecord, Job), AdmissionError>;
-}
-
-#[async_trait]
 pub trait ApprovalStore: Send + Sync {
     async fn create(&self, new: NewApproval) -> Result<ApprovalRecord, ApprovalStoreError>;
     async fn get(&self, tenant_id: &str, id: Uuid) -> Result<ApprovalRecord, ApprovalStoreError>;
@@ -121,6 +106,19 @@ pub trait ApprovalStore: Send + Sync {
         &self,
         tenant_id: &str,
         id: Uuid,
+        now: OffsetDateTime,
+        approver: Actor,
+        decision: Decision,
+        reason: Option<String>,
+    ) -> Result<ApprovalRecord, ApprovalStoreError>;
+    /// Append a per-item decision for a manifest. It does not move the job;
+    /// the request decision remains the release gate.
+    #[allow(clippy::too_many_arguments)]
+    async fn decide_item(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        action_id: &ActionId,
         now: OffsetDateTime,
         approver: Actor,
         decision: Decision,
@@ -135,6 +133,29 @@ pub trait ApprovalStore: Send + Sync {
         attempt: u32,
         claim: &Claim,
     ) -> Result<ApprovalConsumption, ApprovalStoreError>;
+    /// Append a revocation event. The caller owns the job transition; the
+    /// store refuses a second revocation.
+    async fn revoke(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        now: OffsetDateTime,
+        actor: Actor,
+        reason: Option<String>,
+    ) -> Result<ApprovalRecord, ApprovalStoreError>;
+    /// Append the connector outcome for a consumed attempt. One outcome per
+    /// `(action_id, attempt)`; a duplicate returns the first row.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_outcome(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        action: &ActionIntent,
+        attempt: u32,
+        succeeded: bool,
+        error_code: Option<String>,
+        now: OffsetDateTime,
+    ) -> Result<ApprovalEvent, ApprovalStoreError>;
     async fn pending(
         &self,
         tenant_id: &str,
@@ -148,12 +169,62 @@ pub trait ApprovalStore: Send + Sync {
     ) -> Result<Vec<ApprovalRecord>, ApprovalStoreError>;
 }
 
+#[async_trait]
+pub trait AdmissionStore: Send + Sync {
+    async fn create_with_approval(
+        &self,
+        new: NewJob,
+        spec: ApprovalSpec,
+    ) -> Result<(Job, ApprovalRecord), AdmissionError>;
+
+    async fn decide_and_resume(
+        &self,
+        tenant_id: &str,
+        approval_id: Uuid,
+        now: OffsetDateTime,
+        approver: Actor,
+        decision: Decision,
+        reason: Option<String>,
+    ) -> Result<(ApprovalRecord, Job), AdmissionError>;
+
+    /// Atomically create an approval request and move a claimed running job to
+    /// `awaiting_approval`, releasing the lease. A stale claim is rejected.
+    async fn park_for_approval(
+        &self,
+        job: &Job,
+        claim: &Claim,
+        actions: Vec<ActionIntent>,
+        spec: ParkSpec,
+    ) -> Result<(Job, ApprovalRecord), AdmissionError>;
+
+    /// Append a revocation and fail a waiting/queued job in one transaction.
+    /// A running or terminal job is returned unchanged after the event.
+    async fn revoke_and_fail(
+        &self,
+        tenant_id: &str,
+        approval_id: Uuid,
+        now: OffsetDateTime,
+        actor: Actor,
+        reason: Option<String>,
+    ) -> Result<(ApprovalRecord, Job), AdmissionError>;
+
+    /// Fail jobs whose undecided approval has expired. Returns the updated
+    /// records so the caller can emit evidence and metrics.
+    async fn expire_overdue(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<(ApprovalRecord, Job)>, AdmissionError>;
+}
+
 impl ApprovalRecord {
     fn from_parts(
         request: ApprovalRequest,
         items: Vec<ApprovalItem>,
         decision: Option<ApprovalDecision>,
+        item_decisions: Vec<ApprovalItemDecision>,
         consumptions: Vec<ApprovalConsumption>,
+        events: Vec<ApprovalEvent>,
     ) -> Result<Self, ApprovalStoreError> {
         if items.is_empty() {
             return Err(ApprovalStoreError::Corrupt("empty approval"));
@@ -184,12 +255,37 @@ impl ApprovalRecord {
         if !request.verify_manifest(&actions) {
             return Err(ApprovalStoreError::Corrupt("manifest hash"));
         }
+        if events.iter().any(|event| {
+            event.approval_id != request.id
+                || !event.verify_hash()
+                || event
+                    .action_id
+                    .as_ref()
+                    .is_some_and(|id| {
+                        !actions
+                            .iter()
+                            .any(|action| &action.id == id)
+                    })
+        }) {
+            return Err(ApprovalStoreError::Corrupt("approval event"));
+        }
+        if item_decisions.iter().any(|decision| {
+            decision.approval_id != request.id
+                || !decision.verify_hash()
+                || !actions
+                    .iter()
+                    .any(|action| action.id == decision.action_id)
+        }) {
+            return Err(ApprovalStoreError::Corrupt("approval item decision"));
+        }
 
         Ok(Self {
             request,
             items,
             decision,
+            item_decisions,
             consumptions,
+            events,
         })
     }
 }
@@ -273,6 +369,7 @@ fn action_from_row(row: &sqlx::postgres::PgRow) -> Result<ActionIntent, Approval
         .collect::<Option<Vec<_>>>()
         .ok_or(ApprovalStoreError::Corrupt("risk class"))?;
     let arguments: Json<Value> = row.try_get("arguments")?;
+    let scopes: Vec<String> = row.try_get("scopes")?;
     let action = ActionIntent::new(
         row.try_get("job_id")?,
         row.try_get::<String, _>("step_id")?,
@@ -284,6 +381,7 @@ fn action_from_row(row: &sqlx::postgres::PgRow) -> Result<ActionIntent, Approval
         row.try_get::<String, _>("policy_version")?,
         row.try_get("created_at")?,
     )
+    .and_then(|action| action.with_scopes(scopes))
     .map_err(|_| ApprovalStoreError::Corrupt("action intent"))?;
 
     if row.try_get::<String, _>("id")? != action.id.as_str()
@@ -320,6 +418,156 @@ fn decision_from_row(row: &sqlx::postgres::PgRow) -> Result<ApprovalDecision, Ap
     Ok(approval)
 }
 
+fn item_decision_from_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<ApprovalItemDecision, ApprovalStoreError> {
+    let decision: String = row.try_get("decision")?;
+    let decision =
+        Decision::parse(&decision).ok_or(ApprovalStoreError::Corrupt("item decision"))?;
+    let record = ApprovalItemDecision {
+        id: row.try_get("id")?,
+        approval_id: row.try_get("approval_id")?,
+        action_id: ActionId::try_from(row.try_get::<String, _>("action_id")?)
+            .map_err(|_| ApprovalStoreError::Corrupt("item decision action"))?,
+        approver: Actor {
+            sub: row.try_get("approver_sub")?,
+            iss: row.try_get("approver_iss")?,
+        },
+        decision,
+        reason: row.try_get("reason")?,
+        decided_at: row.try_get("decided_at")?,
+        decision_hash: hash_bytes(row.try_get("decision_hash")?)?,
+    };
+    if !record.verify_hash() {
+        return Err(ApprovalStoreError::Corrupt("item decision hash"));
+    }
+
+    Ok(record)
+}
+
+async fn item_decisions_for(
+    transaction: &mut Transaction<'_, Postgres>,
+    approval_id: Uuid,
+) -> Result<Vec<ApprovalItemDecision>, ApprovalStoreError> {
+    let rows = sqlx::query(
+        "SELECT id, approval_id, action_id, approver_sub, approver_iss, decision,
+                reason, decided_at, decision_hash
+         FROM approval_item_decisions
+         WHERE approval_id = $1
+         ORDER BY decided_at, id",
+    )
+    .bind(approval_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+
+    rows.iter()
+        .map(item_decision_from_row)
+        .collect()
+}
+
+fn event_from_row(row: &sqlx::postgres::PgRow) -> Result<ApprovalEvent, ApprovalStoreError> {
+    let kind: String = row.try_get("kind")?;
+    let kind = ApprovalEventKind::parse(&kind)
+        .ok_or(ApprovalStoreError::Corrupt("approval event kind"))?;
+    let action_id: Option<String> = row.try_get("action_id")?;
+    let action_id = action_id
+        .map(ActionId::try_from)
+        .transpose()
+        .map_err(|_| ApprovalStoreError::Corrupt("approval event action"))?;
+    let event = ApprovalEvent {
+        id: row.try_get("id")?,
+        approval_id: row.try_get("approval_id")?,
+        action_id,
+        kind,
+        actor: row
+            .try_get::<Option<String>, _>("actor_sub")?
+            .map(|sub| -> Result<Actor, ApprovalStoreError> {
+                Ok(Actor {
+                    sub,
+                    iss: row.try_get("actor_iss")?,
+                })
+            })
+            .transpose()?,
+        reason: row.try_get("reason")?,
+        error_code: row.try_get("error_code")?,
+        attempt: row
+            .try_get::<Option<i32>, _>("attempt")?
+            .map(|attempt| attempt as u32),
+        happened_at: row.try_get("happened_at")?,
+        event_hash: hash_bytes(row.try_get("event_hash")?)?,
+    };
+
+    if !event.verify_hash() {
+        return Err(ApprovalStoreError::Corrupt("approval event hash"));
+    }
+
+    Ok(event)
+}
+
+async fn events_for(
+    transaction: &mut Transaction<'_, Postgres>,
+    approval_id: Uuid,
+) -> Result<Vec<ApprovalEvent>, ApprovalStoreError> {
+    let rows = sqlx::query(
+        "SELECT id, approval_id, action_id, kind, actor_sub, actor_iss, reason,
+                error_code, attempt, happened_at, event_hash
+         FROM approval_events
+         WHERE approval_id = $1
+         ORDER BY happened_at, id",
+    )
+    .bind(approval_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+
+    rows.iter()
+        .map(event_from_row)
+        .collect()
+}
+
+async fn blocking_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    approval_id: Uuid,
+) -> Result<Option<ApprovalEventKind>, ApprovalStoreError> {
+    let kind: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM approval_events
+         WHERE approval_id = $1 AND kind IN ('expired', 'revoked')
+         LIMIT 1",
+    )
+    .bind(approval_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+
+    kind.map(|kind| {
+        ApprovalEventKind::parse(&kind).ok_or(ApprovalStoreError::Corrupt("approval event kind"))
+    })
+    .transpose()
+}
+
+async fn outcome_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    approval_id: Uuid,
+    action_id: &ActionId,
+    attempt: i32,
+) -> Result<Option<ApprovalEvent>, ApprovalStoreError> {
+    let row = sqlx::query(
+        "SELECT id, approval_id, action_id, kind, actor_sub, actor_iss, reason,
+                error_code, attempt, happened_at, event_hash
+         FROM approval_events
+         WHERE approval_id = $1 AND action_id = $2 AND attempt = $3
+           AND kind IN ('outcome_succeeded', 'outcome_failed')
+         LIMIT 1",
+    )
+    .bind(approval_id)
+    .bind(action_id.as_str())
+    .bind(attempt)
+    .fetch_optional(&mut **transaction)
+    .await?;
+
+    row.as_ref()
+        .map(event_from_row)
+        .transpose()
+}
+
 fn consumption_from_row(
     row: &sqlx::postgres::PgRow,
 ) -> Result<ApprovalConsumption, ApprovalStoreError> {
@@ -349,8 +597,8 @@ async fn items_for(
 ) -> Result<Vec<ApprovalItem>, ApprovalStoreError> {
     let rows = sqlx::query(
         "SELECT i.item_index, a.id, a.job_id, a.step_id, a.action_index, a.tool_name,
-                a.arguments, a.target, a.risk_classes, a.payload_hash, a.policy_version,
-                a.created_at
+                a.arguments, a.target, a.risk_classes, a.scopes, a.payload_hash,
+                a.policy_version, a.created_at
          FROM approval_request_items i
          JOIN action_intents a ON a.id = i.action_id
          WHERE i.approval_id = $1
@@ -400,8 +648,17 @@ async fn record_for(
         .iter()
         .map(consumption_from_row)
         .collect::<Result<Vec<_>, _>>()?;
+    let item_decisions = item_decisions_for(transaction, request.id).await?;
+    let events = events_for(transaction, request.id).await?;
 
-    ApprovalRecord::from_parts(request, items, decision, consumptions)
+    ApprovalRecord::from_parts(
+        request,
+        items,
+        decision,
+        item_decisions,
+        consumptions,
+        events,
+    )
 }
 
 async fn insert_approval_records(
@@ -418,8 +675,8 @@ async fn insert_approval_records(
         sqlx::query(
             "INSERT INTO action_intents
              (id, job_id, step_id, action_index, tool_name, arguments, target,
-              risk_classes, payload_hash, policy_version, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+              risk_classes, scopes, payload_hash, policy_version, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(action.id.as_str())
@@ -433,6 +690,7 @@ async fn insert_approval_records(
         .bind(Json(&action.arguments))
         .bind(&action.target)
         .bind(&risks)
+        .bind(&action.scopes)
         .bind(action.payload_hash.to_vec())
         .bind(&action.policy_version)
         .bind(action.created_at)
@@ -471,6 +729,54 @@ async fn insert_approval_records(
         .execute(&mut **transaction)
         .await?;
     }
+
+    Ok(())
+}
+
+async fn insert_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    event: &ApprovalEvent,
+) -> Result<(), ApprovalStoreError> {
+    sqlx::query(
+        "INSERT INTO approval_events
+         (id, approval_id, action_id, kind, actor_sub, actor_iss, reason,
+          error_code, attempt, happened_at, event_hash)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+    )
+    .bind(event.id)
+    .bind(event.approval_id)
+    .bind(
+        event
+            .action_id
+            .as_ref()
+            .map(ActionId::as_str),
+    )
+    .bind(event.kind.as_str())
+    .bind(
+        event
+            .actor
+            .as_ref()
+            .map(|actor| actor.sub.as_str()),
+    )
+    .bind(
+        event
+            .actor
+            .as_ref()
+            .and_then(|actor| actor.iss.as_deref()),
+    )
+    .bind(&event.reason)
+    .bind(&event.error_code)
+    .bind(
+        event
+            .attempt
+            .map(i32::try_from)
+            .transpose()
+            .map_err(|_| ApprovalError::Invalid("event attempt is too large"))?,
+    )
+    .bind(event.happened_at)
+    .bind(event.event_hash.to_vec())
+    .execute(&mut **transaction)
+    .await?;
 
     Ok(())
 }
@@ -533,6 +839,11 @@ impl ApprovalStore for PgApprovalStore {
                  JOIN approval_requests r ON r.id = i.approval_id
                  LEFT JOIN approval_decisions d ON d.approval_id = r.id
                  WHERE i.action_id = $1 AND r.tenant_id = $2
+                   AND NOT EXISTS (
+                       SELECT 1 FROM approval_events e
+                       WHERE e.approval_id = r.id
+                         AND e.kind IN ('expired', 'revoked')
+                   )
                  ORDER BY r.created_at DESC, r.id
                  LIMIT 1",
             )
@@ -584,6 +895,13 @@ impl ApprovalStore for PgApprovalStore {
         if now >= request.expires_at {
             return Err(ApprovalError::Expired.into());
         }
+        if let Some(kind) = blocking_event(&mut transaction, id).await? {
+            return Err(match kind {
+                ApprovalEventKind::Revoked => ApprovalError::Revoked.into(),
+                ApprovalEventKind::Expired => ApprovalError::Expired.into(),
+                _ => ApprovalStoreError::Corrupt("blocking event kind"),
+            });
+        }
         if approver.sub == request.requested_by.sub {
             return Err(ApprovalStoreError::SelfApproval);
         }
@@ -618,6 +936,78 @@ impl ApprovalStore for PgApprovalStore {
         self.get(tenant_id, id).await
     }
 
+    async fn decide_item(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        action_id: &ActionId,
+        now: OffsetDateTime,
+        approver: Actor,
+        decision: Decision,
+        reason: Option<String>,
+    ) -> Result<ApprovalRecord, ApprovalStoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let request = request_by_id(&mut transaction, tenant_id, id, true).await?;
+        if now >= request.expires_at {
+            return Err(ApprovalError::Expired.into());
+        }
+        if let Some(kind) = blocking_event(&mut transaction, id).await? {
+            return Err(match kind {
+                ApprovalEventKind::Revoked => ApprovalError::Revoked.into(),
+                ApprovalEventKind::Expired => ApprovalError::Expired.into(),
+                _ => ApprovalStoreError::Corrupt("blocking event kind"),
+            });
+        }
+        if approver.sub == request.requested_by.sub {
+            return Err(ApprovalStoreError::SelfApproval);
+        }
+        let belongs: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM approval_request_items
+             WHERE approval_id = $1 AND action_id = $2",
+        )
+        .bind(id)
+        .bind(action_id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if belongs.is_none() {
+            return Err(ApprovalError::NotFound.into());
+        }
+        let already: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM approval_item_decisions
+             WHERE approval_id = $1 AND action_id = $2",
+        )
+        .bind(id)
+        .bind(action_id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if already.is_some() {
+            return Err(ApprovalError::AlreadyDecided.into());
+        }
+
+        let decision =
+            ApprovalItemDecision::new(id, action_id.clone(), approver, decision, reason, now)?;
+        sqlx::query(
+            "INSERT INTO approval_item_decisions
+             (id, approval_id, action_id, approver_sub, approver_iss, decision, reason,
+              decided_at, decision_hash)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(decision.id)
+        .bind(decision.approval_id)
+        .bind(decision.action_id.as_str())
+        .bind(&decision.approver.sub)
+        .bind(&decision.approver.iss)
+        .bind(decision.decision.as_str())
+        .bind(&decision.reason)
+        .bind(decision.decided_at)
+        .bind(decision.decision_hash.to_vec())
+        .execute(&mut *transaction)
+        .await?;
+
+        transaction.commit().await?;
+        self.get(tenant_id, id).await
+    }
+
     async fn consume(
         &self,
         tenant_id: &str,
@@ -635,6 +1025,13 @@ impl ApprovalStore for PgApprovalStore {
         if now >= request.expires_at {
             return Err(ApprovalError::Expired.into());
         }
+        if let Some(kind) = blocking_event(&mut transaction, id).await? {
+            return Err(match kind {
+                ApprovalEventKind::Revoked => ApprovalError::Revoked.into(),
+                ApprovalEventKind::Expired => ApprovalError::Expired.into(),
+                _ => ApprovalStoreError::Corrupt("blocking event kind"),
+            });
+        }
         let decision: Option<String> =
             sqlx::query_scalar("SELECT decision FROM approval_decisions WHERE approval_id = $1")
                 .bind(id)
@@ -643,9 +1040,20 @@ impl ApprovalStore for PgApprovalStore {
         if decision.as_deref() != Some("allow") {
             return Err(ApprovalError::NotApproved.into());
         }
+        let item_decision: Option<String> = sqlx::query_scalar(
+            "SELECT decision FROM approval_item_decisions
+             WHERE approval_id = $1 AND action_id = $2",
+        )
+        .bind(id)
+        .bind(action.id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if item_decision.as_deref() == Some("deny") {
+            return Err(ApprovalError::NotApproved.into());
+        }
         let item = sqlx::query(
             "SELECT a.id, a.job_id, a.step_id, a.action_index, a.tool_name,
-                    a.arguments, a.target, a.risk_classes, a.payload_hash,
+                    a.arguments, a.target, a.risk_classes, a.scopes, a.payload_hash,
                     a.policy_version, a.created_at
              FROM approval_request_items i
              JOIN action_intents a ON a.id = i.action_id
@@ -730,6 +1138,10 @@ impl ApprovalStore for PgApprovalStore {
              FROM approval_requests r
              LEFT JOIN approval_decisions d ON d.approval_id = r.id
              WHERE r.tenant_id = $1 AND d.id IS NULL AND r.expires_at > $2
+               AND NOT EXISTS (
+                   SELECT 1 FROM approval_events e
+                   WHERE e.approval_id = r.id AND e.kind = 'revoked'
+               )
                AND EXISTS (
                    SELECT 1 FROM jobs j
                    WHERE j.id = r.job_id AND j.state = 'awaiting_approval'
@@ -799,7 +1211,8 @@ impl ApprovalStore for PgApprovalStore {
         let item_rows = sqlx::query(
             "SELECT i.approval_id, i.item_index, a.id, a.job_id, a.step_id,
                     a.action_index, a.tool_name, a.arguments, a.target,
-                    a.risk_classes, a.payload_hash, a.policy_version, a.created_at
+                    a.risk_classes, a.scopes, a.payload_hash, a.policy_version,
+                    a.created_at
              FROM approval_request_items i
              JOIN action_intents a ON a.id = i.action_id
              WHERE i.approval_id = ANY($1)
@@ -854,6 +1267,44 @@ impl ApprovalStore for PgApprovalStore {
                 .push(consumption);
         }
 
+        let item_decision_rows = sqlx::query(
+            "SELECT id, approval_id, action_id, approver_sub, approver_iss, decision,
+                    reason, decided_at, decision_hash
+             FROM approval_item_decisions
+             WHERE approval_id = ANY($1)
+             ORDER BY approval_id, decided_at, id",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *transaction)
+        .await?;
+        let mut item_decisions: HashMap<Uuid, Vec<ApprovalItemDecision>> = HashMap::new();
+        for row in &item_decision_rows {
+            let decision = item_decision_from_row(row)?;
+            item_decisions
+                .entry(decision.approval_id)
+                .or_default()
+                .push(decision);
+        }
+
+        let event_rows = sqlx::query(
+            "SELECT id, approval_id, action_id, kind, actor_sub, actor_iss, reason,
+                    error_code, attempt, happened_at, event_hash
+             FROM approval_events
+             WHERE approval_id = ANY($1)
+             ORDER BY approval_id, happened_at, id",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *transaction)
+        .await?;
+        let mut events: HashMap<Uuid, Vec<ApprovalEvent>> = HashMap::new();
+        for row in &event_rows {
+            let event = event_from_row(row)?;
+            events
+                .entry(event.approval_id)
+                .or_default()
+                .push(event);
+        }
+
         let records = requests
             .into_iter()
             .map(|request| {
@@ -863,7 +1314,13 @@ impl ApprovalStore for PgApprovalStore {
                         .remove(&request.id)
                         .unwrap_or_default(),
                     decisions.remove(&request.id),
+                    item_decisions
+                        .remove(&request.id)
+                        .unwrap_or_default(),
                     consumptions
+                        .remove(&request.id)
+                        .unwrap_or_default(),
+                    events
                         .remove(&request.id)
                         .unwrap_or_default(),
                 )
@@ -872,6 +1329,100 @@ impl ApprovalStore for PgApprovalStore {
         transaction.commit().await?;
 
         Ok(records)
+    }
+
+    async fn revoke(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        now: OffsetDateTime,
+        actor: Actor,
+        reason: Option<String>,
+    ) -> Result<ApprovalRecord, ApprovalStoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let request = request_by_id(&mut transaction, tenant_id, id, true).await?;
+        if now >= request.expires_at {
+            return Err(ApprovalError::Expired.into());
+        }
+        if let Some(kind) = blocking_event(&mut transaction, id).await? {
+            return Err(match kind {
+                ApprovalEventKind::Revoked => ApprovalError::AlreadyRevoked.into(),
+                ApprovalEventKind::Expired => ApprovalError::Expired.into(),
+                _ => ApprovalStoreError::Corrupt("blocking event kind"),
+            });
+        }
+
+        let event = ApprovalEvent::new(
+            id,
+            None,
+            ApprovalEventKind::Revoked,
+            Some(actor),
+            reason,
+            None,
+            None,
+            now,
+        )?;
+        insert_event(&mut transaction, &event).await?;
+        transaction.commit().await?;
+
+        self.get(tenant_id, id).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_outcome(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        action: &ActionIntent,
+        attempt: u32,
+        succeeded: bool,
+        error_code: Option<String>,
+        now: OffsetDateTime,
+    ) -> Result<ApprovalEvent, ApprovalStoreError> {
+        let attempt =
+            i32::try_from(attempt).map_err(|_| ApprovalError::Invalid("attempt is too large"))?;
+        let mut transaction = self.pool.begin().await?;
+        let request = request_by_id(&mut transaction, tenant_id, id, true).await?;
+        if action.job_id != request.job_id {
+            return Err(ApprovalError::Invalid("outcome action job").into());
+        }
+        if let Some(existing) = outcome_event(&mut transaction, id, &action.id, attempt).await? {
+            transaction.commit().await?;
+            return Ok(existing);
+        }
+
+        let consumed: Option<i32> = sqlx::query_scalar(
+            "SELECT attempt FROM approval_consumptions
+             WHERE approval_id = $1 AND action_id = $2 AND attempt = $3",
+        )
+        .bind(id)
+        .bind(action.id.as_str())
+        .bind(attempt)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if consumed.is_none() {
+            return Err(ApprovalError::Invalid("outcome without consumption").into());
+        }
+
+        let kind = if succeeded {
+            ApprovalEventKind::OutcomeSucceeded
+        } else {
+            ApprovalEventKind::OutcomeFailed
+        };
+        let event = ApprovalEvent::new(
+            id,
+            Some(action.id.clone()),
+            kind,
+            None,
+            None,
+            error_code,
+            Some(attempt as u32),
+            now,
+        )?;
+        insert_event(&mut transaction, &event).await?;
+        transaction.commit().await?;
+
+        Ok(event)
     }
 }
 
@@ -920,7 +1471,8 @@ impl AdmissionStore for PgApprovalStore {
             spec.risk_classes,
             spec.policy_version,
             now,
-        )?;
+        )?
+        .with_scopes(spec.scopes)?;
         let request = ApprovalRequest::new(
             job.id,
             job.tenant_id.clone(),
@@ -955,6 +1507,13 @@ impl AdmissionStore for PgApprovalStore {
 
         if now >= request.expires_at {
             return Err(ApprovalError::Expired.into());
+        }
+        if let Some(kind) = blocking_event(&mut transaction, approval_id).await? {
+            return Err(match kind {
+                ApprovalEventKind::Revoked => ApprovalError::Revoked.into(),
+                ApprovalEventKind::Expired => ApprovalError::Expired.into(),
+                _ => AdmissionError::Approval(ApprovalStoreError::Corrupt("blocking event kind")),
+            });
         }
         if approver.sub == request.requested_by.sub {
             return Err(AdmissionError::SelfApproval);
@@ -1023,6 +1582,221 @@ impl AdmissionStore for PgApprovalStore {
 
         Ok((record, job))
     }
+
+    async fn park_for_approval(
+        &self,
+        job: &Job,
+        claim: &Claim,
+        actions: Vec<ActionIntent>,
+        spec: ParkSpec,
+    ) -> Result<(Job, ApprovalRecord), AdmissionError> {
+        if actions.is_empty() {
+            return Err(ApprovalError::Invalid("approval needs an action").into());
+        }
+        if actions
+            .iter()
+            .any(|action| action.job_id != job.id || !action.verify_hash())
+        {
+            return Err(ApprovalError::Invalid("park action").into());
+        }
+        let now = OffsetDateTime::now_utc();
+        if spec.expires_at <= now {
+            return Err(ApprovalError::Invalid("expires_at must be in the future").into());
+        }
+        let mut transaction = self.pool.begin().await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM jobs
+             WHERE tenant_id = $1 AND id = $2
+               AND state = 'running' AND claimed_by = $3 AND lease_id = $4
+             FOR UPDATE"
+        )))
+        .bind(&job.tenant_id)
+        .bind(job.id)
+        .bind(&claim.worker_id)
+        .bind(claim.lease_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let Some(row) = row else {
+            return Err(StoreError::LeaseLost.into());
+        };
+        let stored = row_to_job(&row)?;
+
+        let mode = if actions.len() == 1 {
+            ApprovalMode::Single
+        } else {
+            ApprovalMode::Manifest
+        };
+        let request = ApprovalRequest::new(
+            stored.id,
+            stored.tenant_id.clone(),
+            stored.customer_id.clone(),
+            mode,
+            &actions,
+            spec.requested_by,
+            now,
+            spec.expires_at,
+        )?;
+        insert_approval_records(&mut transaction, &request, &actions).await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE jobs
+             SET state = 'awaiting_approval', claimed_by = NULL,
+                 lease_expires_at = NULL, updated_at = now()
+             WHERE tenant_id = $1 AND id = $2 AND state = 'running'
+               AND claimed_by = $3 AND lease_id = $4
+             RETURNING {COLUMNS}"
+        )))
+        .bind(&stored.tenant_id)
+        .bind(stored.id)
+        .bind(&claim.worker_id)
+        .bind(claim.lease_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(StoreError::LeaseLost)?;
+        let job = row_to_job(&row)?;
+        transaction.commit().await?;
+
+        let record = self
+            .get(&job.tenant_id, request.id)
+            .await?;
+        Ok((job, record))
+    }
+
+    async fn revoke_and_fail(
+        &self,
+        tenant_id: &str,
+        approval_id: Uuid,
+        now: OffsetDateTime,
+        actor: Actor,
+        reason: Option<String>,
+    ) -> Result<(ApprovalRecord, Job), AdmissionError> {
+        let mut transaction = self.pool.begin().await?;
+        let request = request_by_id(&mut transaction, tenant_id, approval_id, true).await?;
+        if now >= request.expires_at {
+            return Err(ApprovalError::Expired.into());
+        }
+        if let Some(kind) = blocking_event(&mut transaction, approval_id).await? {
+            return Err(match kind {
+                ApprovalEventKind::Revoked => ApprovalError::AlreadyRevoked.into(),
+                ApprovalEventKind::Expired => ApprovalError::Expired.into(),
+                _ => AdmissionError::Approval(ApprovalStoreError::Corrupt("blocking event kind")),
+            });
+        }
+
+        let event = ApprovalEvent::new(
+            approval_id,
+            None,
+            ApprovalEventKind::Revoked,
+            Some(actor),
+            reason,
+            None,
+            None,
+            now,
+        )?;
+        insert_event(&mut transaction, &event).await?;
+
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE jobs
+             SET state = 'failed', error_code = 'approval_revoked',
+                 error_message = 'approval was revoked', updated_at = now()
+             WHERE tenant_id = $1 AND id = $2 AND state IN ('awaiting_approval', 'queued')
+             RETURNING {COLUMNS}"
+        )))
+        .bind(tenant_id)
+        .bind(request.job_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let job = match row {
+            Some(row) => row_to_job(&row)?,
+            None => {
+                let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT {COLUMNS} FROM jobs WHERE tenant_id = $1 AND id = $2"
+                )))
+                .bind(tenant_id)
+                .bind(request.job_id)
+                .fetch_optional(&mut *transaction)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+                row_to_job(&row)?
+            }
+        };
+
+        transaction.commit().await?;
+        let record = self.get(tenant_id, approval_id).await?;
+
+        Ok((record, job))
+    }
+
+    async fn expire_overdue(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<(ApprovalRecord, Job)>, AdmissionError> {
+        let limit = i64::from(limit.clamp(1, 100));
+        let mut transaction = self.pool.begin().await?;
+        let rows = sqlx::query(
+            "SELECT r.id, r.job_id, r.tenant_id
+             FROM approval_requests r
+             JOIN jobs j ON j.id = r.job_id
+             WHERE j.state = 'awaiting_approval'
+               AND r.expires_at <= $1
+               AND NOT EXISTS (
+                   SELECT 1 FROM approval_events e
+                   WHERE e.approval_id = r.id
+                     AND e.kind IN ('expired', 'revoked')
+               )
+             ORDER BY r.expires_at, r.id
+             LIMIT $2
+             FOR UPDATE OF r SKIP LOCKED",
+        )
+        .bind(now)
+        .bind(limit)
+        .fetch_all(&mut *transaction)
+        .await?;
+
+        let mut updated = Vec::with_capacity(rows.len());
+        for row in rows {
+            let approval_id: Uuid = row.try_get("id")?;
+            let job_id: Uuid = row.try_get("job_id")?;
+            let tenant_id: String = row.try_get("tenant_id")?;
+            let event = ApprovalEvent::new(
+                approval_id,
+                None,
+                ApprovalEventKind::Expired,
+                None,
+                None,
+                None,
+                None,
+                now,
+            )?;
+            insert_event(&mut transaction, &event).await?;
+            let job_row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE jobs
+                 SET state = 'failed', error_code = 'approval_expired',
+                     error_message = 'approval expired', updated_at = now()
+                 WHERE tenant_id = $1 AND id = $2 AND state = 'awaiting_approval'
+                 RETURNING {COLUMNS}"
+            )))
+            .bind(&tenant_id)
+            .bind(job_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            if let Some(job_row) = job_row {
+                updated.push((approval_id, row_to_job(&job_row)?));
+            }
+        }
+        transaction.commit().await?;
+
+        let mut records = Vec::with_capacity(updated.len());
+        for (approval_id, job) in updated {
+            records.push((
+                self.get(&job.tenant_id, approval_id)
+                    .await?,
+                job,
+            ));
+        }
+
+        Ok(records)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1062,6 +1836,12 @@ impl ApprovalStore for InMemoryApprovalStore {
                         .decision
                         .as_ref()
                         .is_none_or(|decision| decision.decision == Decision::Allow)
+                    && !record.events.iter().any(|event| {
+                        matches!(
+                            event.kind,
+                            ApprovalEventKind::Expired | ApprovalEventKind::Revoked
+                        )
+                    })
             })
         {
             return Ok(existing.clone());
@@ -1076,7 +1856,8 @@ impl ApprovalStore for InMemoryApprovalStore {
                 item_index: index as u32,
             })
             .collect::<Vec<_>>();
-        let record = ApprovalRecord::from_parts(request, items, None, Vec::new())?;
+        let record =
+            ApprovalRecord::from_parts(request, items, None, Vec::new(), Vec::new(), Vec::new())?;
         approvals.insert(record.request.id, record.clone());
 
         Ok(record)
@@ -1110,6 +1891,20 @@ impl ApprovalStore for InMemoryApprovalStore {
         if now >= record.request.expires_at {
             return Err(ApprovalError::Expired.into());
         }
+        if record
+            .events
+            .iter()
+            .any(|event| event.kind == ApprovalEventKind::Revoked)
+        {
+            return Err(ApprovalError::Revoked.into());
+        }
+        if record
+            .events
+            .iter()
+            .any(|event| event.kind == ApprovalEventKind::Expired)
+        {
+            return Err(ApprovalError::Expired.into());
+        }
         if approver.sub == record.request.requested_by.sub {
             return Err(ApprovalStoreError::SelfApproval);
         }
@@ -1118,6 +1913,69 @@ impl ApprovalStore for InMemoryApprovalStore {
         }
 
         record.decision = Some(ApprovalDecision::new(id, approver, decision, reason, now)?);
+        Ok(record.clone())
+    }
+
+    async fn decide_item(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        action_id: &ActionId,
+        now: OffsetDateTime,
+        approver: Actor,
+        decision: Decision,
+        reason: Option<String>,
+    ) -> Result<ApprovalRecord, ApprovalStoreError> {
+        let mut approvals = self.approvals.lock().await;
+        let record = approvals
+            .get_mut(&id)
+            .filter(|record| record.request.tenant_id == tenant_id)
+            .ok_or(ApprovalError::NotFound)?;
+        if now >= record.request.expires_at {
+            return Err(ApprovalError::Expired.into());
+        }
+        if record
+            .events
+            .iter()
+            .any(|event| event.kind == ApprovalEventKind::Revoked)
+        {
+            return Err(ApprovalError::Revoked.into());
+        }
+        if record
+            .events
+            .iter()
+            .any(|event| event.kind == ApprovalEventKind::Expired)
+        {
+            return Err(ApprovalError::Expired.into());
+        }
+        if approver.sub == record.request.requested_by.sub {
+            return Err(ApprovalStoreError::SelfApproval);
+        }
+        if !record
+            .items
+            .iter()
+            .any(|item| &item.action.id == action_id)
+        {
+            return Err(ApprovalError::NotFound.into());
+        }
+        if record
+            .item_decisions
+            .iter()
+            .any(|decision| &decision.action_id == action_id)
+        {
+            return Err(ApprovalError::AlreadyDecided.into());
+        }
+        record
+            .item_decisions
+            .push(ApprovalItemDecision::new(
+                id,
+                action_id.clone(),
+                approver,
+                decision,
+                reason,
+                now,
+            )?);
+
         Ok(record.clone())
     }
 
@@ -1143,10 +2001,31 @@ impl ApprovalStore for InMemoryApprovalStore {
             return Err(ApprovalError::Expired.into());
         }
         if record
+            .events
+            .iter()
+            .any(|event| event.kind == ApprovalEventKind::Revoked)
+        {
+            return Err(ApprovalError::Revoked.into());
+        }
+        if record
+            .events
+            .iter()
+            .any(|event| event.kind == ApprovalEventKind::Expired)
+        {
+            return Err(ApprovalError::Expired.into());
+        }
+        if record
             .decision
             .as_ref()
             .map(|decision| decision.decision)
             != Some(Decision::Allow)
+        {
+            return Err(ApprovalError::NotApproved.into());
+        }
+        if record
+            .item_decisions
+            .iter()
+            .any(|decision| decision.action_id == action.id && decision.decision == Decision::Deny)
         {
             return Err(ApprovalError::NotApproved.into());
         }
@@ -1180,6 +2059,109 @@ impl ApprovalStore for InMemoryApprovalStore {
         Ok(consumption)
     }
 
+    async fn revoke(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        now: OffsetDateTime,
+        actor: Actor,
+        reason: Option<String>,
+    ) -> Result<ApprovalRecord, ApprovalStoreError> {
+        let mut approvals = self.approvals.lock().await;
+        let record = approvals
+            .get_mut(&id)
+            .filter(|record| record.request.tenant_id == tenant_id)
+            .ok_or(ApprovalError::NotFound)?;
+
+        if now >= record.request.expires_at {
+            return Err(ApprovalError::Expired.into());
+        }
+        if record
+            .events
+            .iter()
+            .any(|event| event.kind == ApprovalEventKind::Revoked)
+        {
+            return Err(ApprovalError::AlreadyRevoked.into());
+        }
+        if record
+            .events
+            .iter()
+            .any(|event| event.kind == ApprovalEventKind::Expired)
+        {
+            return Err(ApprovalError::Expired.into());
+        }
+        record.events.push(ApprovalEvent::new(
+            id,
+            None,
+            ApprovalEventKind::Revoked,
+            Some(actor),
+            reason,
+            None,
+            None,
+            now,
+        )?);
+
+        Ok(record.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_outcome(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        action: &ActionIntent,
+        attempt: u32,
+        succeeded: bool,
+        error_code: Option<String>,
+        now: OffsetDateTime,
+    ) -> Result<ApprovalEvent, ApprovalStoreError> {
+        let mut approvals = self.approvals.lock().await;
+        let record = approvals
+            .get_mut(&id)
+            .filter(|record| record.request.tenant_id == tenant_id)
+            .ok_or(ApprovalError::NotFound)?;
+        if action.job_id != record.request.job_id
+            || !record
+                .items
+                .iter()
+                .any(|item| item.action.id == action.id)
+        {
+            return Err(ApprovalError::Invalid("outcome action job").into());
+        }
+        if let Some(existing) = record.events.iter().find(|event| {
+            event.kind.is_outcome()
+                && event.action_id.as_ref() == Some(&action.id)
+                && event.attempt == Some(attempt)
+        }) {
+            return Ok(existing.clone());
+        }
+        if !record
+            .consumptions
+            .iter()
+            .any(|consumption| consumption.action_id == action.id && consumption.attempt == attempt)
+        {
+            return Err(ApprovalError::Invalid("outcome without consumption").into());
+        }
+
+        let event = ApprovalEvent::new(
+            id,
+            Some(action.id.clone()),
+            if succeeded {
+                ApprovalEventKind::OutcomeSucceeded
+            } else {
+                ApprovalEventKind::OutcomeFailed
+            },
+            None,
+            None,
+            error_code,
+            Some(attempt),
+            now,
+        )?;
+        record.events.push(event.clone());
+
+        Ok(event)
+    }
+
     async fn pending(
         &self,
         tenant_id: &str,
@@ -1195,6 +2177,10 @@ impl ApprovalStore for InMemoryApprovalStore {
                 record.request.tenant_id == tenant_id
                     && record.decision.is_none()
                     && record.request.expires_at > now
+                    && !record
+                        .events
+                        .iter()
+                        .any(|event| event.kind == ApprovalEventKind::Revoked)
             })
             .map(ApprovalRecord::summary)
             .collect();
@@ -1345,6 +2331,203 @@ mod tests {
                 .await,
             Err(ApprovalStoreError::SelfApproval)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_revoked_request_cannot_be_consumed_or_redecided() {
+        let store = InMemoryApprovalStore::new();
+        let job = Uuid::new_v4();
+        let created = store
+            .create(new_approval(job, vec![action(job, 0, 10)]))
+            .await
+            .expect("create");
+        store
+            .decide(
+                "acme",
+                created.request.id,
+                OffsetDateTime::now_utc(),
+                approver(),
+                Decision::Allow,
+                None,
+            )
+            .await
+            .expect("decide");
+        let revoked = store
+            .revoke(
+                "acme",
+                created.request.id,
+                OffsetDateTime::now_utc(),
+                approver(),
+                Some("changed plan".to_owned()),
+            )
+            .await
+            .expect("revoke");
+        assert_eq!(revoked.events.len(), 1);
+        assert_eq!(revoked.events[0].kind, ApprovalEventKind::Revoked);
+
+        assert!(matches!(
+            store
+                .consume(
+                    "acme",
+                    created.request.id,
+                    OffsetDateTime::now_utc(),
+                    &created.items[0].action,
+                    1,
+                    &claim(),
+                )
+                .await,
+            Err(ApprovalStoreError::Approval(ApprovalError::Revoked))
+        ));
+        assert!(matches!(
+            store
+                .revoke(
+                    "acme",
+                    created.request.id,
+                    OffsetDateTime::now_utc(),
+                    approver(),
+                    None,
+                )
+                .await,
+            Err(ApprovalStoreError::Approval(ApprovalError::AlreadyRevoked))
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_outcome_is_recorded_once_per_consumed_attempt() {
+        let store = InMemoryApprovalStore::new();
+        let job = Uuid::new_v4();
+        let created = store
+            .create(new_approval(job, vec![action(job, 0, 10)]))
+            .await
+            .expect("create");
+        let action = created.items[0].action.clone();
+
+        assert!(matches!(
+            store
+                .record_outcome(
+                    "acme",
+                    created.request.id,
+                    &action,
+                    1,
+                    true,
+                    None,
+                    OffsetDateTime::now_utc(),
+                )
+                .await,
+            Err(ApprovalStoreError::Approval(ApprovalError::Invalid(
+                "outcome without consumption"
+            )))
+        ));
+
+        store
+            .decide(
+                "acme",
+                created.request.id,
+                OffsetDateTime::now_utc(),
+                approver(),
+                Decision::Allow,
+                None,
+            )
+            .await
+            .expect("decide");
+        store
+            .consume(
+                "acme",
+                created.request.id,
+                OffsetDateTime::now_utc(),
+                &action,
+                1,
+                &claim(),
+            )
+            .await
+            .expect("consume");
+        let first = store
+            .record_outcome(
+                "acme",
+                created.request.id,
+                &action,
+                1,
+                true,
+                None,
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .expect("outcome");
+        let second = store
+            .record_outcome(
+                "acme",
+                created.request.id,
+                &action,
+                1,
+                false,
+                Some("late".to_owned()),
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .expect("idempotent outcome");
+        assert_eq!(first.id, second.id);
+        assert_eq!(second.kind, ApprovalEventKind::OutcomeSucceeded);
+    }
+
+    #[tokio::test]
+    async fn a_manifest_item_denial_blocks_only_that_action() {
+        let store = InMemoryApprovalStore::new();
+        let job = Uuid::new_v4();
+        let actions = vec![action(job, 0, 10), action(job, 1, 20)];
+        let created = store
+            .create(new_approval(job, actions.clone()))
+            .await
+            .expect("create");
+        store
+            .decide(
+                "acme",
+                created.request.id,
+                OffsetDateTime::now_utc(),
+                approver(),
+                Decision::Allow,
+                None,
+            )
+            .await
+            .expect("request decision");
+        let denied = store
+            .decide_item(
+                "acme",
+                created.request.id,
+                &actions[1].id,
+                OffsetDateTime::now_utc(),
+                approver(),
+                Decision::Deny,
+                Some("second action is too risky".to_owned()),
+            )
+            .await
+            .expect("item decision");
+        assert_eq!(denied.item_decisions.len(), 1);
+        assert_eq!(denied.item_decisions[0].decision, Decision::Deny);
+
+        assert!(matches!(
+            store
+                .consume(
+                    "acme",
+                    created.request.id,
+                    OffsetDateTime::now_utc(),
+                    &actions[1],
+                    1,
+                    &claim(),
+                )
+                .await,
+            Err(ApprovalStoreError::Approval(ApprovalError::NotApproved))
+        ));
+        store
+            .consume(
+                "acme",
+                created.request.id,
+                OffsetDateTime::now_utc(),
+                &actions[0],
+                1,
+                &claim(),
+            )
+            .await
+            .expect("first action remains allowed");
     }
 
     #[tokio::test]

@@ -9,9 +9,10 @@ ingress policy, exchanges tokens, records admission evidence, and meters the
 request. It is deliberately small and off the execution path.
 
 A separate agent runtime now owns long-running work: jobs, workers, lease-based
-retries, cancellation, execution evidence, and approval admission/decision/consumption.
-Job-scoped delegated tokens, checkpoints, per-item manifest decisions, and independent
-approval retention remain the target. The consumer question
+retries, cancellation, execution evidence, and the approval lifecycle (admission,
+decisions, per-item decisions, revocation, expiry, outcomes, retention, and the
+connector checkpoint). Job-scoped delegated tokens and gateway job-API proxying remain
+the target. The consumer question
 has changed from "what did this request do?" to "what did this job do, for whom, and
 under whose authority?"
 
@@ -72,8 +73,9 @@ here but are not wired yet; the first connector defines the persisted token cont
   (planned; the first connector defines the persisted token contract).
 - Calls internal systems directly with the job-scoped token (planned).
 - Owns execution evidence and job metrics.
-- Owns approval state and workflow: admission, decision, and worker consumption are
-  wired; the dashboard UI, per-item manifest decisions, and independent retention are not.
+- Owns approval state and workflow: admission, decision, per-item decisions, worker
+  consumption, revocation, expiry, outcomes, retention, and the connector checkpoint
+  are wired. The dashboard is a thin client over the JSON read model.
 
 ### The data and tool layer
 
@@ -150,9 +152,9 @@ The runtime owns approval state and workflow. The gateway enforces the granted
 ceiling at admission once admission lands. An approval is job-bound and action-bound:
 it references the job and step for traceability and hashes the exact action payload so
 it cannot be edited or replayed. Admission, the decision API, and worker consumption
-are implemented; per-item manifest decisions, the dashboard, revocation/outcome events,
-and independent retention are not. See [ADR 0012](0012-action-bound-approvals.md).
-Write tools do not ship without independent retention.
+are implemented, along with per-item decisions, revocation/expiry/outcome events,
+retention, and the connector checkpoint. See [ADR 0012](0012-action-bound-approvals.md).
+A real write connector still needs the deployment scope policy and audit review.
 
 ## Non-goals
 

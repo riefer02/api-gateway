@@ -105,10 +105,9 @@ the payload. The wire contract is
 - A generic agent framework, model router, plugin protocol, or multi-agent
   orchestrator.
 - Hand-rolled retries with side effects before idempotency keys exist.
-- A write tool before approval retention and per-item decisions land. Admission,
-  the decision API, worker consumption, and the migration have landed under
-  ADR 0012; independent retention, per-item manifest decisions, and the dashboard
-  have not.
+- A write tool before the deployment scope policy and audit review. The approval
+  lifecycle, connector checkpoint, per-item decisions, dashboard, and retention have
+  landed under ADR 0012.
 - A shared database or shared schema with the gateway.
 - Multi-tenant admin.
 
@@ -119,5 +118,5 @@ the payload. The wire contract is
   engine behind the same `JobStore`/worker seam.
 - IdP revocation semantics need a step-boundary test; the validator checks the
   token at admission, not every worker call.
-- The first write tool lands; give approvals independent retention and add
-  per-item manifest decisions and the dashboard before the connector can write.
+- The first write tool lands; complete the deployment scope policy and audit review
+  before the connector can write.

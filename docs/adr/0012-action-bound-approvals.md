@@ -1,9 +1,9 @@
 # ADR 0012 — Action-bound human approvals
 
-Status: accepted · 2026-12-02 · admission policy, decision API, and worker approval
-consumption are wired. The dashboard UI, per-item manifest decisions, revocation/outcome
-events, connector checkpoint, and independent retention are next. Per-action and manifest
-are one primitive; UI phasing and policy details are open.
+Status: accepted · 2026-12-02 · admission policy, decisions, per-item decisions, worker
+consumption, revocation, expiry, outcomes, per-action scopes, a read/decision dashboard,
+independent approval retention, and the connector checkpoint are wired. Per-action and
+manifest share one primitive; rolling plans remain open.
 
 ## Context
 
@@ -210,9 +210,9 @@ is a policy/UI choice, not a second data model.
 - A worker must release its lease while waiting, so approval latency does not
   consume workers or attempts.
 - New runtime tables, approval routes, a dashboard read model, retention, and
-  evidence events. The admission policy, decision API, and worker consumption have
-  landed; the dashboard UI, per-item manifest decisions, revocation/outcome events,
-  and independent retention remain.
+  evidence events. Admission, decisions, per-item decisions, worker consumption,
+  revocation, expiry, outcomes, the dashboard, retention, and the connector checkpoint
+  have landed.
 - `policy_version` is frozen on the action intent, so a later policy change does
   not retroactively alter what an approval meant.
 - `attempt` is the job's monotonic attempt counter; `(action_id, attempt)` is
@@ -256,26 +256,31 @@ v1 of this ADR is being built in slices:
   `RUNTIME_APPROVAL_RISK`, `RUNTIME_APPROVAL_TTL_SECS`), `RUNTIME_REQUIRED_SCOPES`,
   the `approver` role, the pending/per-job/decision routes, and worker consumption
   with the lease `Claim`. A stale lease cannot spend an approval.
-- **Next:** the dashboard UI, per-item manifest decisions
-  (`approval_item_decisions`, additive), revocation rows (a new kind/event, not
-  an update), the connector checkpoint that returns "needs approval", an
-  append-only outcome event, and independent approval retention/export. The
-  consumption row is the reservation; it intentionally has no `outcome` column,
-  because the append-only trigger would reject the later update.
+- **Landed:** the approval dashboard (`GET /dashboard`), revocation
+  (`POST /approvals/{id}/revoke`), expiry sweep, append-only outcome events,
+  `RUNTIME_ACTION_SCOPES` bound to the action hash, and approval retention that
+  outlives job retention (`RUNTIME_APPROVAL_RETENTION_DAYS`).
+- **Landed:** per-item manifest decisions (`approval_item_decisions`), the item
+  decision route, and item-level denial at consumption. The request decision is the
+  release gate; an item decision refines one action.
+- **Landed:** the connector checkpoint. A connector returns `NeedsApproval` with
+  planned actions; the worker parks the running job in one transaction, and on
+  resume receives the consumed approved actions. The consumption row is the
+  reservation; it intentionally has no `outcome` column, because the append-only
+  trigger would reject the later update.
 - **Identity and grant enforcement:** `Claims` now carries `iss`, scopes, and
   roles, so an approval can record an approver issuer and the API can require an
   approver role. The runtime still does not check that an action stays inside the
   caller's original scope grant; enforce that at admission and consumption
   before the connector can write. "Approval gates, it never grants."
 - **Evidence:** `runtime.job.approval_requested`, `approval_granted`,
-  `approval_denied`, and `approval_consumed` are emitted; expiry/revocation events
-  remain future work.
-- **Retention:** approvals currently cascade with terminal jobs. That is not a
-  sufficient audit retention policy for real approvals; export them or give them
-  independent retention before production write tools.
-- **Not enabled:** no write tool may ship until independent approval retention,
-  per-item manifest decisions, and the dashboard UI land. Admission, decision, and
-  worker consumption are wired.
+  `approval_denied`, `approval_consumed`, `approval_revoked`, `approval_expired`,
+  and `approval_outcome` are emitted.
+- **Retention:** approvals outlive the job by `RUNTIME_APPROVAL_RETENTION_DAYS`
+  (default 90, `0` keeps them forever); export or archive them for a longer audit
+  policy.
+- **Enabled:** the approval lifecycle and connector checkpoint are wired. A real
+  write connector still requires the deployment's scope policy and audit review.
 
 ## Open questions
 

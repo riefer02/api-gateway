@@ -148,13 +148,16 @@ runtime.tool.call          tool, decision, outcome          (future)
 runtime.job.approval_requested  approval_id, action_id, tool_name, payload_hash
 runtime.job.approval_granted    approval_id, action_id, decision, approver
 runtime.job.approval_denied     approval_id, action_id, decision, approver
+runtime.job.approval_item_granted  approval_id, action_id, decision, approver
+runtime.job.approval_item_denied   approval_id, action_id, decision, approver
 runtime.job.approval_consumed   approval_id, action_id, attempt
-runtime.job.approval_expired    approval_id                 (future expiry sweep)
-runtime.job.approval_revoked    approval_id                 (future revocation event)
+runtime.job.approval_revoked    approval_id, actor
+runtime.job.approval_expired    approval_id
+runtime.job.approval_outcome    approval_id, action_id, outcome, attempt
 ```
 
 The approval names come from [ADR 0012](adr/0012-action-bound-approvals.md); the
-runtime emits requested/granted/denied/consumed, but not expired/revoked yet. Approval events carry
+runtime emits requested/granted/denied/item-granted/item-denied/consumed/revoked/expired/outcome. Approval events carry
 `approval_id`, `job_id`, `action_id`, `step_id`, `tool_name`, decision, approver
 identity, and `payload_hash` — never the payload.
 

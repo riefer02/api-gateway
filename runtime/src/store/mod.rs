@@ -10,7 +10,7 @@ pub mod postgres;
 
 pub use approval::{
     AdmissionError, AdmissionStore, ApprovalSpec, ApprovalStore, ApprovalStoreError,
-    InMemoryApprovalStore, NewApproval, PgApprovalStore,
+    InMemoryApprovalStore, NewApproval, ParkSpec, PgApprovalStore,
 };
 
 use std::time::Duration;
@@ -87,9 +87,15 @@ pub trait JobStore: Send + Sync {
     ) -> Result<Job, StoreError>;
 
     /// Deletes terminal jobs older than `retention` and returns how many rows
-    /// were removed. Non-terminal jobs are never deleted. The Postgres store
-    /// compares against the database clock, matching `updated_at`.
-    async fn prune_terminal(&self, retention: Duration) -> Result<u64, StoreError>;
+    /// were removed. A job with an approval is kept until its approval is older
+    /// than `approval_retention`; `None` keeps such jobs forever. Non-terminal
+    /// jobs are never deleted. The Postgres store compares against the database
+    /// clock, matching `updated_at`.
+    async fn prune_terminal(
+        &self,
+        retention: Duration,
+        approval_retention: Option<Duration>,
+    ) -> Result<u64, StoreError>;
 
     /// A cheap liveness check for `/ready`.
     async fn ping(&self) -> Result<(), StoreError>;

@@ -315,10 +315,10 @@ Deliberately out of scope for a single-organization pilot, in rough priority:
 6. **Virtual MCP aggregation.** One endpoint fronting many MCP servers with a
    namespaced tool catalog. Only if aggregation is the value.
 7. **Human approval for high-risk tools.** The gateway has no `approval` decision,
-   policy field, or rule value. The runtime has admission, a decision API, and worker
-   consumption for action-bound approvals; the dashboard UI, per-item manifest
-   decisions, revocation/outcome events, and independent retention are not wired
-   (ADR 0012). Write tools stay deferred.
+   policy field, or rule value. The runtime has the approval lifecycle (admission,
+   decisions, per-item decisions, worker consumption, revocation, expiry, outcomes,
+   dashboard, retention, and the connector checkpoint) (ADR 0012). Write tools stay
+   deferred until a real connector and deployment scope policy land.
 8. **Shared multi-tenant deployment.** Requires tenant-scoped admin roles,
    per-tenant upstream allowlists, and partitioned audit access.
 9. **Distributed limits and quotas.** Not worth Redis until a second replica is

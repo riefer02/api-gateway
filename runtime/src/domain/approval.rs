@@ -78,6 +78,12 @@ pub enum ApprovalError {
     AlreadyDecided,
     #[error("approval has expired")]
     Expired,
+    #[error("approval was revoked")]
+    Revoked,
+    #[error("approval was already revoked")]
+    AlreadyRevoked,
+    #[error("an outcome was already recorded for this attempt")]
+    OutcomeAlreadyRecorded,
     #[error("the action is not approved")]
     NotApproved,
     #[error("the action was already consumed")]
@@ -292,6 +298,8 @@ pub struct ActionIntent {
     pub arguments: Value,
     pub target: Option<String>,
     pub risk_classes: Vec<RiskClass>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
     #[serde(with = "hash_serde")]
     pub payload_hash: [u8; 32],
     pub policy_version: String,
@@ -358,6 +366,7 @@ impl ActionIntent {
             &arguments,
             target.as_deref(),
             &risk_classes,
+            &[],
             &policy_version,
         )?;
         let id = ActionId::new(job_id, &step_id, action_index, &payload_hash)?;
@@ -371,10 +380,43 @@ impl ActionIntent {
             arguments,
             target,
             risk_classes,
+            scopes: Vec::new(),
             payload_hash,
             policy_version,
             created_at: micros(created_at),
         })
+    }
+
+    /// Bind the caller's granted scopes to this action. Empty scopes keep the
+    /// original hash so pre-scope rows remain verifiable; a non-empty set is
+    /// part of the payload hash and cannot be added after approval.
+    pub fn with_scopes(mut self, mut scopes: Vec<String>) -> Result<Self, ApprovalError> {
+        scopes.sort();
+        scopes.dedup();
+        if scopes.len() > 64
+            || scopes.iter().any(|scope| {
+                scope.is_empty() || scope.len() > 256 || scope.chars().any(char::is_control)
+            })
+        {
+            return Err(ApprovalError::Invalid("action scopes"));
+        }
+
+        let payload_hash = payload_hash(
+            self.job_id,
+            &self.step_id,
+            self.action_index,
+            &self.tool_name,
+            &self.arguments,
+            self.target.as_deref(),
+            &self.risk_classes,
+            &scopes,
+            &self.policy_version,
+        )?;
+        self.id = ActionId::new(self.job_id, &self.step_id, self.action_index, &payload_hash)?;
+        self.scopes = scopes;
+        self.payload_hash = payload_hash;
+
+        Ok(self)
     }
 
     /// Recomputes the hash from the stored fields. A store or a connector uses
@@ -388,6 +430,7 @@ impl ActionIntent {
             &self.arguments,
             self.target.as_deref(),
             &self.risk_classes,
+            &self.scopes,
             &self.policy_version,
         )
         .is_ok_and(|hash| hash == self.payload_hash)
@@ -584,6 +627,74 @@ impl ApprovalDecision {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalItemDecision {
+    pub id: Uuid,
+    pub approval_id: Uuid,
+    pub action_id: ActionId,
+    pub approver: Actor,
+    pub decision: Decision,
+    pub reason: Option<String>,
+    pub decided_at: OffsetDateTime,
+    #[serde(with = "hash_serde")]
+    pub decision_hash: [u8; 32],
+}
+
+impl ApprovalItemDecision {
+    pub fn new(
+        approval_id: Uuid,
+        action_id: ActionId,
+        approver: Actor,
+        decision: Decision,
+        reason: Option<String>,
+        decided_at: OffsetDateTime,
+    ) -> Result<Self, ApprovalError> {
+        validate_text(&approver.sub, MAX_SUBJECT, "approver")?;
+        if let Some(iss) = &approver.iss {
+            validate_text(iss, MAX_SUBJECT, "approver issuer")?;
+        }
+        if let Some(reason) = &reason {
+            validate_text(reason, MAX_REASON, "reason")?;
+        }
+        let decided_at = micros(decided_at);
+
+        let id = Uuid::new_v4();
+        let decision_hash = item_decision_hash(
+            id,
+            approval_id,
+            &action_id,
+            &approver,
+            decision,
+            reason.as_deref(),
+            decided_at,
+        )?;
+
+        Ok(Self {
+            id,
+            approval_id,
+            action_id,
+            approver,
+            decision,
+            reason,
+            decided_at,
+            decision_hash,
+        })
+    }
+
+    pub fn verify_hash(&self) -> bool {
+        item_decision_hash(
+            self.id,
+            self.approval_id,
+            &self.action_id,
+            &self.approver,
+            self.decision,
+            self.reason.as_deref(),
+            self.decided_at,
+        )
+        .is_ok_and(|hash| hash == self.decision_hash)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalConsumption {
     pub approval_id: Uuid,
     pub action_id: ActionId,
@@ -591,12 +702,149 @@ pub struct ApprovalConsumption {
     pub consumed_at: OffsetDateTime,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalEventKind {
+    Expired,
+    Revoked,
+    OutcomeSucceeded,
+    OutcomeFailed,
+}
+
+impl ApprovalEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
+            Self::OutcomeSucceeded => "outcome_succeeded",
+            Self::OutcomeFailed => "outcome_failed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "expired" => Some(Self::Expired),
+            "revoked" => Some(Self::Revoked),
+            "outcome_succeeded" => Some(Self::OutcomeSucceeded),
+            "outcome_failed" => Some(Self::OutcomeFailed),
+            _ => None,
+        }
+    }
+
+    pub fn is_outcome(self) -> bool {
+        matches!(self, Self::OutcomeSucceeded | Self::OutcomeFailed)
+    }
+}
+
+/// An append-only lifecycle event. Revocation, expiry, and execution outcome
+/// are new rows; they never edit the request or a consumption.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalEvent {
+    pub id: Uuid,
+    pub approval_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<ActionId>,
+    pub kind: ApprovalEventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<Actor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    pub happened_at: OffsetDateTime,
+    #[serde(with = "hash_serde")]
+    pub event_hash: [u8; 32],
+}
+
+impl ApprovalEvent {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        approval_id: Uuid,
+        action_id: Option<ActionId>,
+        kind: ApprovalEventKind,
+        actor: Option<Actor>,
+        reason: Option<String>,
+        error_code: Option<String>,
+        attempt: Option<u32>,
+        happened_at: OffsetDateTime,
+    ) -> Result<Self, ApprovalError> {
+        if let Some(actor) = &actor {
+            validate_text(&actor.sub, MAX_SUBJECT, "event actor")?;
+            if let Some(iss) = &actor.iss {
+                validate_text(iss, MAX_SUBJECT, "event actor issuer")?;
+            }
+        }
+        if let Some(reason) = &reason {
+            validate_text(reason, MAX_REASON, "event reason")?;
+        }
+        if let Some(error_code) = &error_code {
+            validate_text(error_code, MAX_IDENTIFIER, "event error_code")?;
+        }
+        if kind.is_outcome() && action_id.is_none() {
+            return Err(ApprovalError::Invalid(
+                "an outcome event needs an action id",
+            ));
+        }
+        if let Some(attempt) = attempt
+            && attempt > i32::MAX as u32
+        {
+            return Err(ApprovalError::Invalid("event attempt is too large"));
+        }
+
+        let happened_at = micros(happened_at);
+        let id = Uuid::new_v4();
+        let event_hash = event_hash(
+            id,
+            approval_id,
+            action_id.as_ref(),
+            kind,
+            actor.as_ref(),
+            reason.as_deref(),
+            error_code.as_deref(),
+            attempt,
+            happened_at,
+        )?;
+
+        Ok(Self {
+            id,
+            approval_id,
+            action_id,
+            kind,
+            actor,
+            reason,
+            error_code,
+            attempt,
+            happened_at,
+            event_hash,
+        })
+    }
+
+    pub fn verify_hash(&self) -> bool {
+        event_hash(
+            self.id,
+            self.approval_id,
+            self.action_id.as_ref(),
+            self.kind,
+            self.actor.as_ref(),
+            self.reason.as_deref(),
+            self.error_code.as_deref(),
+            self.attempt,
+            self.happened_at,
+        )
+        .is_ok_and(|hash| hash == self.event_hash)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRecord {
     pub request: ApprovalRequest,
     pub items: Vec<ApprovalItem>,
     pub decision: Option<ApprovalDecision>,
+    pub item_decisions: Vec<ApprovalItemDecision>,
     pub consumptions: Vec<ApprovalConsumption>,
+    pub events: Vec<ApprovalEvent>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -637,13 +885,14 @@ fn payload_hash(
     arguments: &Value,
     target: Option<&str>,
     risk_classes: &[RiskClass],
+    scopes: &[String],
     policy_version: &str,
 ) -> Result<[u8; 32], ApprovalError> {
     let risks: Vec<&str> = risk_classes
         .iter()
         .map(|risk| risk.as_str())
         .collect();
-    let material = serde_json::json!({
+    let mut material = serde_json::json!({
         "version": HASH_VERSION,
         "job_id": job_id.to_string(),
         "step_id": step_id,
@@ -654,6 +903,19 @@ fn payload_hash(
         "risk_classes": risks,
         "policy_version": policy_version,
     });
+    if !scopes.is_empty()
+        && let Some(object) = material.as_object_mut()
+    {
+        object.insert(
+            "scopes".to_owned(),
+            serde_json::Value::Array(
+                scopes
+                    .iter()
+                    .map(|scope| serde_json::Value::String(scope.clone()))
+                    .collect(),
+            ),
+        );
+    }
 
     hash_json(&material)
 }
@@ -715,6 +977,58 @@ fn decision_hash(
         "decision": decision.as_str(),
         "reason": reason,
         "decided_at": decided_at.unix_timestamp_nanos(),
+    });
+
+    hash_json(&material)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn item_decision_hash(
+    id: Uuid,
+    approval_id: Uuid,
+    action_id: &ActionId,
+    approver: &Actor,
+    decision: Decision,
+    reason: Option<&str>,
+    decided_at: OffsetDateTime,
+) -> Result<[u8; 32], ApprovalError> {
+    let material = serde_json::json!({
+        "version": HASH_VERSION,
+        "id": id.to_string(),
+        "approval_id": approval_id.to_string(),
+        "action_id": action_id.as_str(),
+        "approver": approver,
+        "decision": decision.as_str(),
+        "reason": reason,
+        "decided_at": decided_at.unix_timestamp_nanos(),
+    });
+
+    hash_json(&material)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn event_hash(
+    id: Uuid,
+    approval_id: Uuid,
+    action_id: Option<&ActionId>,
+    kind: ApprovalEventKind,
+    actor: Option<&Actor>,
+    reason: Option<&str>,
+    error_code: Option<&str>,
+    attempt: Option<u32>,
+    happened_at: OffsetDateTime,
+) -> Result<[u8; 32], ApprovalError> {
+    let material = serde_json::json!({
+        "version": HASH_VERSION,
+        "id": id.to_string(),
+        "approval_id": approval_id.to_string(),
+        "action_id": action_id.map(ActionId::as_str),
+        "kind": kind.as_str(),
+        "actor": actor,
+        "reason": reason,
+        "error_code": error_code,
+        "attempt": attempt,
+        "happened_at": happened_at.unix_timestamp_nanos(),
     });
 
     hash_json(&material)
@@ -799,6 +1113,24 @@ mod tests {
         let second = action(json!({"amount": 11}));
 
         assert_ne!(first.payload_hash, second.payload_hash);
+    }
+
+    #[test]
+    fn action_scopes_are_sorted_and_bound_to_the_hash() {
+        let base = action(json!({"amount": 10}));
+        let scoped = base
+            .clone()
+            .with_scopes(vec!["write".to_owned(), "read".to_owned()])
+            .expect("scopes");
+        assert_eq!(scoped.scopes, ["read", "write"]);
+        assert_ne!(base.payload_hash, scoped.payload_hash);
+        assert_ne!(base.id, scoped.id);
+        assert!(scoped.verify_hash());
+        assert!(
+            base.clone()
+                .with_scopes(vec!["bad\nscope".to_owned()])
+                .is_err()
+        );
     }
 
     #[test]

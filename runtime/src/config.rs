@@ -1,7 +1,11 @@
 //! Runtime configuration. The same discipline as the gateway: every setting is
 //! read here, validated here, and has a test.
 
-use std::{collections::HashSet, net::SocketAddr, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    time::Duration,
+};
 
 use crate::domain::{RiskClass, job_type_is_valid};
 
@@ -37,6 +41,7 @@ pub struct Config {
     pub scope_claim: String,
     pub roles_claim: String,
     pub approval_types: HashSet<String>,
+    pub action_scopes: HashMap<String, Vec<String>>,
     pub approval_risk: RiskClass,
     pub approval_ttl: Duration,
     pub approver_role: String,
@@ -57,6 +62,9 @@ pub struct Config {
     pub max_attempts: u32,
     /// Terminal jobs older than this are deleted. `0` keeps them forever.
     pub job_retention: Duration,
+    /// Approvals outlive the job by this long. `None` keeps jobs with
+    /// approvals forever.
+    pub approval_retention: Option<Duration>,
     /// Admission request body ceiling. Job input is caller-controlled.
     pub max_body_bytes: usize,
     /// How long the process waits for in-flight work after a shutdown signal.
@@ -126,6 +134,13 @@ impl Config {
                 Ok(job_type)
             })
             .collect::<Result<HashSet<_>, _>>()?;
+        let action_scopes = action_scope_map(&get)?;
+        if action_scopes
+            .keys()
+            .any(|job_type| !approval_types.contains(job_type))
+        {
+            return Err(ConfigError::Invalid("RUNTIME_ACTION_SCOPES"));
+        }
         let approval_risk = match get("RUNTIME_APPROVAL_RISK").as_deref() {
             None => RiskClass::ArtifactWrite,
             Some(value) => {
@@ -141,7 +156,7 @@ impl Config {
         let required_scopes = list(&get, "RUNTIME_REQUIRED_SCOPES");
         if required_scopes
             .iter()
-            .any(|scope| scope.len() > 256 || scope.chars().any(char::is_control))
+            .any(|scope| !valid_scope(scope))
         {
             return Err(ConfigError::Invalid("RUNTIME_REQUIRED_SCOPES"));
         }
@@ -203,6 +218,14 @@ impl Config {
 
         let retention_days: u64 = parse_or(&get, "RUNTIME_JOB_RETENTION_DAYS", 30)?;
         let job_retention = Duration::from_secs(retention_days.saturating_mul(86_400));
+        let approval_days: u64 = parse_or(&get, "RUNTIME_APPROVAL_RETENTION_DAYS", 90)?;
+        let approval_retention =
+            (approval_days > 0).then(|| Duration::from_secs(approval_days.saturating_mul(86_400)));
+        if !job_retention.is_zero()
+            && approval_retention.is_some_and(|retention| retention < job_retention)
+        {
+            return Err(ConfigError::Invalid("RUNTIME_APPROVAL_RETENTION_DAYS"));
+        }
 
         let max_body_bytes: usize = parse_or(&get, "RUNTIME_MAX_BODY_BYTES", 1_048_576)?;
         if max_body_bytes < 1024 {
@@ -237,6 +260,7 @@ impl Config {
             scope_claim,
             roles_claim,
             approval_types,
+            action_scopes,
             approval_risk,
             approval_ttl,
             approver_role,
@@ -250,6 +274,7 @@ impl Config {
             db_max_connections,
             max_attempts,
             job_retention,
+            approval_retention,
             max_body_bytes,
             shutdown_drain,
             otlp_endpoint,
@@ -306,6 +331,47 @@ fn duration_ms(
             .map(Duration::from_millis)
             .map_err(|_| ConfigError::Invalid(key)),
     }
+}
+
+fn valid_scope(scope: &str) -> bool {
+    !scope.is_empty() && scope.len() <= 256 && !scope.chars().any(char::is_control)
+}
+
+fn action_scope_map(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<HashMap<String, Vec<String>>, ConfigError> {
+    let Some(value) = get("RUNTIME_ACTION_SCOPES") else {
+        return Ok(HashMap::new());
+    };
+
+    let mut map = HashMap::new();
+    for entry in value.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (job_type, scopes) = entry
+            .split_once('=')
+            .ok_or(ConfigError::Invalid("RUNTIME_ACTION_SCOPES"))?;
+        let job_type = job_type.trim();
+        if !job_type_is_valid(job_type) {
+            return Err(ConfigError::Invalid("RUNTIME_ACTION_SCOPES"));
+        }
+        let scopes: Vec<String> = scopes
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        if scopes.is_empty()
+            || scopes
+                .iter()
+                .any(|scope| !valid_scope(scope))
+        {
+            return Err(ConfigError::Invalid("RUNTIME_ACTION_SCOPES"));
+        }
+        map.insert(job_type.to_owned(), scopes);
+    }
+
+    Ok(map)
 }
 
 fn list(get: &impl Fn(&str) -> Option<String>, key: &'static str) -> Vec<String> {
@@ -374,6 +440,7 @@ mod tests {
         assert_eq!(config.scope_claim, "scope");
         assert_eq!(config.roles_claim, "roles");
         assert!(config.approval_types.is_empty());
+        assert!(config.action_scopes.is_empty());
         assert_eq!(config.approval_risk, RiskClass::ArtifactWrite);
         assert_eq!(config.approval_ttl, Duration::from_secs(86_400));
         assert_eq!(config.approver_role, "approver");
@@ -384,6 +451,10 @@ mod tests {
         assert_eq!(config.db_max_connections, 10);
         assert_eq!(config.max_attempts, 3);
         assert_eq!(config.job_retention, Duration::from_secs(30 * 86_400));
+        assert_eq!(
+            config.approval_retention,
+            Some(Duration::from_secs(90 * 86_400))
+        );
         assert_eq!(config.max_body_bytes, 1_048_576);
         assert_eq!(config.shutdown_drain, Duration::from_secs(25));
         assert_eq!(config.worker_stale, Duration::from_secs(600));
@@ -468,6 +539,19 @@ mod tests {
         assert_eq!(config.job_retention, Duration::ZERO);
 
         let mut pairs = base();
+        pairs.push(("RUNTIME_APPROVAL_RETENTION_DAYS", "0"));
+        let config = Config::from_source(source(&pairs)).expect("approvals can be kept");
+        assert!(config.approval_retention.is_none());
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_JOB_RETENTION_DAYS", "30"));
+        pairs.push(("RUNTIME_APPROVAL_RETENTION_DAYS", "7"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_APPROVAL_RETENTION_DAYS")
+        );
+
+        let mut pairs = base();
         pairs.push(("RUNTIME_MAX_BODY_BYTES", "512"));
         assert_eq!(
             Config::from_source(source(&pairs)).unwrap_err(),
@@ -531,9 +615,20 @@ mod tests {
         pairs.push(("RUNTIME_APPROVAL_RISK", "artifact_write"));
         pairs.push(("RUNTIME_APPROVER_ROLE", "approver"));
         pairs.push(("RUNTIME_REQUIRED_SCOPES", "data:read mcp:read"));
+        pairs.push((
+            "RUNTIME_ACTION_SCOPES",
+            "report.generate=data:read, invoice.update=invoice:write",
+        ));
         let config = Config::from_source(source(&pairs)).expect("policy");
         assert_eq!(config.approval_types.len(), 2);
         assert_eq!(config.required_scopes.len(), 2);
+        assert_eq!(
+            config
+                .action_scopes
+                .get("invoice.update")
+                .map(Vec::as_slice),
+            Some(["invoice:write".to_owned()].as_slice())
+        );
 
         let mut pairs = base();
         pairs.push(("RUNTIME_APPROVAL_TYPES", "Bad Type"));
@@ -575,6 +670,21 @@ mod tests {
         assert_eq!(
             Config::from_source(source(&pairs)).unwrap_err(),
             ConfigError::Invalid("RUNTIME_REQUIRED_SCOPES")
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_ACTION_SCOPES", "report.generate=data:read"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_ACTION_SCOPES")
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_APPROVAL_TYPES", "report.generate"));
+        pairs.push(("RUNTIME_ACTION_SCOPES", "report.generate"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_ACTION_SCOPES")
         );
     }
 

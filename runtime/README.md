@@ -67,10 +67,12 @@ this database.
 | `RUNTIME_SCOPE_CLAIM` | `scope` | Space-delimited scope claim (for example Entra uses `scp`) |
 | `RUNTIME_ROLES_CLAIM` | `roles` | Role/group claim used for approver authorization |
 | `RUNTIME_APPROVAL_TYPES` | empty | Comma/space-separated job types that require approval |
+| `RUNTIME_ACTION_SCOPES` | empty | `job.type=scope scope,...` scopes bound to that job type's action |
 | `RUNTIME_APPROVAL_RISK` | `artifact_write` | Risk class recorded on the job action |
 | `RUNTIME_APPROVAL_TTL_SECS` | `86400` | Approval lifetime; 1..=604800 seconds |
 | `RUNTIME_APPROVER_ROLE` | `approver` | Role required to list or decide approvals |
 | `RUNTIME_REQUIRED_SCOPES` | empty | Scopes every admission token must carry |
+| `RUNTIME_APPROVAL_RETENTION_DAYS` | `90` | Approvals outlive the job by this long; `0` keeps jobs with approvals forever |
 | `RUNTIME_WORKER_ID` | `runtime-<pid>` | Lease owner shown in the database |
 | `RUNTIME_WORKER_CONCURRENCY` | `4` | Jobs executed concurrently per process |
 | `RUNTIME_DB_MAX_CONNECTIONS` | `10` | Pool size; must exceed the worker concurrency |
@@ -98,16 +100,32 @@ and request in one transaction, and `decide_and_resume` appends the decision and
 moves the job to queued/failed in one transaction.
 
 The API gates a configured job type, exposes the pending queue and per-job
-history to an approver role, and accepts allow/deny decisions. The worker
-consumes the exact approved action under its lease before running the connector,
-so a changed payload or stale claim cannot execute. `RUNTIME_APPROVAL_TYPES`
-turns the gate on; `RUNTIME_APPROVER_ROLE` names the approver role; the mock IdP
-issues `approver` by default.
+history to an approver role, and accepts allow/deny decisions. `RUNTIME_ACTION_SCOPES`
+binds required scopes to the action payload, so an approval cannot add authority the
+caller did not already hold. The worker consumes the exact approved action under its
+lease before running the connector, records an append-only outcome, and emits
+`approval_outcome`. `RUNTIME_APPROVAL_TYPES` turns the gate on;
+`RUNTIME_APPROVER_ROLE` names the approver role; the mock IdP issues `approver` by
+default.
 
-Not wired: a dashboard UI (the JSON read endpoints are the read model), per-item
-manifest decisions, revocation/outcome events, and independent approval
-retention. Approval rows cascade with job retention, so export them or give them
-their own retention before production write tools (ADR 0012).
+Expiry, revocation, and outcomes are append-only events. An approver can revoke a
+request; a waiting or queued job fails with `approval_revoked`. An expiry sweep fails
+`awaiting_approval` jobs whose request expired. `RUNTIME_APPROVAL_RETENTION_DAYS`
+keeps approval rows after the job would otherwise be pruned.
+
+`GET /dashboard` serves a dependency-free console over the same JSON endpoints. It
+prompts for a bearer token and keeps it in session storage; it is a read model plus
+the decision/revoke actions, not a second source of truth.
+
+Per-item manifest decisions are available at
+`POST /approvals/{id}/items/{actionId}/decision`; the request decision remains the
+release gate and an item denial blocks that action at consumption.
+
+A connector can return `NeedsApproval` with planned actions. The worker parks the
+running job, creates the request, and releases the lease; on resume the connector
+receives the consumed approved actions. Not wired: a gateway-proxied dashboard.
+Approval rows still cascade after approval retention; export or archive them before
+production write tools (ADR 0012).
 
 ## Mock identity provider (development only)
 
@@ -206,10 +224,10 @@ the database path against a separate `api_runtime` database.
 
 - `engine::UnconfiguredConnector` fails every job rather than pretending to
   execute one. The first real connector is the next slice.
-- Approval admission, decision API, and worker consumption are wired, but there is no
-  dashboard UI, per-item manifest decision, revocation/outcome event, or independent
-  approval retention (see above). Checkpoints (`progress`) and the egress proxy are
-  also not wired. Write tools do not ship without independent approval retention.
+- Approval admission, decisions, per-item decisions, revocation, expiry, outcomes,
+  dashboard, retention, and the connector checkpoint are wired. Checkpoints
+  (`progress`) and the egress proxy are not. A real write connector still needs the
+  deployment scope policy and audit review.
 - Cancellation is observed between claims, not by a running connector: a
   `DELETE` on `running` marks the job cancelled and the worker's terminal write
   loses the fence, but the connector runs to completion. A cooperative

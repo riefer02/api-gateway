@@ -17,7 +17,7 @@ never reads the gateway database. It inherits these risks:
 | Token/key substitution | No forwarded identity is believed; the runtime validates the token itself | `RUNTIME_JWKS_URL` over plaintext HTTP is a deployment error, not blocked outside production |
 | Unbounded work | `RUNTIME_*` queue/worker limits, body ceiling, lease + max attempts | No per-tenant job quota yet; the ingress rate limits are the backstop |
 | Evidence loss | Raw JSON evidence on stdout, `runtime_evidence_emitted_total`, dead-letter-free job log | stdout is at-most-once; a crash between commit and emit loses an event |
-| Approval bypass | Write tools are not shipped; the runtime gates configured job types, records an immutable action-bound decision, and the worker consumes the exact payload under its lease before executing | A dashboard UI, per-item manifest decisions, revocation/outcome events, and independent approval retention are missing. Write tools stay disabled until retention lands (ADR 0012) |
+| Approval bypass | Write tools are not shipped; the runtime gates configured job types, binds scopes and payload hashes to each action, records immutable request/item decisions, revocation, and outcome, and the worker consumes the exact payload under its lease before executing. A connector checkpoint parks a running job for a newly planned action | A real write connector still needs the deployment scope policy and audit review (ADR 0012) |
 
 ## Trust boundaries
 
@@ -85,9 +85,9 @@ never reads the gateway database. It inherits these risks:
 - A durable sink for data-plane audit; the in-process queue still drops under sustained
   overload by design.
 - TLS verification for the Postgres connection, or a deployment check that requires it.
-- Tool-schema pinning and drift alerts; the approval dashboard, per-item manifest
-  decisions, revocation/outcome events, and independent retention for write tools
-  (admission, decision, and consumption are wired; see ADR 0012).
+- Tool-schema pinning and drift alerts; a real write connector and deployment scope
+  policy (admission, decisions, per-item decisions, revocation, expiry, outcomes,
+  dashboard, retention, and the checkpoint are wired; see ADR 0012).
 - Opaque-token introspection, with an explicit outage policy.
 - Static upstream credentials, if a customer cannot use token exchange: envelope
   encryption/KMS, rotation, and a documented residual risk.
@@ -102,7 +102,6 @@ never reads the gateway database. It inherits these risks:
   append-only sink if the threat includes database write access.
 - Approval for high-risk tools is enforceable for the admission-gated job shape: the
   runtime gates configured types, records payload-bound decisions, and the worker
-  consumes the approved action before executing. A dashboard UI, per-item manifest
-  decisions, revocation/outcome events, and independent approval retention are still
-  missing. Do not enable write tools until approval records have independent
-  retention/export instead of cascading from job retention.
+  consumes the approved action before executing and supports a connector checkpoint.
+  Do not enable write tools until the deployment scope policy and audit review are
+  complete.

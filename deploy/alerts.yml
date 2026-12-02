@@ -211,3 +211,73 @@ groups:
         annotations:
           summary: "Tool denials are elevated on {{ $labels.route }}"
           description: "A client is requesting tools outside its policy, or the policy is too strict."
+
+  # Scrape the runtime on its own listener with `job="api-runtime"`.
+  - name: runtime-availability
+    rules:
+      - alert: RuntimeDown
+        expr: up{job="api-runtime"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Runtime {{ $labels.instance }} is not being scraped"
+          description: "No metrics for 2 minutes. Check the process, database, and listener."
+
+      - alert: RuntimeNotReady
+        expr: runtime_ready == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Runtime readiness is failing"
+          description: "Check Postgres connectivity, the worker heartbeat, and the JWKS cache."
+
+  - name: runtime-workers
+    rules:
+      - alert: RuntimeJobFailureSpike
+        expr: sum(rate(runtime_jobs_failed_total[5m])) > 0.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Runtime jobs are failing"
+          description: "Inspect the failure code labels and the connector logs."
+
+      - alert: RuntimeLeasesRequeued
+        expr: increase(runtime_leases_requeued_total[10m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Runtime is requeueing expired leases"
+          description: "A worker is crashing, hung, or its lease is shorter than the job timeout."
+
+      - alert: RuntimeEvidenceEmitFailures
+        expr: increase(runtime_evidence_emit_failures_total[10m]) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Runtime evidence is not being emitted"
+          description: "The audit/evidence path is failing. Check the sink and stdout."
+
+  - name: runtime-approvals
+    rules:
+      - alert: RuntimeApprovalsExpiring
+        expr: increase(runtime_approvals_expired_total[1h]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Approvals are expiring without a decision"
+          description: "Check the approver queue and the configured approval TTL."
+
+      - alert: RuntimeApprovalOutcomeFailures
+        expr: sum(rate(runtime_approval_outcomes_total{outcome="failed"}[5m])) > 0.2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Approved actions are failing"
+          description: "Inspect the connector and the job failure codes."

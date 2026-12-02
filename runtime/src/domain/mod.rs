@@ -8,8 +8,9 @@ pub mod approval;
 pub mod job;
 
 pub use approval::{
-    ActionId, ActionIntent, ApprovalConsumption, ApprovalDecision, ApprovalError, ApprovalItem,
-    ApprovalMode, ApprovalRecord, ApprovalRequest, ApprovalSummary, Decision, RiskClass,
+    ActionId, ActionIntent, ApprovalConsumption, ApprovalDecision, ApprovalError, ApprovalEvent,
+    ApprovalEventKind, ApprovalItem, ApprovalItemDecision, ApprovalMode, ApprovalRecord,
+    ApprovalRequest, ApprovalSummary, Decision, RiskClass,
 };
 pub use job::{
     Actor, Idempotency, Job, JobError, JobState, NewJob, Progress, Transition, job_type_is_valid,

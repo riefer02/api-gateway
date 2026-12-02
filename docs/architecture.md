@@ -61,10 +61,11 @@ Approval state is runtime-local: `domain/approval.rs` owns the action id and can
 hashes, and `store/approval.rs` owns `action_intents`, `approval_requests`,
 `approval_request_items`, `approval_decisions`, and `approval_consumptions`. The job
 state machine has `awaiting_approval`; `AdmissionStore` provides atomic admission and
-decision transactions. The API gates configured job types, exposes pending/per-job
-read endpoints to an approver role, and the worker consumes the approved action under
-its lease before executing. A dashboard UI, per-item manifest decisions,
-revocation/outcome events, and independent approval retention are still missing.
+decision transactions. The API gates configured job types, exposes pending/per-job read endpoints to an
+approver role, serves a dependency-free dashboard at `/dashboard`, records
+revocation/expiry/outcome events, per-item manifest decisions, and the worker consumes
+the approved action under its lease before executing. A connector can return
+`NeedsApproval`; the worker parks the job and resumes with the consumed actions.
 
 ## Module map and dependency direction
 
@@ -278,7 +279,7 @@ make them wrong:
 - 0009 principal-scoped run identity (a run id is unique per principal, not per tenant)
 - 0010 runtime substrate and repository layout (separate service, Postgres state machine)
 - 0011 independent Cargo workspaces per service (separate lockfiles and gates)
-- 0012 action-bound human approvals (admission, decision API, and worker consumption wired)
+- 0012 action-bound human approvals (admission, decisions, per-item decisions, revocation/expiry/outcomes, dashboard, retention, checkpoint wired)
 
 Cross-service correlation and the evidence envelope are specified in
 [observability-evidence.md](observability-evidence.md).

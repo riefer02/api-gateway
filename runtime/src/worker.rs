@@ -2,20 +2,24 @@
 //! replicas until the slice proves it needs per-process fan-out.
 
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use futures_util::FutureExt as _;
 use tracing::Instrument as _;
+use uuid::Uuid;
 
 use crate::{
     contract::JobEvidence,
-    domain::{Decision, Job, JobState, Transition},
-    engine::Engine,
+    domain::{ActionIntent, Actor, Decision, Job, JobState, Transition},
+    engine::{ConnectorOutcome, Engine, PlannedAction},
     evidence::EvidenceSink,
     metric_names,
-    store::{ApprovalStore, ApprovalStoreError, Claim, JobStore, StoreError},
+    store::{
+        AdmissionStore, ApprovalStore, ApprovalStoreError, Claim, JobStore, ParkSpec, StoreError,
+    },
 };
 
 #[derive(Clone, Debug)]
@@ -28,6 +32,9 @@ pub struct WorkerConfig {
     pub timeout: Duration,
     pub lease: Duration,
     pub max_attempts: u32,
+    pub approval_ttl: Duration,
+    pub policy_version: String,
+    pub action_scopes: HashMap<String, Vec<String>>,
 }
 
 /// A monotonic liveness signal. A long job is bounded by `job_timeout`, which
@@ -75,6 +82,7 @@ impl Default for Heartbeat {
 pub async fn process_one(
     store: &dyn JobStore,
     approvals: &dyn ApprovalStore,
+    admission: Option<&dyn AdmissionStore>,
     engine: &Engine,
     evidence: &dyn EvidenceSink,
     config: &WorkerConfig,
@@ -116,8 +124,8 @@ pub async fn process_one(
         return Ok(true);
     }
 
-    match consume_approval(approvals, evidence, config, &job, &claim).await {
-        Ok(()) => {}
+    let approval_use = match consume_approval(approvals, evidence, config, &job, &claim).await {
+        Ok(used) => used,
         Err(ApprovalStoreError::LeaseLost) => {
             tracing::debug!(job_id = %job.id, "claim was lost before approval consumption");
             return Ok(true);
@@ -135,7 +143,11 @@ pub async fn process_one(
             .await?;
             return Ok(true);
         }
-    }
+    };
+    let approved_actions: Vec<ActionIntent> = approval_use
+        .iter()
+        .map(|used| used.action.clone())
+        .collect();
 
     evidence.emit(&JobEvidence::for_job(
         "runtime.job.started",
@@ -146,14 +158,16 @@ pub async fn process_one(
 
     // A panicking connector must fail one job, not silently kill the worker
     // task for the life of the process.
-    let execution =
-        std::panic::AssertUnwindSafe(tokio::time::timeout(config.timeout, engine.execute(&job)))
-            .catch_unwind()
-            .instrument(crate::observability::job_span(&job))
-            .await;
+    let execution = std::panic::AssertUnwindSafe(tokio::time::timeout(
+        config.timeout,
+        engine.execute(&job, &approved_actions),
+    ))
+    .catch_unwind()
+    .instrument(crate::observability::job_span(&job))
+    .await;
 
-    match execution {
-        Ok(Ok(Ok(outcome))) => {
+    let (succeeded, error_code) = match execution {
+        Ok(Ok(Ok(ConnectorOutcome::Completed(outcome)))) => {
             finish(
                 store,
                 evidence,
@@ -163,6 +177,44 @@ pub async fn process_one(
                 Transition::succeeded(outcome),
             )
             .await?;
+            (true, None)
+        }
+        Ok(Ok(Ok(ConnectorOutcome::NeedsApproval(plan)))) => {
+            if !approved_actions.is_empty() {
+                finish(
+                    store,
+                    evidence,
+                    config,
+                    &job,
+                    &claim,
+                    Transition::failed(
+                        "approval_required_again",
+                        "connector asked for approval after an approval was consumed",
+                    ),
+                )
+                .await?;
+                (false, Some("approval_required_again".to_owned()))
+            } else {
+                match park_for_approval(admission, evidence, config, &job, &claim, plan).await {
+                    Ok(()) => {
+                        metrics::histogram!(metric_names::JOB_DURATION_SECONDS)
+                            .record(started.elapsed().as_secs_f64());
+                        return Ok(true);
+                    }
+                    Err(error) => {
+                        finish(
+                            store,
+                            evidence,
+                            config,
+                            &job,
+                            &claim,
+                            Transition::failed("approval_park_failed", error),
+                        )
+                        .await?;
+                        (false, Some("approval_park_failed".to_owned()))
+                    }
+                }
+            }
         }
         Ok(Ok(Err(error))) => {
             finish(
@@ -174,6 +226,7 @@ pub async fn process_one(
                 Transition::failed("connector_failed", error.to_string()),
             )
             .await?;
+            (false, Some("connector_failed".to_owned()))
         }
         Ok(Err(_)) => {
             finish(
@@ -188,6 +241,7 @@ pub async fn process_one(
                 ),
             )
             .await?;
+            (false, Some("timeout".to_owned()))
         }
         Err(_) => {
             finish(
@@ -199,11 +253,31 @@ pub async fn process_one(
                 Transition::failed("connector_panic", "connector panicked"),
             )
             .await?;
+            (false, Some("connector_panic".to_owned()))
         }
+    };
+
+    for used in &approval_use {
+        record_outcome(
+            approvals,
+            evidence,
+            config,
+            &job,
+            used,
+            succeeded,
+            error_code.clone(),
+        )
+        .await;
     }
 
     metrics::histogram!(metric_names::JOB_DURATION_SECONDS).record(started.elapsed().as_secs_f64());
     Ok(true)
+}
+
+struct ApprovalUse {
+    approval_id: Uuid,
+    action: crate::domain::ActionIntent,
+    attempt: u32,
 }
 
 /// Consumes an admission-gated job's approval before the connector runs. Jobs
@@ -214,12 +288,12 @@ async fn consume_approval(
     config: &WorkerConfig,
     job: &Job,
     claim: &Claim,
-) -> Result<(), ApprovalStoreError> {
+) -> Result<Vec<ApprovalUse>, ApprovalStoreError> {
     let records = approvals
         .for_job(&job.tenant_id, job.id)
         .await?;
     if records.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let record = records
@@ -233,37 +307,171 @@ async fn consume_approval(
         .ok_or(ApprovalStoreError::Approval(
             crate::domain::ApprovalError::NotApproved,
         ))?;
-    let action = record
-        .items
-        .first()
-        .ok_or(ApprovalStoreError::Corrupt("empty approval"))?
-        .action
-        .clone();
 
-    let consumption = approvals
-        .consume(
-            &job.tenant_id,
-            record.request.id,
-            time::OffsetDateTime::now_utc(),
-            &action,
-            job.attempts,
-            claim,
+    let mut used = Vec::new();
+    for item in &record.items {
+        let denied = record
+            .item_decisions
+            .iter()
+            .any(|decision| {
+                decision.action_id == item.action.id && decision.decision == Decision::Deny
+            });
+        if denied {
+            continue;
+        }
+        let consumption = approvals
+            .consume(
+                &job.tenant_id,
+                record.request.id,
+                time::OffsetDateTime::now_utc(),
+                &item.action,
+                job.attempts,
+                claim,
+            )
+            .await?;
+        evidence.emit(&JobEvidence::for_approval(
+            "runtime.job.approval_consumed",
+            &config.environment,
+            job,
+            "consumed",
+            job.actor.clone(),
+            consumption.approval_id,
+            &item.action,
+            consumption.attempt,
+        ));
+        metrics::counter!(metric_names::APPROVALS_CONSUMED_TOTAL).increment(1);
+        used.push(ApprovalUse {
+            approval_id: consumption.approval_id,
+            action: item.action.clone(),
+            attempt: consumption.attempt,
+        });
+    }
+
+    if used.is_empty() {
+        return Err(ApprovalStoreError::Approval(
+            crate::domain::ApprovalError::NotApproved,
+        ));
+    }
+
+    Ok(used)
+}
+
+async fn park_for_approval(
+    admission: Option<&dyn AdmissionStore>,
+    evidence: &dyn EvidenceSink,
+    config: &WorkerConfig,
+    job: &Job,
+    claim: &Claim,
+    plan: Vec<PlannedAction>,
+) -> Result<(), String> {
+    let admission = admission.ok_or_else(|| "approval admission is not configured".to_owned())?;
+    if plan.is_empty() {
+        return Err("connector requested approval without an action".to_owned());
+    }
+    let now = time::OffsetDateTime::now_utc();
+    let scopes = config
+        .action_scopes
+        .get(&job.job_type)
+        .cloned()
+        .unwrap_or_default();
+    let mut actions = Vec::with_capacity(plan.len());
+    for planned in plan {
+        let action = ActionIntent::new(
+            job.id,
+            planned.step_id,
+            planned.action_index,
+            planned.tool_name,
+            planned.arguments,
+            planned.target,
+            planned.risk_classes,
+            config.policy_version.clone(),
+            now,
         )
-        .await?;
+        .and_then(|action| action.with_scopes(scopes.clone()))
+        .map_err(|error| format!("invalid approval plan: {error}"))?;
+        actions.push(action);
+    }
+    let subject = job
+        .subject
+        .clone()
+        .ok_or_else(|| "job has no subject for approval".to_owned())?;
+    let spec = ParkSpec {
+        requested_by: Actor {
+            sub: subject,
+            iss: job
+                .actor
+                .as_ref()
+                .and_then(|actor| actor.iss.clone()),
+        },
+        expires_at: now + time::Duration::seconds(ttl_seconds(config.approval_ttl)),
+    };
+    let (_parked, record) = admission
+        .park_for_approval(job, claim, actions, spec)
+        .await
+        .map_err(|error| error.to_string())?;
 
-    evidence.emit(&JobEvidence::for_approval(
-        "runtime.job.approval_consumed",
-        &config.environment,
-        job,
-        "consumed",
-        job.actor.clone(),
-        consumption.approval_id,
-        &action,
-        consumption.attempt,
-    ));
-    metrics::counter!(metric_names::APPROVALS_CONSUMED_TOTAL).increment(1);
+    for item in &record.items {
+        evidence.emit(&JobEvidence::for_approval(
+            "runtime.job.approval_requested",
+            &config.environment,
+            job,
+            "requested",
+            job.actor.clone(),
+            record.request.id,
+            &item.action,
+            0,
+        ));
+    }
+    metrics::counter!(metric_names::APPROVALS_REQUESTED_TOTAL).increment(record.items.len() as u64);
 
     Ok(())
+}
+
+fn ttl_seconds(ttl: Duration) -> i64 {
+    i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX)
+}
+
+async fn record_outcome(
+    approvals: &dyn ApprovalStore,
+    evidence: &dyn EvidenceSink,
+    config: &WorkerConfig,
+    job: &Job,
+    used: &ApprovalUse,
+    succeeded: bool,
+    error_code: Option<String>,
+) {
+    let outcome = if succeeded { "succeeded" } else { "failed" };
+    match approvals
+        .record_outcome(
+            &job.tenant_id,
+            used.approval_id,
+            &used.action,
+            used.attempt,
+            succeeded,
+            error_code,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+    {
+        Ok(_) => {
+            evidence.emit(&JobEvidence::for_approval(
+                "runtime.job.approval_outcome",
+                &config.environment,
+                job,
+                outcome,
+                job.actor.clone(),
+                used.approval_id,
+                &used.action,
+                used.attempt,
+            ));
+            metrics::counter!(metric_names::APPROVALS_OUTCOME_TOTAL, "outcome" => outcome)
+                .increment(1);
+        }
+        Err(error) => {
+            metrics::counter!(metric_names::EVIDENCE_EMIT_FAILURES_TOTAL).increment(1);
+            tracing::warn!(%error, job_id = %job.id, "approval outcome could not be recorded");
+        }
+    }
 }
 
 async fn finish(
@@ -352,6 +560,7 @@ fn idle_sleep(idle: Duration) -> Duration {
 pub async fn run_retention(
     store: Arc<dyn JobStore>,
     retention: Duration,
+    approval_retention: Option<Duration>,
     interval: Duration,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -371,13 +580,76 @@ pub async fn run_retention(
             _ = ticker.tick() => {}
         }
 
-        match store.prune_terminal(retention).await {
+        match store
+            .prune_terminal(retention, approval_retention)
+            .await
+        {
             Ok(0) => {}
             Ok(removed) => {
                 metrics::counter!(metric_names::JOBS_PRUNED_TOTAL).increment(removed);
                 tracing::info!(removed, "pruned terminal jobs");
             }
             Err(error) => tracing::warn!(%error, "job retention failed"),
+        }
+    }
+}
+
+/// Fails jobs whose approval expired without a decision. The event and the
+/// job transition are one transaction in the store; this loop only emits the
+/// exported evidence and metrics.
+pub async fn run_approval_expiry(
+    admission: Arc<dyn AdmissionStore>,
+    evidence: Arc<dyn EvidenceSink>,
+    environment: String,
+    interval: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = ticker.tick() => {}
+        }
+
+        for _ in 0..10 {
+            match admission
+                .expire_overdue(time::OffsetDateTime::now_utc(), 100)
+                .await
+            {
+                Ok(batch) if batch.is_empty() => break,
+                Ok(batch) => {
+                    let count = batch.len();
+                    for (record, job) in batch {
+                        if let Some(item) = record.items.first() {
+                            evidence.emit(&JobEvidence::for_approval(
+                                "runtime.job.approval_expired",
+                                &environment,
+                                &job,
+                                "expired",
+                                None,
+                                record.request.id,
+                                &item.action,
+                                0,
+                            ));
+                        }
+                    }
+                    metrics::counter!(metric_names::APPROVALS_EXPIRED_TOTAL)
+                        .increment(count as u64);
+                    tracing::info!(count, "expired awaiting approvals");
+                    if count < 100 {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "approval expiry sweep failed");
+                    break;
+                }
+            }
         }
     }
 }
@@ -421,6 +693,7 @@ pub async fn run_lease_sweep(
 pub async fn run_forever(
     store: Arc<dyn JobStore>,
     approvals: Arc<dyn ApprovalStore>,
+    admission: Option<Arc<dyn AdmissionStore>>,
     engine: Arc<Engine>,
     evidence: Arc<dyn EvidenceSink>,
     config: Arc<WorkerConfig>,
@@ -438,6 +711,7 @@ pub async fn run_forever(
         match process_one(
             store.as_ref(),
             approvals.as_ref(),
+            admission.as_deref(),
             engine.as_ref(),
             evidence.as_ref(),
             config.as_ref(),
@@ -469,6 +743,7 @@ pub async fn run_forever(
 pub async fn supervise(
     store: Arc<dyn JobStore>,
     approvals: Arc<dyn ApprovalStore>,
+    admission: Option<Arc<dyn AdmissionStore>>,
     engine: Arc<Engine>,
     evidence: Arc<dyn EvidenceSink>,
     config: Arc<WorkerConfig>,
@@ -484,6 +759,7 @@ pub async fn supervise(
         let mut handle = tokio::spawn(run_forever(
             Arc::clone(&store),
             Arc::clone(&approvals),
+            admission.clone(),
             Arc::clone(&engine),
             Arc::clone(&evidence),
             Arc::clone(&config),
@@ -564,6 +840,9 @@ mod tests {
             timeout: Duration::from_secs(1),
             lease: Duration::from_secs(30),
             max_attempts: 3,
+            approval_ttl: Duration::from_secs(86_400),
+            policy_version: "runtime-v1".to_owned(),
+            action_scopes: HashMap::new(),
         }
     }
 
@@ -571,9 +850,13 @@ mod tests {
 
     #[async_trait]
     impl Connector for SlowConnector {
-        async fn run(&self, _job: &Job) -> Result<String, ConnectorError> {
+        async fn run(
+            &self,
+            _job: &Job,
+            _approved: &[ActionIntent],
+        ) -> Result<ConnectorOutcome, ConnectorError> {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            Ok("late".to_owned())
+            Ok(ConnectorOutcome::Completed("late".to_owned()))
         }
     }
 
@@ -581,8 +864,32 @@ mod tests {
 
     #[async_trait]
     impl Connector for PanicConnector {
-        async fn run(&self, _job: &Job) -> Result<String, ConnectorError> {
+        async fn run(
+            &self,
+            _job: &Job,
+            _approved: &[ActionIntent],
+        ) -> Result<ConnectorOutcome, ConnectorError> {
             panic!("connector boom")
+        }
+    }
+
+    struct NeedsApprovalConnector;
+
+    #[async_trait]
+    impl Connector for NeedsApprovalConnector {
+        async fn run(
+            &self,
+            _job: &Job,
+            _approved: &[ActionIntent],
+        ) -> Result<ConnectorOutcome, ConnectorError> {
+            Ok(ConnectorOutcome::NeedsApproval(vec![PlannedAction {
+                step_id: "job".to_owned(),
+                action_index: 0,
+                tool_name: "invoice.update".to_owned(),
+                arguments: serde_json::json!({"invoice": 1}),
+                target: None,
+                risk_classes: vec![RiskClass::ArtifactWrite],
+            }]))
         }
     }
 
@@ -642,7 +949,7 @@ mod tests {
         let evidence = RecordingSink::new();
 
         assert!(
-            process_one(&store, &approvals, &engine, &evidence, &config())
+            process_one(&store, &approvals, None, &engine, &evidence, &config())
                 .await
                 .expect("processed")
         );
@@ -713,7 +1020,7 @@ mod tests {
         let engine = Engine::new(Arc::new(EchoConnector));
         let evidence = RecordingSink::new();
         assert!(
-            process_one(&store, &approvals, &engine, &evidence, &config())
+            process_one(&store, &approvals, None, &engine, &evidence, &config())
                 .await
                 .expect("processed")
         );
@@ -747,6 +1054,7 @@ mod tests {
             !process_one(
                 &store,
                 &crate::store::InMemoryApprovalStore::new(),
+                None,
                 &engine,
                 &evidence,
                 &config()
@@ -755,6 +1063,36 @@ mod tests {
             .expect("idle")
         );
         assert_eq!(evidence.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_without_an_admission_store_fails_closed() {
+        let store = InMemoryJobStore::new();
+        let job = store
+            .create(new_job())
+            .await
+            .expect("create");
+        let engine = Engine::new(Arc::new(NeedsApprovalConnector));
+        let evidence = RecordingSink::new();
+        let approvals = InMemoryApprovalStore::new();
+
+        assert!(
+            process_one(&store, &approvals, None, &engine, &evidence, &config())
+                .await
+                .expect("processed")
+        );
+        let finished = store
+            .get("acme", job.id)
+            .await
+            .expect("job");
+        assert_eq!(finished.state, JobState::Failed);
+        assert_eq!(
+            finished
+                .error
+                .as_ref()
+                .map(|error| error.code.as_str()),
+            Some("approval_park_failed")
+        );
     }
 
     #[tokio::test]
@@ -771,6 +1109,7 @@ mod tests {
             process_one(
                 &store,
                 &crate::store::InMemoryApprovalStore::new(),
+                None,
                 &engine,
                 &evidence,
                 &config()
@@ -805,6 +1144,7 @@ mod tests {
             process_one(
                 &store,
                 &crate::store::InMemoryApprovalStore::new(),
+                None,
                 &engine,
                 &evidence,
                 &config()
@@ -855,6 +1195,9 @@ mod tests {
             timeout: Duration::from_secs(1),
             lease: Duration::from_secs(30),
             max_attempts: 1,
+            approval_ttl: Duration::from_secs(86_400),
+            policy_version: "runtime-v1".to_owned(),
+            action_scopes: HashMap::new(),
         };
         let engine = Engine::new(Arc::new(EchoConnector));
         let evidence = RecordingSink::new();
@@ -863,6 +1206,7 @@ mod tests {
             process_one(
                 &store,
                 &crate::store::InMemoryApprovalStore::new(),
+                None,
                 &engine,
                 &evidence,
                 &config
@@ -895,6 +1239,7 @@ mod tests {
             process_one(
                 &store,
                 &crate::store::InMemoryApprovalStore::new(),
+                None,
                 &engine,
                 &evidence,
                 &config()
@@ -926,12 +1271,16 @@ mod tests {
             timeout: Duration::from_millis(1),
             lease: Duration::from_secs(30),
             max_attempts: 3,
+            approval_ttl: Duration::from_secs(86_400),
+            policy_version: "runtime-v1".to_owned(),
+            action_scopes: HashMap::new(),
         };
 
         assert!(
             process_one(
                 &store,
                 &crate::store::InMemoryApprovalStore::new(),
+                None,
                 &engine,
                 &evidence,
                 &config

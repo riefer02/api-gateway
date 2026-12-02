@@ -76,8 +76,8 @@ still works when span export is disabled.
 Event vocabulary and envelope: [observability-evidence.md](observability-evidence.md).
 The runtime emits `runtime.job.accepted`, `started`, `succeeded`, `failed`, and
 `cancelled`, plus the ADR 0012 approval family (`approval_requested`,
-`approval_granted`, `approval_denied`, `approval_consumed`). `expired`/`revoked` and
-`progress` are future events.
+`approval_granted`, `approval_denied`, `approval_consumed`, `approval_revoked`,
+`approval_expired`, `approval_outcome`). `progress` is still future.
 
 Metric names live in one module per service:
 
@@ -88,9 +88,11 @@ Neither service uses a metric-name literal outside its module. The gateway
 scrapes `/metrics` with a token; the runtime's `/metrics` is unauthenticated and
 must be exposed only on the monitoring network or behind a policy.
 
-Approval counters (`runtime_approvals_{requested,granted,denied,consumed}_total`) live
-in `runtime/src/metric_names.rs` and are incremented by admission, decision, and worker
-consumption.
+Approval counters (`runtime_approvals_{requested,granted,denied,consumed,revoked,expired}_total`,
+`runtime_approval_outcomes_total{outcome}`, and
+`runtime_approval_item_decisions_total{decision}`) live in
+`runtime/src/metric_names.rs` and are incremented by admission, decisions, per-item
+decisions, consumption, revocation, expiry, and outcomes.
 
 ## Lifecycles
 
@@ -150,11 +152,12 @@ validation still bound a stale key; only an unknown `kid` waits for a fetch.
 
 Migration `0010_approvals`, the domain/store, and the API implement immutable action
 intents, approval requests and items, decisions, and consumptions with append-only
-triggers. A configured job type is admitted as `awaiting_approval`; an approver lists
-the queue and decides; the worker consumes the exact approved action under its lease
-before executing. Approval events are emitted for requested/granted/denied/consumed.
-A dashboard UI, per-item manifest decisions, revocation/outcome events, and independent
-approval retention remain
+triggers. A configured job type is admitted as `awaiting_approval`; an approver lists the queue,
+decides, or revokes; an expiry sweep fails overdue requests; the worker consumes the
+exact approved action under its lease before executing and records an append-only
+outcome. Approval events are emitted for requested/granted/denied/consumed/revoked/
+expired/outcome. `/dashboard` is a thin client over these JSON endpoints. Per-item
+manifest decisions and the connector checkpoint are wired
 ([ADR 0012](adr/0012-action-bound-approvals.md)).
 
 ### Runtime evidence
@@ -227,8 +230,8 @@ enabling write tools.
 - The runtime validates access tokens against a cached JWKS; issuer, audience,
   leeway, and claim names are configuration. The connector is unconfigured and the
   egress proxy is not wired.
-- Approvals are wired for admission, decision, and worker consumption, but the
-  dashboard UI, per-item manifest decisions, revocation/outcome events, and independent
-  retention/export do not exist. Write tools stay disabled until retention lands.
+- Approvals are wired for admission, decision, per-item decision, revocation, expiry,
+  outcome, dashboard, retention, and the connector checkpoint. A real write connector
+  still needs a deployment scope policy and audit review.
 - Contract tests assert required fields; they are not a full JSON Schema
   validator.

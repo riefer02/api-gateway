@@ -219,11 +219,10 @@ the optimistic retry budget; the database CAS remains the cross-replica guard.
 Runtime approvals are not in the gateway database. Migration `0010_approvals` rejects
 updates, but every approval row references `jobs` with `ON DELETE CASCADE`, so the only
 delete path is job retention. `RUNTIME_JOB_RETENTION_DAYS` therefore deletes approvals
-with the job. That is not an independent audit-retention policy: export approval records,
-or give them separate retention, before enabling production write tools. The runtime
-has an admission policy, approver API, and worker consumption path; a dashboard UI,
-per-item manifest decisions, revocation/outcome events, and independent retention do
-not exist (ADR 0012).
+with the job after `RUNTIME_APPROVAL_RETENTION_DAYS` (default 90, `0` keeps them
+forever). Export or archive approvals for a longer audit policy before production write
+tools. The runtime has admission, decisions, per-item decisions, revocation, expiry,
+outcomes, a dashboard, worker consumption, and the connector checkpoint (ADR 0012).
 
 ## Roll back a tool policy
 
@@ -436,11 +435,11 @@ listener and called directly today; the gateway does not proxy job traffic yet.
   keys. A replay after retention starts a new job by design.
 - **Cancellation.** `DELETE /jobs/{id}` is tenant-scoped and idempotent. It marks the job
   cancelled; a connector already running is not interrupted in v1.
-- **Approvals.** The domain/store, `0010_approvals`, `awaiting_approval`, admission
-  policy, pending/per-job read endpoints, decision endpoint, and worker consumption are
-  in place. There is no dashboard UI, per-item manifest decision, revocation/outcome
-  event, or independent approval retention, and approvals cascade with job retention.
-  Write tools stay disabled until retention lands (ADR 0012).
+- **Approvals.** The domain/store, `0010_approvals`/`0012_approval_lifecycle`,
+  `awaiting_approval`, admission policy, pending/per-job/decision/revoke endpoints,
+  expiry sweep, append-only outcomes, dashboard, worker consumption, per-item decisions,
+  approval retention, and the connector checkpoint are in place. A real write connector
+  still needs the deployment scope policy and audit review (ADR 0012).
 - **Migration.** Runtime migrations apply on boot from `runtime/migrations`; the runtime
   never reads the gateway database.
 

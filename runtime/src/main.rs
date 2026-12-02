@@ -108,6 +108,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         timeout: config.job_timeout,
         lease: config.job_lease,
         max_attempts: config.max_attempts,
+        approval_ttl: config.approval_ttl,
+        policy_version: "runtime-v1".to_owned(),
+        action_scopes: config.action_scopes.clone(),
     };
 
     // Install the recorder before the workers start so early counters are kept.
@@ -125,6 +128,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         workers.push(tokio::spawn(worker::supervise(
             Arc::clone(&jobs),
             Arc::clone(&approvals),
+            admission.clone(),
             Arc::clone(&engine),
             Arc::clone(&evidence),
             Arc::new(worker_config),
@@ -146,10 +150,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(tokio::spawn(worker::run_retention(
             Arc::clone(&jobs),
             config.job_retention,
+            config.approval_retention,
             std::time::Duration::from_secs(6 * 60 * 60),
-            shutdown_rx,
+            shutdown_rx.clone(),
         )))
     };
+
+    let approval_expiry = admission.as_ref().map(|admission| {
+        tokio::spawn(worker::run_approval_expiry(
+            Arc::clone(admission),
+            Arc::clone(&evidence),
+            config.environment.clone(),
+            std::time::Duration::from_secs(30),
+            shutdown_rx,
+        ))
+    });
 
     let app = api::router(api::AppState {
         store: jobs,
@@ -228,6 +243,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let _ = sweep.await;
         if let Some(handle) = retention {
+            let _ = handle.await;
+        }
+        if let Some(handle) = approval_expiry {
             let _ = handle.await;
         }
     })

@@ -266,18 +266,36 @@ impl JobStore for PgJobStore {
             .await
     }
 
-    async fn prune_terminal(&self, retention: Duration) -> Result<u64, StoreError> {
+    async fn prune_terminal(
+        &self,
+        retention: Duration,
+        approval_retention: Option<Duration>,
+    ) -> Result<u64, StoreError> {
         // `updated_at` is written by the database; compare it to the database
         // clock so replica skew cannot prune early.
         let seconds = retention
             .as_secs()
             .min(100 * 365 * 86_400);
+        let approval_seconds = approval_retention
+            .map(|retention| {
+                retention
+                    .as_secs()
+                    .min(100 * 365 * 86_400)
+            })
+            .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX));
         let result = sqlx::query(
             "DELETE FROM jobs
              WHERE state IN ('succeeded', 'failed', 'cancelled', 'expired')
-               AND updated_at < now() - ($1::bigint * interval '1 second')",
+               AND updated_at < now() - ($1::bigint * interval '1 second')
+               AND NOT EXISTS (
+                   SELECT 1 FROM approval_requests r
+                   WHERE r.job_id = jobs.id
+                     AND ($2::bigint IS NULL
+                          OR r.created_at > now() - ($2::bigint * interval '1 second'))
+               )",
         )
         .bind(i64::try_from(seconds).unwrap_or(i64::MAX))
+        .bind(approval_seconds)
         .execute(&self.pool)
         .await?;
 
@@ -440,7 +458,9 @@ mod tests {
     use tokio::sync::Mutex;
 
     use super::*;
-    use crate::domain::{ActionIntent, ApprovalMode, Decision, Idempotency, RiskClass};
+    use crate::domain::{
+        ActionIntent, ApprovalError, ApprovalMode, Decision, Idempotency, RiskClass,
+    };
     use crate::store::approval::{
         AdmissionStore, ApprovalSpec, ApprovalStore, ApprovalStoreError, NewApproval,
         PgApprovalStore,
@@ -776,6 +796,7 @@ mod tests {
         let spec = ApprovalSpec {
             mode: ApprovalMode::Single,
             risk_classes: vec![RiskClass::ArtifactWrite],
+            scopes: Vec::new(),
             requested_by: Actor {
                 sub: "user-1".to_owned(),
                 iss: None,
@@ -897,6 +918,303 @@ mod tests {
                 .map(|error| error.code.as_str()),
             Some("approval_denied")
         );
+    }
+
+    /// The runtime owns a separate database. This test skips unless
+    /// `RUNTIME_DATABASE_URL` is set, so `just check` never touches the
+    /// gateway's database with runtime migrations.
+    #[tokio::test]
+    async fn revocation_and_expiry_fail_the_job_atomically() {
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
+            return;
+        };
+
+        let approvals = PgApprovalStore::new(pool.clone());
+        let tenant = format!("runtime-lifecycle-{}", Uuid::new_v4());
+        let now = OffsetDateTime::now_utc();
+        let spec = |expires_at| ApprovalSpec {
+            mode: ApprovalMode::Single,
+            risk_classes: vec![RiskClass::ArtifactWrite],
+            scopes: Vec::new(),
+            requested_by: Actor {
+                sub: "user-1".to_owned(),
+                iss: None,
+            },
+            policy_version: "test".to_owned(),
+            step_id: "job".to_owned(),
+            expires_at,
+        };
+
+        let (revoked_job, revoked_record) = approvals
+            .create_with_approval(new_job(&tenant), spec(now + time::Duration::hours(1)))
+            .await
+            .expect("create");
+        let (record, job) = approvals
+            .revoke_and_fail(
+                &tenant,
+                revoked_record.request.id,
+                now,
+                Actor {
+                    sub: "approver-1".to_owned(),
+                    iss: None,
+                },
+                Some("changed plan".to_owned()),
+            )
+            .await
+            .expect("revoke");
+        assert_eq!(job.id, revoked_job.id);
+        assert_eq!(job.state, JobState::Failed);
+        assert_eq!(
+            job.error
+                .as_ref()
+                .map(|error| error.code.as_str()),
+            Some("approval_revoked")
+        );
+        assert_eq!(record.events.len(), 1);
+        assert_eq!(
+            record.events[0].kind,
+            crate::domain::ApprovalEventKind::Revoked
+        );
+
+        let (expired_job, _) = approvals
+            .create_with_approval(new_job(&tenant), spec(now + time::Duration::seconds(1)))
+            .await
+            .expect("create expiring");
+        let expired = approvals
+            .expire_overdue(now + time::Duration::seconds(2), 10)
+            .await
+            .expect("expire");
+        let (expired_record, expired_job) = expired
+            .into_iter()
+            .find(|(record, _)| record.request.job_id == expired_job.id)
+            .expect("expired job");
+        assert_eq!(expired_job.state, JobState::Failed);
+        assert_eq!(
+            expired_job
+                .error
+                .as_ref()
+                .map(|error| error.code.as_str()),
+            Some("approval_expired")
+        );
+        assert_eq!(
+            expired_record.events[0].kind,
+            crate::domain::ApprovalEventKind::Expired
+        );
+        assert!(matches!(
+            approvals
+                .for_job(&tenant, expired_job.id)
+                .await
+                .expect("records")[0]
+                .events[0]
+                .kind,
+            crate::domain::ApprovalEventKind::Expired
+        ));
+    }
+
+    #[tokio::test]
+    async fn parking_a_running_job_creates_an_approval_and_releases_the_claim() {
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
+            return;
+        };
+
+        let jobs = PgJobStore::new(pool.clone());
+        let approvals = PgApprovalStore::new(pool.clone());
+        let tenant = format!("runtime-park-{}", Uuid::new_v4());
+        let job = jobs
+            .create(new_job(&tenant))
+            .await
+            .expect("create");
+        let claimed = jobs
+            .claim_next(
+                "worker",
+                OffsetDateTime::now_utc() + time::Duration::seconds(30),
+            )
+            .await
+            .expect("claim")
+            .expect("job");
+        let claim = Claim {
+            worker_id: "worker".to_owned(),
+            lease_id: claimed.lease_id,
+        };
+        let now = OffsetDateTime::now_utc();
+        let action = ActionIntent::new(
+            job.id,
+            "reconcile",
+            0,
+            "invoice.update",
+            serde_json::json!({"invoice": 1}),
+            None,
+            vec![RiskClass::ArtifactWrite],
+            "policy-1",
+            now,
+        )
+        .expect("action");
+        let (parked, record) = approvals
+            .park_for_approval(
+                &claimed,
+                &claim,
+                vec![action.clone()],
+                crate::store::ParkSpec {
+                    requested_by: Actor {
+                        sub: "user-1".to_owned(),
+                        iss: None,
+                    },
+                    expires_at: now + time::Duration::hours(1),
+                },
+            )
+            .await
+            .expect("park");
+        assert_eq!(parked.state, JobState::AwaitingApproval);
+        assert_eq!(record.items.len(), 1);
+        assert_eq!(record.items[0].action.id, action.id);
+        assert!(
+            jobs.claim_next(
+                "worker-2",
+                OffsetDateTime::now_utc() + time::Duration::seconds(30)
+            )
+            .await
+            .expect("claim")
+            .is_none(),
+            "a parked job must not be claimable"
+        );
+
+        let (_, resumed) = approvals
+            .decide_and_resume(
+                &tenant,
+                record.request.id,
+                now,
+                Actor {
+                    sub: "approver-1".to_owned(),
+                    iss: None,
+                },
+                Decision::Allow,
+                None,
+            )
+            .await
+            .expect("resume");
+        assert_eq!(resumed.state, JobState::Queued);
+    }
+
+    #[tokio::test]
+    async fn a_manifest_item_denial_is_stored_and_blocks_consumption() {
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
+            return;
+        };
+
+        let jobs = PgJobStore::new(pool.clone());
+        let approvals = PgApprovalStore::new(pool.clone());
+        let tenant = format!("runtime-items-{}", Uuid::new_v4());
+        let job = jobs
+            .create(new_job(&tenant))
+            .await
+            .expect("create");
+        let now = OffsetDateTime::now_utc();
+        let actions = vec![
+            ActionIntent::new(
+                job.id,
+                "reconcile",
+                0,
+                "invoice.update",
+                serde_json::json!({"invoice": 1}),
+                None,
+                vec![RiskClass::ArtifactWrite],
+                "policy-1",
+                now,
+            )
+            .expect("first"),
+            ActionIntent::new(
+                job.id,
+                "reconcile",
+                1,
+                "invoice.update",
+                serde_json::json!({"invoice": 2}),
+                None,
+                vec![RiskClass::ArtifactWrite],
+                "policy-1",
+                now,
+            )
+            .expect("second"),
+        ];
+        approvals
+            .create(NewApproval {
+                job_id: job.id,
+                tenant_id: tenant.clone(),
+                customer_id: None,
+                mode: ApprovalMode::Manifest,
+                actions: actions.clone(),
+                requested_by: Actor {
+                    sub: "user-1".to_owned(),
+                    iss: None,
+                },
+                created_at: now,
+                expires_at: now + time::Duration::hours(1),
+            })
+            .await
+            .expect("approval");
+        let id = approvals
+            .for_job(&tenant, job.id)
+            .await
+            .expect("records")[0]
+            .request
+            .id;
+        approvals
+            .decide(
+                &tenant,
+                id,
+                now,
+                Actor {
+                    sub: "approver-1".to_owned(),
+                    iss: None,
+                },
+                Decision::Allow,
+                None,
+            )
+            .await
+            .expect("request decision");
+        approvals
+            .decide_item(
+                &tenant,
+                id,
+                &actions[1].id,
+                now,
+                Actor {
+                    sub: "approver-1".to_owned(),
+                    iss: None,
+                },
+                Decision::Deny,
+                Some("too risky".to_owned()),
+            )
+            .await
+            .expect("item decision");
+
+        let claimed = jobs
+            .claim_next(
+                "worker",
+                OffsetDateTime::now_utc() + time::Duration::seconds(30),
+            )
+            .await
+            .expect("claim")
+            .expect("job");
+        let claim = Claim {
+            worker_id: "worker".to_owned(),
+            lease_id: claimed.lease_id,
+        };
+        assert!(matches!(
+            approvals
+                .consume(&tenant, id, now, &actions[1], 1, &claim)
+                .await,
+            Err(ApprovalStoreError::Approval(ApprovalError::NotApproved))
+        ));
+        approvals
+            .consume(&tenant, id, now, &actions[0], 1, &claim)
+            .await
+            .expect("first item");
     }
 
     /// The runtime owns a separate database. This test skips unless
@@ -1058,7 +1376,7 @@ mod tests {
             .expect("age the job");
 
         let removed = store
-            .prune_terminal(Duration::from_secs(30 * 86_400))
+            .prune_terminal(Duration::from_secs(30 * 86_400), None)
             .await
             .expect("prune");
         assert_eq!(removed, 1);
@@ -1066,6 +1384,123 @@ mod tests {
             store.get(&tenant, job.id).await,
             Err(StoreError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn approval_retention_keeps_the_job_past_job_retention() {
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
+            return;
+        };
+
+        let jobs = PgJobStore::new(pool.clone());
+        let approvals = PgApprovalStore::new(pool.clone());
+        let tenant = format!("runtime-approval-retention-{}", Uuid::new_v4());
+        let job = jobs
+            .create(new_job(&tenant))
+            .await
+            .expect("create");
+        jobs.cancel(&tenant, job.id)
+            .await
+            .expect("cancel");
+        let now = OffsetDateTime::now_utc();
+        let action = ActionIntent::new(
+            job.id,
+            "job",
+            0,
+            "invoice.update",
+            serde_json::json!({"invoice": 1}),
+            None,
+            vec![RiskClass::ArtifactWrite],
+            "policy-1",
+            now,
+        )
+        .expect("action");
+        approvals
+            .create(NewApproval {
+                job_id: job.id,
+                tenant_id: tenant.clone(),
+                customer_id: None,
+                mode: ApprovalMode::Single,
+                actions: vec![action],
+                requested_by: Actor {
+                    sub: "user-1".to_owned(),
+                    iss: None,
+                },
+                created_at: now,
+                expires_at: now + time::Duration::hours(1),
+            })
+            .await
+            .expect("approval");
+
+        sqlx::query("UPDATE jobs SET updated_at = now() - interval '60 days' WHERE id = $1")
+            .bind(job.id)
+            .execute(&pool)
+            .await
+            .expect("age the job");
+
+        assert_eq!(
+            jobs.prune_terminal(
+                Duration::from_secs(30 * 86_400),
+                Some(Duration::from_secs(90 * 86_400))
+            )
+            .await
+            .expect("prune"),
+            0
+        );
+        assert!(jobs.get(&tenant, job.id).await.is_ok());
+
+        let old_job = jobs
+            .create(new_job(&tenant))
+            .await
+            .expect("create old");
+        jobs.cancel(&tenant, old_job.id)
+            .await
+            .expect("cancel old");
+        let old_action = ActionIntent::new(
+            old_job.id,
+            "job",
+            0,
+            "invoice.update",
+            serde_json::json!({"invoice": 2}),
+            None,
+            vec![RiskClass::ArtifactWrite],
+            "policy-1",
+            now - time::Duration::days(120),
+        )
+        .expect("old action");
+        approvals
+            .create(NewApproval {
+                job_id: old_job.id,
+                tenant_id: tenant.clone(),
+                customer_id: None,
+                mode: ApprovalMode::Single,
+                actions: vec![old_action],
+                requested_by: Actor {
+                    sub: "user-1".to_owned(),
+                    iss: None,
+                },
+                created_at: now - time::Duration::days(120),
+                expires_at: now - time::Duration::days(100),
+            })
+            .await
+            .expect("old approval");
+        sqlx::query("UPDATE jobs SET updated_at = now() - interval '60 days'")
+            .execute(&pool)
+            .await
+            .expect("age the jobs");
+        jobs.prune_terminal(
+            Duration::from_secs(30 * 86_400),
+            Some(Duration::from_secs(90 * 86_400)),
+        )
+        .await
+        .expect("prune after approval retention");
+        assert!(matches!(
+            jobs.get(&tenant, old_job.id).await,
+            Err(StoreError::NotFound)
+        ));
+        assert!(jobs.get(&tenant, job.id).await.is_ok());
     }
 
     #[tokio::test]

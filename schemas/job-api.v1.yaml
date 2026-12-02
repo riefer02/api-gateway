@@ -72,6 +72,85 @@ paths:
           $ref: "#/components/responses/PayloadTooLarge"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /approvals/{approvalId}/items/{actionId}/decision:
+    parameters:
+      - $ref: "#/components/parameters/ApprovalId"
+      - $ref: "#/components/parameters/ActionId"
+    post:
+      operationId: decideApprovalItem
+      summary: Allow or deny one action in a manifest.
+      description: |
+        Requires the configured approver role. The request decision remains the
+        release gate; an item denial blocks that action at consumption. Item
+        decisions are append-only and single-use.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DecisionRequest"
+      responses:
+        "200":
+          description: Updated approval record.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApprovalRecord"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The item was already decided, expired, or is not actionable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /approvals/{approvalId}/revoke:
+    parameters:
+      - $ref: "#/components/parameters/ApprovalId"
+    post:
+      operationId: revokeApproval
+      summary: Revoke an action-bound approval.
+      description: |
+        Requires the configured approver role. Revocation is append-only. A
+        waiting or queued job fails with `approval_revoked`; a running or
+        terminal job is returned unchanged after the event is recorded.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeRequest"
+      responses:
+        "202":
+          description: Revocation recorded and the job failed if it was still waiting.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The approval was already revoked, expired, or is not actionable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /jobs/{jobId}:
     parameters:
       - $ref: "#/components/parameters/JobId"
@@ -240,6 +319,14 @@ components:
       schema:
         type: string
         format: uuid
+    ActionId:
+      name: actionId
+      in: path
+      required: true
+      description: Deterministic action id (`job:step:index:payload_hash`).
+      schema:
+        type: string
+        maxLength: 512
     ApprovalId:
       name: approvalId
       in: path
@@ -458,6 +545,13 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/RiskClass"
+        scopes:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            maxLength: 256
+          description: The caller scopes bound to this action, if any.
         payload_hash:
           type: string
           pattern: "^[0-9a-f]{64}$"
@@ -543,6 +637,39 @@ components:
         decision_hash:
           type: string
           pattern: "^[0-9a-f]{64}$"
+    ApprovalItemDecision:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - approval_id
+        - action_id
+        - approver
+        - decision
+        - decided_at
+        - decision_hash
+      properties:
+        id:
+          type: string
+          format: uuid
+        approval_id:
+          type: string
+          format: uuid
+        action_id:
+          type: string
+        approver:
+          $ref: "#/components/schemas/Actor"
+        decision:
+          $ref: "#/components/schemas/Decision"
+        reason:
+          type: [string, "null"]
+          maxLength: 1024
+        decided_at:
+          type: string
+          format: date-time
+        decision_hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
     ApprovalConsumption:
       type: object
       additionalProperties: false
@@ -560,10 +687,50 @@ components:
         consumed_at:
           type: string
           format: date-time
+    ApprovalEvent:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - approval_id
+        - kind
+        - happened_at
+        - event_hash
+      properties:
+        id:
+          type: string
+          format: uuid
+        approval_id:
+          type: string
+          format: uuid
+        action_id:
+          type: string
+        kind:
+          type: string
+          enum: [expired, revoked, outcome_succeeded, outcome_failed]
+        actor:
+          oneOf:
+            - $ref: "#/components/schemas/Actor"
+            - type: "null"
+        reason:
+          type: [string, "null"]
+          maxLength: 1024
+        error_code:
+          type: [string, "null"]
+          maxLength: 128
+        attempt:
+          type: [integer, "null"]
+          minimum: 0
+        happened_at:
+          type: string
+          format: date-time
+        event_hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
     ApprovalRecord:
       type: object
       additionalProperties: false
-      required: [request, items, consumptions]
+      required: [request, items, item_decisions, consumptions, events]
       properties:
         request:
           $ref: "#/components/schemas/ApprovalRequest"
@@ -575,10 +742,18 @@ components:
           oneOf:
             - $ref: "#/components/schemas/ApprovalDecision"
             - type: "null"
+        item_decisions:
+          type: array
+          items:
+            $ref: "#/components/schemas/ApprovalItemDecision"
         consumptions:
           type: array
           items:
             $ref: "#/components/schemas/ApprovalConsumption"
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/ApprovalEvent"
     ApprovalSummary:
       type: object
       additionalProperties: false
@@ -617,6 +792,13 @@ components:
         expires_at:
           type: string
           format: date-time
+    RevokeRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          maxLength: 1024
     DecisionRequest:
       type: object
       additionalProperties: false

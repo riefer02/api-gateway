@@ -16,6 +16,10 @@ pub const APPROVALS_REQUESTED_TOTAL: &str = "runtime_approvals_requested_total";
 pub const APPROVALS_GRANTED_TOTAL: &str = "runtime_approvals_granted_total";
 pub const APPROVALS_DENIED_TOTAL: &str = "runtime_approvals_denied_total";
 pub const APPROVALS_CONSUMED_TOTAL: &str = "runtime_approvals_consumed_total";
+pub const APPROVALS_REVOKED_TOTAL: &str = "runtime_approvals_revoked_total";
+pub const APPROVALS_EXPIRED_TOTAL: &str = "runtime_approvals_expired_total";
+pub const APPROVALS_OUTCOME_TOTAL: &str = "runtime_approval_outcomes_total";
+pub const APPROVALS_ITEM_DECISIONS_TOTAL: &str = "runtime_approval_item_decisions_total";
 pub const EVIDENCE_EMITTED_TOTAL: &str = "runtime_evidence_emitted_total";
 pub const EVIDENCE_EMIT_FAILURES_TOTAL: &str = "runtime_evidence_emit_failures_total";
 pub const LEASES_LOST_TOTAL: &str = "runtime_leases_lost_total";
@@ -37,6 +41,10 @@ pub const ALL: &[&str] = &[
     APPROVALS_GRANTED_TOTAL,
     APPROVALS_DENIED_TOTAL,
     APPROVALS_CONSUMED_TOTAL,
+    APPROVALS_REVOKED_TOTAL,
+    APPROVALS_EXPIRED_TOTAL,
+    APPROVALS_OUTCOME_TOTAL,
+    APPROVALS_ITEM_DECISIONS_TOTAL,
     EVIDENCE_EMITTED_TOTAL,
     EVIDENCE_EMIT_FAILURES_TOTAL,
     LEASES_LOST_TOTAL,

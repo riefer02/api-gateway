@@ -160,11 +160,16 @@ gateway gate (`just check`) never builds it. It has its own database and migrati
 
 The runtime owns the job state machine, workers, lease-based retries, cancellation, and
 execution evidence. Action-bound approvals are wired through admission, the approver
-API, and worker consumption (ADR 0012); a dashboard UI, per-item manifest decisions,
-revocation/outcome events, and independent retention are still next. The runtime's
+API, decisions, per-item decisions, revocation, expiry, outcomes, a dashboard, worker
+consumption, and the connector checkpoint (ADR 0012). The runtime's
 HTTP API (`POST /jobs`, `GET/DELETE /jobs/{id}`) is exposed on its own listener and
 called directly today; the gateway does not proxy it. Gateway admission and job-API
 proxying, including a runtime-audience token grant, are the planned boundary in ADR 0008.
+
+`docker compose up -d --build` starts Postgres, the gateway, and the runtime; the
+runtime creates its own `api_runtime` database and serves the approval console at
+`http://127.0.0.1:8081/dashboard` (port overridable with `RUNTIME_PORT`). Kubernetes
+manifests for both services live in `deploy/k8s/`.
 
 The first connector is expected to call internal systems directly with a job-scoped
 delegated token, with external calls going through a separate egress proxy; neither is
@@ -800,9 +805,9 @@ api-gateway admin route put mcp \
   deliberate seam, not a silent fallback.
 - A static upstream credential store. Token exchange is the supported path; a
   service credential is a documented residual risk, not a default.
-- Drift alerts for a pinned schema, and the approval dashboard, per-item manifest
-  decisions, and independent retention for write tools (admission/decision/consumption
-  are wired; see ADR 0012).
+- Drift alerts for a pinned schema, and a real write connector (admission, decisions,
+  per-item decisions, revocation, expiry, outcomes, dashboard, retention, and the
+  checkpoint are wired; see ADR 0012).
 - DLP/PII inspection of tool output.
 - Virtual MCP aggregation across multiple upstream servers.
 - Multi-tenant admin and shared deployments. v1 is one organization per deployment.

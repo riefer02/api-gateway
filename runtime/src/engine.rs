@@ -6,8 +6,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde_json::Value;
 
-use crate::domain::Job;
+use crate::domain::{ActionIntent, Job, RiskClass};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectorError {
@@ -15,12 +16,37 @@ pub enum ConnectorError {
     Failed(String),
 }
 
+/// One action a connector wants to take. The worker turns it into an immutable
+/// `ActionIntent` with the job id, policy version, and granted scopes.
+#[derive(Clone, Debug)]
+pub struct PlannedAction {
+    pub step_id: String,
+    pub action_index: u32,
+    pub tool_name: String,
+    pub arguments: Value,
+    pub target: Option<String>,
+    pub risk_classes: Vec<RiskClass>,
+}
+
+/// A connector either finishes the job or parks it for approval. On resume the
+/// connector receives the approved actions; returning `NeedsApproval` again is
+/// a contract violation and fails the job.
+#[derive(Debug)]
+pub enum ConnectorOutcome {
+    Completed(String),
+    NeedsApproval(Vec<PlannedAction>),
+}
+
 #[async_trait]
 pub trait Connector: Send + Sync {
-    /// Executes the job's steps and returns a short outcome. The connector
-    /// owns record-level authorization; it never filters rows on the runtime's
-    /// behalf.
-    async fn run(&self, job: &Job) -> Result<String, ConnectorError>;
+    /// Executes the job's steps. `approved` is empty on the first run and holds
+    /// the consumed actions after an approval. The connector owns record-level
+    /// authorization; it never filters rows on the runtime's behalf.
+    async fn run(
+        &self,
+        job: &Job,
+        approved: &[ActionIntent],
+    ) -> Result<ConnectorOutcome, ConnectorError>;
 }
 
 /// Fails every job until a real connector is configured. A silent stub that
@@ -29,7 +55,11 @@ pub struct UnconfiguredConnector;
 
 #[async_trait]
 impl Connector for UnconfiguredConnector {
-    async fn run(&self, _job: &Job) -> Result<String, ConnectorError> {
+    async fn run(
+        &self,
+        _job: &Job,
+        _approved: &[ActionIntent],
+    ) -> Result<ConnectorOutcome, ConnectorError> {
         Err(ConnectorError::Failed(
             "no connector is configured for this runtime".to_owned(),
         ))
@@ -41,8 +71,15 @@ pub struct EchoConnector;
 
 #[async_trait]
 impl Connector for EchoConnector {
-    async fn run(&self, job: &Job) -> Result<String, ConnectorError> {
-        Ok(format!("{}:{}", job.job_type, job.id))
+    async fn run(
+        &self,
+        job: &Job,
+        _approved: &[ActionIntent],
+    ) -> Result<ConnectorOutcome, ConnectorError> {
+        Ok(ConnectorOutcome::Completed(format!(
+            "{}:{}",
+            job.job_type, job.id
+        )))
     }
 }
 
@@ -55,8 +92,12 @@ impl Engine {
         Self { connector }
     }
 
-    pub async fn execute(&self, job: &Job) -> Result<String, ConnectorError> {
-        self.connector.run(job).await
+    pub async fn execute(
+        &self,
+        job: &Job,
+        approved: &[ActionIntent],
+    ) -> Result<ConnectorOutcome, ConnectorError> {
+        self.connector.run(job, approved).await
     }
 }
 
@@ -94,18 +135,29 @@ mod tests {
     #[tokio::test]
     async fn the_echo_connector_returns_a_stable_outcome() {
         let engine = Engine::new(Arc::new(EchoConnector));
-        assert_eq!(
-            engine
-                .execute(&job())
-                .await
-                .expect("outcome"),
-            "report.generate:00000000-0000-0000-0000-000000000000"
-        );
+        match engine
+            .execute(&job(), &[])
+            .await
+            .expect("outcome")
+        {
+            ConnectorOutcome::Completed(outcome) => {
+                assert_eq!(
+                    outcome,
+                    "report.generate:00000000-0000-0000-0000-000000000000"
+                );
+            }
+            ConnectorOutcome::NeedsApproval(_) => panic!("echo must complete"),
+        }
     }
 
     #[tokio::test]
     async fn an_unconfigured_connector_fails_rather_than_pretending() {
         let engine = Engine::new(Arc::new(UnconfiguredConnector));
-        assert!(engine.execute(&job()).await.is_err());
+        assert!(
+            engine
+                .execute(&job(), &[])
+                .await
+                .is_err()
+        );
     }
 }

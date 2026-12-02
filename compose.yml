@@ -78,5 +78,45 @@ services:
       - "127.0.0.1:${GATEWAY_B_PORT:-8081}:8080"
       - "127.0.0.1:${GATEWAY_B_ADMIN_PORT:-9091}:9090"
 
+  runtime-db-init:
+    image: postgres:18
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >-
+        psql -h db -U ${POSTGRES_USER} -d postgres
+        -c 'CREATE DATABASE api_runtime' || true
+    restart: "no"
+
+  runtime:
+    build:
+      context: ./runtime
+    restart: unless-stopped
+    depends_on:
+      runtime-db-init:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      RUNTIME_BIND: 0.0.0.0:8081
+      RUNTIME_DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/api_runtime
+      RUNTIME_AUDIENCE: ${RUNTIME_AUDIENCE:-runtime}
+      RUNTIME_ISSUER: ${RUNTIME_ISSUER:-http://host.docker.internal:8099}
+      RUNTIME_JWKS_URL: ${RUNTIME_JWKS_URL:-http://host.docker.internal:8099/jwks}
+      RUNTIME_APPROVER_ROLE: ${RUNTIME_APPROVER_ROLE:-approver}
+      RUNTIME_APPROVAL_TYPES: ${RUNTIME_APPROVAL_TYPES:-}
+      RUNTIME_ACTION_SCOPES: ${RUNTIME_ACTION_SCOPES:-}
+      RUNTIME_REQUIRED_SCOPES: ${RUNTIME_REQUIRED_SCOPES:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${RUNTIME_PORT:-8081}:8081"
+
 volumes:
   postgres_data:

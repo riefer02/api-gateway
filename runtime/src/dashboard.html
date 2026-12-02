@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Runtime approvals</title>
+<style>
+  :root { color-scheme: light dark; --line: #d6d9df; --muted: #5d6675; --accent: #2f6fed; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif; }
+  header { border-bottom: 1px solid var(--line); padding: 1rem 1.25rem; display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; }
+  h1 { font-size: 1.1rem; margin: 0; }
+  main { padding: 1.25rem; display: grid; gap: 1.25rem; grid-template-columns: minmax(22rem, 1fr) minmax(22rem, 1.2fr); }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  section { border: 1px solid var(--line); border-radius: .6rem; overflow: hidden; min-width: 0; }
+  h2 { font-size: .9rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0; padding: .7rem .9rem; border-bottom: 1px solid var(--line); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: .55rem .7rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: .75rem; color: var(--muted); font-weight: 600; }
+  tr:last-child td { border-bottom: 0; }
+  tr.selectable { cursor: pointer; }
+  tr.selectable:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .82em; overflow-wrap: anywhere; }
+  .muted { color: var(--muted); }
+  .empty { padding: 1rem; color: var(--muted); }
+  .toolbar { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+  input, button { font: inherit; border: 1px solid var(--line); border-radius: .4rem; padding: .42rem .6rem; background: Canvas; color: CanvasText; }
+  input[type="password"] { min-width: 18rem; }
+  button { cursor: pointer; }
+  button.primary { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  button.danger { border-color: #b42318; color: #b42318; }
+  button:disabled { opacity: .45; cursor: default; }
+  .detail { padding: .9rem; display: grid; gap: .8rem; }
+  .kv { display: grid; grid-template-columns: 9rem 1fr; gap: .35rem .8rem; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; min-width: 0; }
+  .actions { display: flex; gap: .5rem; flex-wrap: wrap; }
+  .banner { padding: .55rem .8rem; border-radius: .4rem; display: none; }
+  .banner.error { display: block; background: #fee4e2; color: #7a271a; }
+  .banner.ok { display: block; background: #dcfae6; color: #054f31; }
+  .pill { display: inline-block; border: 1px solid var(--line); border-radius: 999px; padding: .05rem .45rem; font-size: .75rem; }
+  .event { border-left: 2px solid var(--line); padding-left: .55rem; margin: .35rem 0; }
+  .event.revoked { border-color: #b42318; }
+  .event.outcome_failed { border-color: #b42318; }
+  .event.outcome_succeeded { border-color: #067647; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Runtime approvals</h1>
+  <div class="toolbar">
+    <input id="token" type="password" autocomplete="off" placeholder="Bearer token (kept in session storage)">
+    <button id="save" class="primary">Use token</button>
+    <button id="refresh">Refresh</button>
+    <a href="/metrics" target="_blank" rel="noreferrer">Metrics</a>
+  </div>
+</header>
+<main>
+  <div style="display:grid;gap:1.25rem;align-content:start">
+    <div id="banner" class="banner" role="status"></div>
+    <section>
+      <h2>Pending approvals</h2>
+      <div id="pending"><div class="empty">Enter a token to load.</div></div>
+    </section>
+  </div>
+  <div style="display:grid;gap:1.25rem;align-content:start">
+    <section>
+      <h2>Approval detail</h2>
+      <div id="detail"><div class="empty">Select a pending approval.</div></div>
+    </section>
+  </div>
+</main>
+<script>
+(() => {
+  const state = { token: sessionStorage.getItem("runtimeToken") || "", pending: [], selected: null };
+  const el = (id) => document.getElementById(id);
+  const token = el("token");
+  const banner = el("banner");
+  token.value = state.token;
+
+  const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+
+  function show(message, kind) {
+    banner.textContent = message;
+    banner.className = "banner " + (kind || "");
+    if (!message) banner.className = "banner";
+  }
+
+  async function api(path, options = {}) {
+    const response = await fetch(path, {
+      ...options,
+      headers: {
+        "authorization": "Bearer " + state.token,
+        "content-type": "application/json",
+        ...(options.headers || {})
+      }
+    });
+    if (!response.ok) {
+      let detail = response.status + " " + response.statusText;
+      try { const body = await response.json(); detail = body.message || body.code || detail; } catch (_) {}
+      throw new Error(detail);
+    }
+    return response.status === 204 ? null : response.json();
+  }
+
+  async function loadPending() {
+    if (!state.token) { el("pending").innerHTML = '<div class="empty">Enter a token to load.</div>'; return; }
+    try {
+      state.pending = await api("/approvals?limit=100");
+      renderPending();
+      show("", "");
+      if (state.selected) loadDetail(state.selected);
+    } catch (error) {
+      show(String(error.message || error), "error");
+    }
+  }
+
+  function renderPending() {
+    const host = el("pending");
+    if (!state.pending.length) {
+      host.innerHTML = '<div class="empty">No approvals are waiting.</div>';
+      return;
+    }
+    host.innerHTML = `<table><thead><tr><th>Job</th><th>Requested by</th><th>Items</th><th>Expires</th></tr></thead><tbody>` +
+      state.pending.map((record) => `<tr class="selectable" data-id="${esc(record.id)}" data-job="${esc(record.job_id)}">
+        <td><span class="mono">${esc(record.job_id.slice(0, 8))}…</span><br><span class="muted mono">${esc(record.id.slice(0, 8))}…</span></td>
+        <td>${esc(record.requested_by.sub)}</td>
+        <td>${esc(record.item_count)}</td>
+        <td class="muted">${esc(new Date(record.expires_at).toLocaleString())}</td>
+      </tr>`).join("") + "</tbody></table>";
+    host.querySelectorAll("tr[data-id]").forEach((row) => {
+      row.addEventListener("click", () => loadDetail(row.dataset.id));
+    });
+  }
+
+  async function loadDetail(id) {
+    state.selected = id;
+    const host = el("detail");
+    host.innerHTML = '<div class="empty">Loading…</div>';
+    try {
+      const jobId = state.pending.find((record) => record.id === id)?.job_id;
+      if (!jobId) throw new Error("approval is no longer pending");
+      const records = await api(`/jobs/${encodeURIComponent(jobId)}/approvals`);
+      const record = records.find((item) => item.request.id === id) || records[0];
+      if (!record) throw new Error("approval not found");
+      renderDetail(record);
+    } catch (error) {
+      host.innerHTML = `<div class="empty">${esc(error.message || error)}</div>`;
+    }
+  }
+
+  function renderDetail(record) {
+    const request = record.request;
+    const decision = record.decision;
+    const events = record.events || [];
+    const items = record.items || [];
+    const allowed = !decision && !events.some((event) => event.kind === "revoked" || event.kind === "expired");
+    el("detail").innerHTML = `<div class="detail">
+      <dl class="kv">
+        <dt>Approval</dt><dd class="mono">${esc(request.id)}</dd>
+        <dt>Job</dt><dd class="mono">${esc(request.job_id)}</dd>
+        <dt>Tenant</dt><dd>${esc(request.tenant_id)}</dd>
+        <dt>Mode</dt><dd><span class="pill">${esc(request.mode)}</span></dd>
+        <dt>Requested by</dt><dd>${esc(request.requested_by.sub)}${request.requested_by.iss ? ` <span class="muted">(${esc(request.requested_by.iss)})</span>` : ""}</dd>
+        <dt>Expires</dt><dd>${esc(new Date(request.expires_at).toLocaleString())}</dd>
+        <dt>Decision</dt><dd>${decision ? `<strong>${esc(decision.decision)}</strong> by ${esc(decision.approver.sub)}${decision.reason ? ` — ${esc(decision.reason)}` : ""}` : '<span class="muted">pending</span>'}</dd>
+      </dl>
+      <div>
+        <h3 style="font-size:.85rem;margin:0 0 .4rem">Actions</h3>
+        ${items.map((item) => `<div class="event">
+          <div><strong>${esc(item.action.tool_name)}</strong> <span class="muted mono">#${esc(item.item_index)}</span></div>
+          <div class="muted">${esc(item.action.target || "no target")} · ${esc(item.action.risk_classes.join(", "))}</div>
+          <div class="mono muted">${esc(item.action.id)}</div>
+          <div class="mono muted">payload ${esc(item.action.payload_hash.slice(0, 16))}…${item.action.scopes?.length ? ` · scopes ${esc(item.action.scopes.join(" "))}` : ""}</div>
+        </div>`).join("")}
+      </div>
+      <div class="actions">
+        <button class="primary" data-decision="allow" ${allowed ? "" : "disabled"}>Allow</button>
+        <button class="danger" data-decision="deny" ${allowed ? "" : "disabled"}>Deny</button>
+        <button class="danger" data-revoke ${events.some((event) => event.kind === "revoked") ? "disabled" : ""}>Revoke</button>
+      </div>
+      <div>
+        <h3 style="font-size:.85rem;margin:0 0 .4rem">Lifecycle</h3>
+        ${events.length ? events.map((event) => `<div class="event ${esc(event.kind)}">
+          <strong>${esc(event.kind)}</strong>
+          <span class="muted">${esc(new Date(event.happened_at).toLocaleString())}</span>
+          ${event.actor ? `<span class="muted">by ${esc(event.actor.sub)}</span>` : ""}
+          ${event.reason ? `<div>${esc(event.reason)}</div>` : ""}
+          ${event.error_code ? `<div class="mono">${esc(event.error_code)}</div>` : ""}
+        </div>`).join("") : '<div class="empty">No lifecycle events yet.</div>'}
+        ${record.consumptions.length ? `<div class="muted">Consumed attempts: ${record.consumptions.map((item) => esc(item.attempt)).join(", ")}</div>` : ""}
+      </div>
+    </div>`;
+    el("detail").querySelectorAll("[data-decision]").forEach((button) => {
+      button.addEventListener("click", () => decide(request.id, button.dataset.decision));
+    });
+    el("detail").querySelector("[data-revoke]")?.addEventListener("click", () => revoke(request.id));
+  }
+
+  async function decide(id, value) {
+    const reason = prompt(`${value === "allow" ? "Allow" : "Deny"} this action? Optional reason: `);
+    if (reason === null) return;
+    try {
+      await api(`/approvals/${encodeURIComponent(id)}/decision`, {
+        method: "POST",
+        body: JSON.stringify({ decision: value, reason: reason || null })
+      });
+      show(`Approval ${value === "allow" ? "allowed" : "denied"}.`, "ok");
+      state.selected = null;
+      await loadPending();
+    } catch (error) {
+      show(String(error.message || error), "error");
+    }
+  }
+
+  async function revoke(id) {
+    if (!confirm("Revoke this approval? A waiting or queued job will fail.")) return;
+    const reason = prompt("Optional revocation reason: ");
+    if (reason === null) return;
+    try {
+      await api(`/approvals/${encodeURIComponent(id)}/revoke`, {
+        method: "POST",
+        body: JSON.stringify({ reason: reason || null })
+      });
+      show("Approval revoked.", "ok");
+      state.selected = null;
+      await loadPending();
+    } catch (error) {
+      show(String(error.message || error), "error");
+    }
+  }
+
+  el("save").addEventListener("click", () => {
+    state.token = token.value.trim();
+    sessionStorage.setItem("runtimeToken", state.token);
+    loadPending();
+  });
+  el("refresh").addEventListener("click", loadPending);
+  token.addEventListener("keydown", (event) => { if (event.key === "Enter") el("save").click(); });
+  if (state.token) loadPending();
+})();
+</script>
+</body>
+</html>

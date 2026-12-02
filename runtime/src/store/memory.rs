@@ -227,7 +227,11 @@ impl JobStore for InMemoryJobStore {
             .await
     }
 
-    async fn prune_terminal(&self, retention: Duration) -> Result<u64, StoreError> {
+    async fn prune_terminal(
+        &self,
+        retention: Duration,
+        _approval_retention: Option<Duration>,
+    ) -> Result<u64, StoreError> {
         let seconds = retention
             .as_secs()
             .min(100 * 365 * 86_400);
@@ -650,7 +654,7 @@ mod tests {
             .await
             .expect("live");
         let removed = store
-            .prune_terminal(Duration::from_secs(30 * 86_400))
+            .prune_terminal(Duration::from_secs(30 * 86_400), None)
             .await
             .expect("prune");
 
