@@ -22,6 +22,11 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Changed
 
+- **Runtime claims are leases.** A worker claims a job under a lease; an
+  abandoned lease returns the job to the queue instead of leaving it `running`
+  forever. The execution timeout is validated below the lease, so a hung
+  connector fails before another worker can claim the job.
+
 - **The gateway and runtime are independent Cargo workspaces.** The root
   workspace is the gateway; `runtime/` has its own `Cargo.lock` and gate. The
   services no longer share dependency resolution or CI, and `just check` never
@@ -40,6 +45,11 @@ versions follow [Semantic Versioning](https://semver.org).
   envelope change.
 
 ### Fixed
+
+- **The call ledger accepts 512-byte principals.** OAuth subjects are bounded at
+  512 bytes, but the principal column was capped at 128, so a long subject made
+  every ledger write fail closed. The principal range now matches the subject
+  claim, with a regression test.
 
 - **The runtime Postgres store test claims a job before succeeding.** It had
   transitioned `queued -> succeeded`, which the state machine correctly rejects;

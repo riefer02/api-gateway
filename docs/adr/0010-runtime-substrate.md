@@ -47,9 +47,16 @@ The first slice uses a Postgres-backed state machine, not Temporal or Restate.
 - `jobs` is the durable state; `SELECT … FOR UPDATE SKIP LOCKED` is the claim.
 - `JobState::can_transition` is the only transition table. Every store calls it
   rather than encoding transitions in SQL, so a second store cannot invent a
-  different state machine.
+  different state machine. `running -> queued` is the lease-expiry retry.
 - Transitions use compare-and-swap (`AND state = $current`) so a concurrent
   writer loses rather than overwrites.
+- A claim is a lease (`claimed_by`, `lease_expires_at`). `requeue_expired`
+  returns abandoned jobs to the queue; the execution timeout is validated below
+  the lease so a hung connector fails before another worker can claim the job.
+- Admission is idempotent when the caller supplies `Idempotency-Key`: the same
+  key and canonical request hash returns the original job; a different request
+  is `409`. The key is scoped to `(tenant, subject)`, not the tenant alone, so
+  two users cannot collide. A partial unique index makes the check race-free.
 
 This is the smallest substrate that survives a process restart and is testable
 without a new operational dependency. Graduate to a workflow engine when the

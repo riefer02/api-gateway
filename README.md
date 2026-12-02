@@ -160,6 +160,8 @@ cancellation, approvals, and execution evidence. It has its own database and
 migrations, and the gateway proxies its job API without interpreting job state.
 Workers call internal systems directly with job-scoped delegated tokens; the gateway
 is not in their data path, and external calls go through a separate egress proxy.
+The runtime claims jobs under a lease, requeues abandoned leases, enforces a per-job
+timeout, emits execution evidence, and honours `Idempotency-Key`.
 
 The wire contract is [`schemas/job-api.v1.yaml`](schemas/job-api.v1.yaml). The boundary,
 the substrate, and the workspace split are
