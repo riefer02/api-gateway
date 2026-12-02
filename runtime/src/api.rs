@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{
     auth::{AuthError, Claims, TokenValidator},
     contract::{CreateJob, ErrorView, JobView},
-    domain::NewJob,
+    domain::{Idempotency, NewJob},
     store::{JobStore, StoreError},
 };
 
@@ -49,6 +49,8 @@ async fn create_job(
         return Err(ApiError::bad_request("`type` must not be blank"));
     }
 
+    let idempotency = idempotency(&headers, &body)?;
+
     let job = state
         .store
         .create(NewJob {
@@ -59,6 +61,7 @@ async fn create_job(
             subject: Some(claims.subject),
             actor: claims.actor,
             parent_request_id: claims.parent_request_id,
+            idempotency,
         })
         .await?;
 
@@ -122,6 +125,45 @@ fn parse_id(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::bad_request("job id must be a UUID"))
 }
 
+fn idempotency(headers: &HeaderMap, body: &CreateJob) -> Result<Option<Idempotency>, ApiError> {
+    let Some(value) = headers.get("idempotency-key") else {
+        return Ok(None);
+    };
+    let key = value
+        .to_str()
+        .map_err(|_| ApiError::bad_request("`Idempotency-Key` must be ASCII"))?;
+
+    if key.is_empty() || key.len() > 128 {
+        return Err(ApiError::bad_request(
+            "`Idempotency-Key` must be 1..=128 characters",
+        ));
+    }
+
+    Ok(Some(Idempotency {
+        key: key.to_owned(),
+        request_hash: request_hash(body)?,
+    }))
+}
+
+fn request_hash(body: &CreateJob) -> Result<[u8; 32], ApiError> {
+    use sha2::Digest as _;
+
+    // `serde_json::Map` is a `BTreeMap` by default, so this is canonical for
+    // the same request regardless of key insertion order.
+    let material = serde_json::json!({
+        "type": body.job_type,
+        "input": body.input,
+        "customer_id": body.customer_id,
+    });
+    let bytes = serde_json::to_vec(&material)
+        .map_err(|_| ApiError::internal("could not hash the request"))?;
+
+    let mut hash = [0_u8; 32];
+    hash.copy_from_slice(&sha2::Sha256::digest(&bytes));
+
+    Ok(hash)
+}
+
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
@@ -154,6 +196,10 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, "conflict", message)
     }
 
+    fn internal(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)
+    }
+
     fn unavailable() -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -179,6 +225,9 @@ impl From<StoreError> for ApiError {
             StoreError::NotFound => Self::not_found(),
             StoreError::Conflict { from, to } => {
                 Self::conflict(format!("cannot move a job from {from:?} to {to:?}"))
+            }
+            StoreError::IdempotencyConflict => {
+                Self::conflict("idempotency key was reused with a different request")
             }
             StoreError::Store(_) | StoreError::Json(_) => Self::unavailable(),
         }
@@ -241,6 +290,22 @@ mod tests {
             .body(Body::from(
                 r#"{"type":"report.generate","input":{"secret":"not-a-response"}}"#,
             ))
+            .expect("request")
+    }
+
+    fn post_with(token: &str, key: Option<&str>, body: &'static str) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/jobs")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json");
+
+        if let Some(key) = key {
+            builder = builder.header("idempotency-key", key);
+        }
+
+        builder
+            .body(Body::from(body))
             .expect("request")
     }
 
@@ -360,6 +425,90 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(other.status(), StatusCode::NOT_FOUND);
+    }
+
+    const IDEMPOTENT_BODY: &str = r#"{"type":"report.generate","input":{}}"#;
+
+    #[tokio::test]
+    async fn a_replayed_idempotency_key_returns_the_same_job() {
+        let app = app();
+        let first = app
+            .clone()
+            .oneshot(post_with("alpha", Some("k1"), IDEMPOTENT_BODY))
+            .await
+            .expect("first");
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        let first_body = to_bytes(first.into_body(), 16_384)
+            .await
+            .expect("body");
+        let first_body: serde_json::Value = serde_json::from_slice(&first_body).expect("json");
+
+        let replay = app
+            .oneshot(post_with("alpha", Some("k1"), IDEMPOTENT_BODY))
+            .await
+            .expect("replay");
+        assert_eq!(replay.status(), StatusCode::ACCEPTED);
+        let replay_body = to_bytes(replay.into_body(), 16_384)
+            .await
+            .expect("body");
+        let replay_body: serde_json::Value = serde_json::from_slice(&replay_body).expect("json");
+
+        assert_eq!(first_body["id"], replay_body["id"]);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_key_with_a_different_body_is_a_conflict() {
+        let app = app();
+        let first = app
+            .clone()
+            .oneshot(post_with("alpha", Some("k1"), IDEMPOTENT_BODY))
+            .await
+            .expect("first");
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+
+        let conflict = app
+            .oneshot(post_with(
+                "alpha",
+                Some("k1"),
+                r#"{"type":"report.generate","input":{"x":1}}"#,
+            ))
+            .await
+            .expect("conflict");
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+        let body = to_bytes(conflict.into_body(), 16_384)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(body["code"], "conflict");
+    }
+
+    #[tokio::test]
+    async fn an_idempotency_key_is_scoped_to_the_tenant() {
+        let app = app();
+        let first = app
+            .clone()
+            .oneshot(post_with("alpha", Some("k1"), IDEMPOTENT_BODY))
+            .await
+            .expect("first");
+        let second = app
+            .oneshot(post_with("beta", Some("k1"), IDEMPOTENT_BODY))
+            .await
+            .expect("second");
+
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        assert_eq!(second.status(), StatusCode::ACCEPTED);
+
+        let first_body = to_bytes(first.into_body(), 16_384)
+            .await
+            .expect("body");
+        let second_body = to_bytes(second.into_body(), 16_384)
+            .await
+            .expect("body");
+        let first_body: serde_json::Value = serde_json::from_slice(&first_body).expect("json");
+        let second_body: serde_json::Value = serde_json::from_slice(&second_body).expect("json");
+
+        assert_ne!(first_body["id"], second_body["id"]);
     }
 
     #[tokio::test]

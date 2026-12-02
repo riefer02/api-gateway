@@ -44,11 +44,23 @@ impl JobStore for PgJobStore {
             .transpose()?
             .map(Json);
 
+        let idempotency_key = new
+            .idempotency
+            .as_ref()
+            .map(|idempotency| idempotency.key.as_str());
+        let request_hash = new
+            .idempotency
+            .as_ref()
+            .map(|idempotency| idempotency.request_hash.to_vec());
+
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO jobs
              (id, tenant_id, job_type, state, customer_id, subject, actor,
-              parent_request_id, input)
-             VALUES ($1, $2, $3, 'queued', $4, $5, $6, $7, $8)
+              parent_request_id, input, idempotency_key, request_hash)
+             VALUES ($1, $2, $3, 'queued', $4, $5, $6, $7, $8, $9, $10)
+             ON CONFLICT (tenant_id, idempotency_key)
+                 WHERE idempotency_key IS NOT NULL
+                 DO NOTHING
              RETURNING {COLUMNS}"
         )))
         .bind(id)
@@ -59,10 +71,41 @@ impl JobStore for PgJobStore {
         .bind(actor)
         .bind(&new.parent_request_id)
         .bind(Json(&new.input))
-        .fetch_one(&self.pool)
+        .bind(idempotency_key)
+        .bind(request_hash.clone())
+        .fetch_optional(&self.pool)
         .await?;
 
-        Ok(row_to_job(&row)?)
+        if let Some(row) = row {
+            return Ok(row_to_job(&row)?);
+        }
+
+        let Some(idempotency_key) = idempotency_key else {
+            return Err(StoreError::Store(sqlx::Error::Protocol(
+                "insert returned no row without an idempotency key".to_owned(),
+            )));
+        };
+
+        let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS}, request_hash FROM jobs
+             WHERE tenant_id = $1 AND idempotency_key = $2"
+        )))
+        .bind(&new.tenant_id)
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| {
+            StoreError::Store(sqlx::Error::Protocol(
+                "idempotent insert conflicted but no row was found".to_owned(),
+            ))
+        })?;
+
+        let stored_hash: Option<Vec<u8>> = existing.try_get("request_hash")?;
+        if stored_hash.as_deref() == request_hash.as_deref() {
+            Ok(row_to_job(&existing)?)
+        } else {
+            Err(StoreError::IdempotencyConflict)
+        }
     }
 
     async fn get(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError> {
@@ -272,6 +315,7 @@ mod tests {
     use tokio::sync::Mutex;
 
     use super::*;
+    use crate::domain::Idempotency;
 
     /// `claim_next` is intentionally global, so DB tests that claim must
     /// serialise; otherwise one test steals the other's queued job.
@@ -307,6 +351,7 @@ mod tests {
                 iss: None,
             }),
             parent_request_id: Some("req-1".to_owned()),
+            idempotency: None,
         }
     }
 
@@ -374,6 +419,48 @@ mod tests {
         assert_eq!(done.state, JobState::Succeeded);
         assert_eq!(done.outcome.as_deref(), Some("ok"));
         assert_eq!(done.progress.steps_completed, 1);
+
+        sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+            .bind(&tenant)
+            .execute(&pool)
+            .await
+            .ok();
+    }
+
+    #[tokio::test]
+    async fn an_idempotency_key_returns_the_original_job_or_conflicts() {
+        // The claim tests use a global queue; hold the same guard so they
+        // cannot steal this test's queued row.
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
+            return;
+        };
+
+        let store = PgJobStore::new(pool.clone());
+        let tenant = format!("runtime-idem-{}", Uuid::new_v4());
+        let mut new = new_job(&tenant);
+        new.idempotency = Some(Idempotency {
+            key: "k1".to_owned(),
+            request_hash: [1; 32],
+        });
+
+        let first = store
+            .create(new.clone())
+            .await
+            .expect("first");
+        let replayed = store.create(new).await.expect("replay");
+        assert_eq!(first.id, replayed.id);
+
+        let mut different = new_job(&tenant);
+        different.idempotency = Some(Idempotency {
+            key: "k1".to_owned(),
+            request_hash: [2; 32],
+        });
+        assert!(matches!(
+            store.create(different).await,
+            Err(StoreError::IdempotencyConflict)
+        ));
 
         sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
             .bind(&tenant)

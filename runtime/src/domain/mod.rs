@@ -6,4 +6,4 @@
 
 pub mod job;
 
-pub use job::{Actor, Job, JobError, JobState, NewJob, Progress, Transition};
+pub use job::{Actor, Idempotency, Job, JobError, JobState, NewJob, Progress, Transition};

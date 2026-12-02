@@ -127,6 +127,15 @@ pub struct Job {
     pub input: serde_json::Value,
 }
 
+/// A caller-chosen replay key and the hash of the admission request it binds.
+/// The key is scoped to the tenant. A replay with the same hash returns the
+/// original job; a different hash is a conflict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Idempotency {
+    pub key: String,
+    pub request_hash: [u8; 32],
+}
+
 /// The fields a caller supplies to start a job. The runtime, not the caller,
 /// mints the id and owns the timestamps and state.
 #[derive(Clone, Debug)]
@@ -138,6 +147,7 @@ pub struct NewJob {
     pub subject: Option<String>,
     pub actor: Option<Actor>,
     pub parent_request_id: Option<String>,
+    pub idempotency: Option<Idempotency>,
 }
 
 /// A request to move a job. `None` leaves the existing value in place, which

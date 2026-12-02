@@ -21,6 +21,8 @@ pub enum StoreError {
     NotFound,
     #[error("illegal transition from {from:?} to {to:?}")]
     Conflict { from: JobState, to: JobState },
+    #[error("idempotency key was reused with a different request")]
+    IdempotencyConflict,
     #[error("job store unavailable")]
     Store(#[from] sqlx::Error),
     #[error("stored job is not valid JSON")]

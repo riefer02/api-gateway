@@ -9,13 +9,14 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::{JobStore, StoreError};
-use crate::domain::{Job, JobState, NewJob, Progress, Transition};
+use crate::domain::{Idempotency, Job, JobState, NewJob, Progress, Transition};
 
 #[derive(Clone, Debug)]
 struct StoredJob {
     job: Job,
     claimed_by: Option<String>,
     lease_expires_at: Option<OffsetDateTime>,
+    idempotency: Option<Idempotency>,
 }
 
 #[derive(Clone, Default)]
@@ -40,6 +41,28 @@ impl InMemoryJobStore {
 #[async_trait]
 impl JobStore for InMemoryJobStore {
     async fn create(&self, new: NewJob) -> Result<Job, StoreError> {
+        let mut jobs = self.jobs.lock().await;
+
+        if let Some(idempotency) = &new.idempotency
+            && let Some(existing) = jobs.values().find(|stored| {
+                stored.job.tenant_id == new.tenant_id
+                    && stored
+                        .idempotency
+                        .as_ref()
+                        .is_some_and(|stored| stored.key == idempotency.key)
+            })
+        {
+            return if existing
+                .idempotency
+                .as_ref()
+                .is_some_and(|stored| stored.request_hash == idempotency.request_hash)
+            {
+                Ok(existing.job.clone())
+            } else {
+                Err(StoreError::IdempotencyConflict)
+            };
+        }
+
         let now = OffsetDateTime::now_utc();
         let job = Job {
             id: Uuid::new_v4(),
@@ -58,12 +81,13 @@ impl JobStore for InMemoryJobStore {
             input: new.input,
         };
 
-        self.jobs.lock().await.insert(
+        jobs.insert(
             job.id,
             StoredJob {
                 job: job.clone(),
                 claimed_by: None,
                 lease_expires_at: None,
+                idempotency: new.idempotency,
             },
         );
 
@@ -234,6 +258,7 @@ mod tests {
             subject: Some("user-1".to_owned()),
             actor: None,
             parent_request_id: Some("req-1".to_owned()),
+            idempotency: None,
         }
     }
 
@@ -401,6 +426,36 @@ mod tests {
             .await
             .expect("sweep");
         assert_eq!(requeued, 0);
+    }
+
+    #[tokio::test]
+    async fn an_idempotency_key_returns_the_original_job_or_conflicts() {
+        let store = InMemoryJobStore::new();
+        let mut first = new_job("acme");
+        first.idempotency = Some(Idempotency {
+            key: "k1".to_owned(),
+            request_hash: [1; 32],
+        });
+
+        let created = store
+            .create(first.clone())
+            .await
+            .expect("first");
+        let replayed = store
+            .create(first)
+            .await
+            .expect("replay");
+        assert_eq!(created.id, replayed.id);
+
+        let mut different = new_job("acme");
+        different.idempotency = Some(Idempotency {
+            key: "k1".to_owned(),
+            request_hash: [2; 32],
+        });
+        assert!(matches!(
+            store.create(different).await,
+            Err(StoreError::IdempotencyConflict)
+        ));
     }
 
     #[tokio::test]
