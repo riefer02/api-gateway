@@ -1,7 +1,7 @@
 //! Evidence emission.
 //!
 //! `EvidenceSink` is the port; the worker depends on it, not on tracing. The
-//! tracing adapter is the production implementation, and `RecordingSink` lets
+//! stdout adapter is the production implementation, and `RecordingSink` lets
 //! the worker tests assert exactly what was emitted.
 
 #[cfg(test)]
@@ -13,18 +13,36 @@ pub trait EvidenceSink: Send + Sync {
     fn emit(&self, event: &JobEvidence);
 }
 
-/// One JSON line per event on the `runtime.evidence` target. Identifiers only.
-pub struct TracingEvidenceSink;
+/// One raw JSON line per event on stdout. Identifiers only.
+///
+/// The envelope is not a tracing field: a collector must be able to parse the
+/// line as-is, and log-level filtering must not be able to silence compliance
+/// output. The stdout lock keeps concurrent workers from interleaving lines.
+pub struct StdoutEvidenceSink;
 
-impl EvidenceSink for TracingEvidenceSink {
+impl EvidenceSink for StdoutEvidenceSink {
     fn emit(&self, event: &JobEvidence) {
-        match serde_json::to_string(event) {
-            Ok(line) => tracing::info!(target: "runtime.evidence", evidence = %line),
+        use std::io::Write as _;
+
+        let line = match serde_json::to_string(event) {
+            Ok(line) => line,
             Err(error) => {
                 metrics::counter!(crate::metric_names::EVIDENCE_EMIT_FAILURES_TOTAL).increment(1);
                 tracing::warn!(%error, "could not serialize evidence");
+                return;
             }
+        };
+
+        let stdout = std::io::stdout();
+        let mut output = stdout.lock();
+
+        if writeln!(output, "{line}").is_err() {
+            metrics::counter!(crate::metric_names::EVIDENCE_EMIT_FAILURES_TOTAL).increment(1);
+            tracing::warn!("could not write evidence to stdout");
+            return;
         }
+
+        metrics::counter!(crate::metric_names::EVIDENCE_EMITTED_TOTAL).increment(1);
     }
 }
 

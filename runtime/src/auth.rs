@@ -39,6 +39,12 @@ pub enum AuthError {
 #[async_trait]
 pub trait TokenValidator: Send + Sync {
     async fn validate(&self, token: &str) -> Result<Claims, AuthError>;
+
+    /// Whether this validator can currently validate a token. Readiness fails
+    /// while a JWKS-backed validator has never loaded a key set.
+    fn ready(&self) -> bool {
+        true
+    }
 }
 
 /// A token-to-claims map for tests and local wiring. Never enable this in a

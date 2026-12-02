@@ -40,11 +40,9 @@ pub fn init(
     endpoint: Option<&str>,
     environment: &str,
 ) -> Result<TelemetryGuard, Box<dyn std::error::Error + Send + Sync>> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-
     let Some(endpoint) = endpoint else {
         tracing_subscriber::registry()
-            .with(filter)
+            .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
             .with(tracing_subscriber::fmt::layer().json())
             .try_init()?;
         tracing::info!("OTLP export disabled; logs only");
@@ -73,7 +71,7 @@ pub fn init(
         .build();
 
     tracing_subscriber::registry()
-        .with(filter)
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .with(tracing_subscriber::fmt::layer().json())
         .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("api-runtime")))
         .try_init()?;

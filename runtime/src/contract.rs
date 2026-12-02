@@ -144,9 +144,26 @@ impl JobEvidence {
             event_type: event_type.to_owned(),
             job_id: job.id.to_string(),
             outcome: outcome.to_owned(),
-            detail: serde_json::json!({ "customer_id": job.customer_id }),
+            detail: evidence_detail(job),
         }
     }
+}
+
+/// Identifiers and classification only. The error message can carry connector
+/// text, so only its code is evidence; the code is bounded and documented.
+fn evidence_detail(job: &Job) -> serde_json::Value {
+    let mut detail = serde_json::json!({ "customer_id": job.customer_id });
+
+    if let Some(error) = &job.error
+        && let Some(object) = detail.as_object_mut()
+    {
+        object.insert(
+            "error_code".to_owned(),
+            serde_json::Value::String(error.code.clone()),
+        );
+    }
+
+    detail
 }
 
 #[cfg(test)]
@@ -249,6 +266,27 @@ mod tests {
                 .to_string()
                 .contains("do-not-export"),
             "job input must never reach evidence"
+        );
+    }
+
+    #[test]
+    fn a_failed_event_carries_the_bounded_error_code() {
+        let mut job = job();
+        job.state = JobState::Failed;
+        job.outcome = None;
+        job.error = Some(JobError {
+            code: "connector_failed".to_owned(),
+            message: "upstream said something private".to_owned(),
+        });
+
+        let evidence = JobEvidence::for_job("runtime.job.failed", "test", &job, "failed");
+        assert_eq!(evidence.detail["error_code"], "connector_failed");
+        assert!(
+            !evidence
+                .detail
+                .to_string()
+                .contains("private"),
+            "the free-text message is not evidence"
         );
     }
 

@@ -201,9 +201,20 @@ async fn finish(
         .error
         .as_ref()
         .map(|error| error.code.clone());
-    let finished = store
+    let finished = match store
         .transition_claimed(&job.tenant_id, job.id, clip_transition(transition), claim)
-        .await?;
+        .await
+    {
+        Ok(job) => job,
+        Err(StoreError::LeaseLost) => {
+            // Cancellation or a sweep (or another replica) won. The other
+            // writer owns the outcome; this attempt must stay silent.
+            metrics::counter!(metric_names::LEASES_LOST_TOTAL).increment(1);
+            tracing::debug!(job_id = %job.id, "claim was lost before the terminal write");
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
 
     if let Some(code) = failure_code {
         metrics::counter!(metric_names::JOBS_FAILED_TOTAL, "code" => code).increment(1);

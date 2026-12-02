@@ -27,6 +27,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = match sqlx::postgres::PgPoolOptions::new()
         .max_connections(config.db_max_connections)
         .acquire_timeout(std::time::Duration::from_secs(5))
+        // A lock wait or a hung statement must not pin a pooled connection
+        // until the process is restarted. These are server-side deadlines, so
+        // they also bound work done after the client stops waiting.
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                use sqlx::Executor as _;
+
+                for statement in [
+                    "SET statement_timeout = '15s'",
+                    "SET lock_timeout = '5s'",
+                    "SET idle_in_transaction_session_timeout = '30s'",
+                ] {
+                    connection.execute(statement).await?;
+                }
+
+                Ok(())
+            })
+        })
         .connect(config.database_url.as_str())
         .await
     {
@@ -44,7 +62,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let jwks = Arc::new(
         auth::HttpJwks::new(config.jwks_url.clone(), config.jwks_ttl)
-            .map_err(|error| format!("could not build the JWKS client: {error}"))?,
+            .map_err(|error| format!("could not build the JWKS client: {}", error.without_url()))?,
+    );
+
+    // Readiness requires a loaded key set, so the process must fetch it without
+    // waiting for the traffic that readiness is holding back.
+    tokio::spawn(
+        jwks.clone()
+            .warm_until_loaded(std::time::Duration::from_secs(5)),
     );
     let tokens: Arc<dyn auth::TokenValidator> = Arc::new(auth::JwtValidator::new(
         auth::JwtConfig {
@@ -64,7 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let engine = Arc::new(engine::Engine::new(Arc::new(engine::UnconfiguredConnector)));
-    let evidence: Arc<dyn evidence::EvidenceSink> = Arc::new(evidence::TracingEvidenceSink);
+    let evidence: Arc<dyn evidence::EvidenceSink> = Arc::new(evidence::StdoutEvidenceSink);
     let base_worker = worker::WorkerConfig {
         id: config.worker_id.clone(),
         environment: config.environment.clone(),
@@ -72,6 +97,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         lease: config.job_lease,
         max_attempts: config.max_attempts,
     };
+
+    // Install the recorder before the workers start so early counters are kept.
+    let metrics = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .install_recorder()
+        .map_err(|error| format!("could not install metrics: {error}"))?;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let heartbeat = worker::Heartbeat::new();
@@ -108,10 +138,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )))
     };
 
-    let metrics = metrics_exporter_prometheus::PrometheusBuilder::new()
-        .install_recorder()
-        .map_err(|error| format!("could not install metrics: {error}"))?;
-
     let app = api::router(api::AppState {
         store: jobs,
         tokens,
@@ -126,14 +152,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     tracing::info!(bind = %config.bind, "runtime listening");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(shutdown_tx.clone()))
-        .await?;
+    let shutdown_at = std::sync::Arc::new(std::sync::OnceLock::new());
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
 
-    // Stop claiming new work and let in-flight jobs finish within the budget.
-    // A job that outlives the budget is recovered by its lease.
+    // Record the signal instant and stop the workers and the listener at once.
+    // The HTTP drain must not delay the worker signal, or workers keep taking
+    // jobs they cannot finish.
+    let signal_task = {
+        let shutdown_at = std::sync::Arc::clone(&shutdown_at);
+        let stop_tx = stop_tx.clone();
+        let workers = shutdown_tx.clone();
+
+        tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            let _ = shutdown_at.set(std::time::Instant::now());
+            let _ = stop_tx.send(true);
+            let _ = workers.send(true);
+        })
+    };
+
+    let mut stop_rx = stop_rx;
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let _ = stop_rx.wait_for(|stop| *stop).await;
+    });
+
+    // The drain clock starts on the signal, not at startup. A stuck client must
+    // not hold the process open forever.
+    let drain = config.shutdown_drain;
+    let mut deadline_rx = stop_tx.subscribe();
+    let drain_deadline = async move {
+        let _ = deadline_rx.wait_for(|stop| *stop).await;
+        tokio::time::sleep(drain).await;
+    };
+
+    tokio::select! {
+        result = server => match result {
+            Ok(()) => {}
+            Err(error) => tracing::error!(%error, "runtime HTTP server stopped with an error"),
+        },
+        _ = drain_deadline => tracing::warn!(
+            "runtime HTTP drain timed out after {} ms; closing open connections",
+            config.shutdown_drain.as_millis()
+        ),
+    }
+    // Also covers a serve error before any signal arrived.
     let _ = shutdown_tx.send(true);
-    let drain = tokio::time::timeout(config.shutdown_drain, async {
+    signal_task.abort();
+
+    // HTTP, workers, and the background loops share one budget: independent
+    // timeouts add up and outlive an orchestrator's grace period.
+    let deadline = shutdown_at
+        .get()
+        .copied()
+        .unwrap_or_else(std::time::Instant::now)
+        + config.shutdown_drain;
+    let drain = tokio::time::timeout(remaining(deadline), async {
         for handle in workers {
             let _ = handle.await;
         }
@@ -158,9 +231,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn shutdown_signal(shutdown: tokio::sync::watch::Sender<bool>) {
-    if let Err(error) = tokio::signal::ctrl_c().await {
-        tracing::warn!(%error, "could not install the shutdown signal");
+/// The part of the shutdown budget that is still available.
+fn remaining(deadline: std::time::Instant) -> std::time::Duration {
+    deadline.saturating_duration_since(std::time::Instant::now())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not install the SIGTERM handler; waiting for Ctrl-C");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
     }
-    let _ = shutdown.send(true);
+
+    #[cfg(not(unix))]
+    {
+        // Containers and orchestrators terminate with SIGTERM; on non-Unix
+        // platforms Ctrl-C is the only portable signal.
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

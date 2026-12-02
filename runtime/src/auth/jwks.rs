@@ -6,7 +6,10 @@
 
 use std::{
     collections::HashSet,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -24,6 +27,9 @@ use super::{AuthError, Claims, TokenValidator};
 use crate::domain::Actor;
 
 const MAX_JWKS_BYTES: usize = 1024 * 1024;
+/// Bounds how often a stale key set is refetched. Key rotation is rare, so a
+/// failed issuer must not be hit once per request.
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
 const MAX_SUBJECT_LEN: usize = 512;
 const MAX_TENANT_LEN: usize = 128;
 const MAX_CUSTOMER_LEN: usize = 128;
@@ -34,13 +40,25 @@ pub trait JwksProvider: Send + Sync {
     /// The current key set. `refresh` forces a fetch; callers use it once after
     /// an unknown `kid` before rejecting the token.
     async fn keys(&self, refresh: bool) -> Result<JwkSet, AuthError>;
+
+    /// Whether a key set has ever loaded. Readiness uses this so a replica that
+    /// cannot validate any token stays out of rotation.
+    fn has_keys(&self) -> bool;
 }
 
 pub struct HttpJwks {
     url: String,
     client: reqwest::Client,
     ttl: Duration,
-    cache: Mutex<Option<(JwkSet, Instant)>>,
+    cache: Arc<Mutex<Cache>>,
+    refreshing: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Cache {
+    set: Option<JwkSet>,
+    fetched: Option<Instant>,
+    last_attempt: Option<Instant>,
 }
 
 impl HttpJwks {
@@ -53,45 +71,169 @@ impl HttpJwks {
             url,
             client,
             ttl,
-            cache: Mutex::new(None),
+            cache: Arc::new(Mutex::new(Cache::default())),
+            refreshing: Arc::new(AtomicBool::new(false)),
         })
     }
+
+    async fn cached(&self, max_age: Option<Duration>) -> Option<JwkSet> {
+        let cache = self.cache.lock().await;
+
+        cache.set.clone().filter(|_| {
+            cache
+                .fetched
+                .is_some_and(|fetched| max_age.is_none_or(|max| fetched.elapsed() < max))
+        })
+    }
+
+    async fn store(&self, set: JwkSet) {
+        let mut cache = self.cache.lock().await;
+        cache.set = Some(set);
+        cache.fetched = Some(Instant::now());
+    }
+
+    async fn fetch(&self) -> Result<JwkSet, AuthError> {
+        fetch_set(&self.client, &self.url).await
+    }
+
+    /// Refreshes behind a request when the cached set is stale. One refresh is
+    /// in flight at a time and attempts are at least [`REFRESH_COOLDOWN`] apart,
+    /// so an unavailable issuer costs one slow request, not one per request.
+    async fn refresh_in_background(&self) {
+        {
+            let mut cache = self.cache.lock().await;
+            if cache
+                .last_attempt
+                .is_some_and(|at| at.elapsed() < REFRESH_COOLDOWN)
+            {
+                return;
+            }
+            cache.last_attempt = Some(Instant::now());
+        }
+
+        if self
+            .refreshing
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+
+        let client = self.client.clone();
+        let url = self.url.clone();
+        let cache = Arc::clone(&self.cache);
+        let refreshing = Arc::clone(&self.refreshing);
+
+        tokio::spawn(async move {
+            match fetch_set(&client, &url).await {
+                Ok(set) => {
+                    let mut state = cache.lock().await;
+                    state.set = Some(set);
+                    state.fetched = Some(Instant::now());
+                }
+                Err(_) => {
+                    tracing::warn!("background JWKS refresh failed; keeping the cached key set");
+                }
+            }
+            refreshing.store(false, Ordering::Release);
+        });
+    }
+}
+
+impl HttpJwks {
+    /// Loads the key set until the issuer answers. Readiness requires a loaded
+    /// set, so a replica cannot rely on inbound traffic to warm it.
+    pub async fn warm_until_loaded(self: Arc<Self>, retry: Duration) {
+        loop {
+            match self.keys(false).await {
+                Ok(_) => {
+                    tracing::info!("JWKS loaded");
+                    return;
+                }
+                Err(_) => tracing::warn!("JWKS is not available yet; retrying"),
+            }
+
+            tokio::time::sleep(retry).await;
+        }
+    }
+}
+
+async fn fetch_set(client: &reqwest::Client, url: &str) -> Result<JwkSet, AuthError> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| AuthError::Unavailable)?;
+    if !response.status().is_success() {
+        return Err(AuthError::Unavailable);
+    }
+
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|_| AuthError::Unavailable)?;
+    if bytes.len() > MAX_JWKS_BYTES {
+        return Err(AuthError::Unavailable);
+    }
+
+    serde_json::from_slice(&bytes).map_err(|_| AuthError::Unavailable)
 }
 
 #[async_trait]
 impl JwksProvider for HttpJwks {
+    fn has_keys(&self) -> bool {
+        self.cache
+            .try_lock()
+            .map(|cache| cache.set.is_some())
+            .unwrap_or(true)
+    }
+
     async fn keys(&self, refresh: bool) -> Result<JwkSet, AuthError> {
         if !refresh {
-            let cache = self.cache.lock().await;
-            if let Some((set, fetched)) = cache.as_ref()
-                && fetched.elapsed() < self.ttl
+            if let Some(set) = self.cached(Some(self.ttl)).await {
+                return Ok(set);
+            }
+
+            // A stale set is still usable. Serving it and refreshing behind the
+            // request keeps a slow issuer from becoming a runtime outage; token
+            // expiry bounds how long a revoked key can be used.
+            if let Some(set) = self.cached(None).await {
+                self.refresh_in_background().await;
+                return Ok(set);
+            }
+        } else {
+            // A forced refresh is triggered by an unverified `kid`, so an
+            // anonymous caller can reach it. Allow one fetch per cooldown
+            // window; inside it, answer from the cached set (an unknown key
+            // still fails validation).
+            let mut cache = self.cache.lock().await;
+            if cache
+                .last_attempt
+                .is_some_and(|at| at.elapsed() < REFRESH_COOLDOWN)
             {
-                return Ok(set.clone());
+                return cache
+                    .set
+                    .clone()
+                    .ok_or(AuthError::Unavailable);
+            }
+            cache.last_attempt = Some(Instant::now());
+        }
+
+        match self.fetch().await {
+            Ok(set) => {
+                self.store(set.clone()).await;
+                Ok(set)
+            }
+            Err(error) => {
+                // An unknown `kid` forces a refresh; if the issuer is down, the
+                // validator still rejects the token because the key is absent.
+                if let Some(set) = self.cached(None).await {
+                    tracing::warn!("JWKS refresh failed; serving the cached key set");
+                    Ok(set)
+                } else {
+                    Err(error)
+                }
             }
         }
-
-        let response = self
-            .client
-            .get(&self.url)
-            .send()
-            .await
-            .map_err(|_| AuthError::Unavailable)?;
-        if !response.status().is_success() {
-            return Err(AuthError::Unavailable);
-        }
-
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|_| AuthError::Unavailable)?;
-        if bytes.len() > MAX_JWKS_BYTES {
-            return Err(AuthError::Unavailable);
-        }
-
-        let set: JwkSet = serde_json::from_slice(&bytes).map_err(|_| AuthError::Unavailable)?;
-        *self.cache.lock().await = Some((set.clone(), Instant::now()));
-
-        Ok(set)
     }
 }
 
@@ -123,26 +265,44 @@ impl JwtValidator {
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
             .ok_or(AuthError::Invalid)?;
-        let customer_id = raw
+        let customer_id = match raw
             .extra
             .get(&self.config.customer_claim)
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        {
+            None => None,
+            Some(Value::String(value)) => {
+                let value = value.trim();
+                if value.is_empty() || value.chars().count() > MAX_CUSTOMER_LEN {
+                    return Err(AuthError::Invalid);
+                }
+                Some(value.to_owned())
+            }
+            // A present but non-string customer is a malformed mapping, not an
+            // absent one: treating it as absent would widen the grant.
+            Some(_) => return Err(AuthError::Invalid),
+        };
         let parent_request_id = raw
             .extra
             .get(&self.config.parent_request_claim)
             .and_then(Value::as_str)
             .map(str::to_owned);
 
+        let actor_ok = raw.act.as_ref().is_none_or(|actor| {
+            !actor.sub.trim().is_empty()
+                && actor.sub.len() <= MAX_SUBJECT_LEN
+                && actor
+                    .iss
+                    .as_ref()
+                    .is_none_or(|iss| iss.len() <= MAX_SUBJECT_LEN)
+        });
+
         let within_bounds = !raw.sub.is_empty()
             && raw.sub.len() <= MAX_SUBJECT_LEN
             && tenant_id.len() <= MAX_TENANT_LEN
-            && customer_id
-                .as_ref()
-                .is_none_or(|value| value.len() <= MAX_CUSTOMER_LEN)
             && parent_request_id
                 .as_ref()
-                .is_none_or(|value| value.len() <= MAX_REQUEST_LEN);
+                .is_none_or(|value| value.len() <= MAX_REQUEST_LEN)
+            && actor_ok;
         if !within_bounds {
             return Err(AuthError::Invalid);
         }
@@ -168,6 +328,10 @@ struct RawClaims {
 
 #[async_trait]
 impl TokenValidator for JwtValidator {
+    fn ready(&self) -> bool {
+        self.jwks.has_keys()
+    }
+
     async fn validate(&self, token: &str) -> Result<Claims, AuthError> {
         let header = decode_header(token).map_err(|_| AuthError::Invalid)?;
         if !matches!(
@@ -292,6 +456,10 @@ IBtZQ7lereVwJCPn4Be5FQ==
 
     #[async_trait]
     impl JwksProvider for StaticJwks {
+        fn has_keys(&self) -> bool {
+            true
+        }
+
         async fn keys(&self, _refresh: bool) -> Result<JwkSet, AuthError> {
             Ok(self.0.clone())
         }
@@ -431,6 +599,147 @@ IBtZQ7lereVwJCPn4Be5FQ==
                 .unwrap_err(),
             AuthError::Invalid
         );
+    }
+
+    /// Serves the key set once, then accepts connections and never answers, so
+    /// a foreground refresh would sit on the client timeout.
+    async fn stalling_jwks() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let body = serde_json::to_vec(&jwks()).expect("jwks json");
+
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener
+                .accept()
+                .await
+                .expect("first request");
+            let mut buffer = [0u8; 4096];
+            let _ = first.read(&mut buffer).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            first
+                .write_all(head.as_bytes())
+                .await
+                .expect("head");
+            first
+                .write_all(&body)
+                .await
+                .expect("body");
+
+            loop {
+                let (mut stalled, _) = listener
+                    .accept()
+                    .await
+                    .expect("next request");
+                tokio::spawn(async move {
+                    let _ = stalled.read(&mut buffer).await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        });
+
+        (format!("http://{address}/jwks"), server)
+    }
+
+    #[tokio::test]
+    async fn a_stale_key_set_is_served_through_an_issuer_outage() {
+        let (url, server) = stalling_jwks().await;
+        let jwks = HttpJwks::new(url, Duration::ZERO).expect("client");
+
+        let first = jwks
+            .keys(false)
+            .await
+            .expect("initial fetch");
+        assert_eq!(first.keys.len(), 1);
+
+        // A zero TTL makes the cached set stale immediately. The next call must
+        // serve it and refresh behind the request, not wait on the issuer.
+        let second = tokio::time::timeout(Duration::from_millis(500), jwks.keys(false))
+            .await
+            .expect("a stale key set must be served without waiting")
+            .expect("cached keys");
+        assert_eq!(second.keys.len(), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_non_string_customer_claim_is_rejected() {
+        let mut empty = claims();
+        empty["customer_id"] = json!("");
+        assert_eq!(
+            validator()
+                .validate(&token(&empty))
+                .await
+                .unwrap_err(),
+            AuthError::Invalid
+        );
+
+        let mut wrong_type = claims();
+        wrong_type["customer_id"] = json!(42);
+        assert_eq!(
+            validator()
+                .validate(&token(&wrong_type))
+                .await
+                .unwrap_err(),
+            AuthError::Invalid
+        );
+    }
+
+    #[tokio::test]
+    async fn an_actor_without_a_subject_is_rejected() {
+        let mut claims = claims();
+        claims["act"] = json!({"sub": "  "});
+
+        assert_eq!(
+            validator()
+                .validate(&token(&claims))
+                .await
+                .unwrap_err(),
+            AuthError::Invalid
+        );
+    }
+
+    #[tokio::test]
+    async fn warming_loads_the_key_set_without_an_inbound_request() {
+        let (url, server) = stalling_jwks().await;
+        let jwks = Arc::new(HttpJwks::new(url, Duration::from_secs(300)).expect("client"));
+
+        assert!(!jwks.has_keys());
+        Arc::clone(&jwks)
+            .warm_until_loaded(Duration::from_millis(10))
+            .await;
+        assert!(jwks.has_keys());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_forced_refresh_is_throttled() {
+        let (url, server) = stalling_jwks().await;
+        let jwks = HttpJwks::new(url, Duration::ZERO).expect("client");
+
+        jwks.keys(false)
+            .await
+            .expect("initial fetch");
+        // This arms the background refresh and the cooldown window.
+        jwks.keys(false)
+            .await
+            .expect("stale key set");
+
+        let forced = tokio::time::timeout(Duration::from_millis(500), jwks.keys(true))
+            .await
+            .expect("a forced refresh inside the cooldown must not wait")
+            .expect("cached key set");
+        assert_eq!(forced.keys.len(), 1);
+
+        server.abort();
     }
 
     #[tokio::test]

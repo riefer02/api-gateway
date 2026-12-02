@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::{Claim, JobStore, StoreError};
+use super::{Cancellation, Claim, JobStore, StoreError};
 use crate::domain::{Idempotency, Job, JobState, NewJob, Progress, Transition};
 
 #[derive(Clone, Debug)]
@@ -106,7 +106,7 @@ impl JobStore for InMemoryJobStore {
             .ok_or(StoreError::NotFound)
     }
 
-    async fn cancel(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError> {
+    async fn cancel(&self, tenant_id: &str, id: Uuid) -> Result<Cancellation, StoreError> {
         let mut jobs = self.jobs.lock().await;
         let stored = jobs
             .get_mut(&id)
@@ -114,7 +114,10 @@ impl JobStore for InMemoryJobStore {
             .ok_or(StoreError::NotFound)?;
 
         if stored.job.state.is_terminal() {
-            return Ok(stored.job.clone());
+            return Ok(Cancellation {
+                job: stored.job.clone(),
+                transitioned: false,
+            });
         }
 
         apply(
@@ -129,7 +132,10 @@ impl JobStore for InMemoryJobStore {
         stored.claimed_by = None;
         stored.lease_expires_at = None;
 
-        Ok(stored.job.clone())
+        Ok(Cancellation {
+            job: stored.job.clone(),
+            transitioned: true,
+        })
     }
 
     async fn claim_next(
@@ -420,7 +426,8 @@ mod tests {
             .cancel("acme", job.id)
             .await
             .expect("cancel");
-        assert_eq!(cancelled.state, JobState::Succeeded);
+        assert_eq!(cancelled.job.state, JobState::Succeeded);
+        assert!(!cancelled.transitioned);
     }
 
     #[tokio::test]
@@ -435,7 +442,8 @@ mod tests {
             .cancel("acme", job.id)
             .await
             .expect("cancel");
-        assert_eq!(cancelled.state, JobState::Cancelled);
+        assert_eq!(cancelled.job.state, JobState::Cancelled);
+        assert!(cancelled.transitioned);
         assert!(
             store
                 .claim_next(

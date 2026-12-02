@@ -37,6 +37,8 @@ just db-up            # gateway Postgres from compose.yml
 just db-up-runtime    # creates the separate api_runtime database
 export RUNTIME_DATABASE_URL=postgres://api_gateway:...@127.0.0.1:5432/api_runtime
 export RUNTIME_AUDIENCE=runtime
+export RUNTIME_ISSUER=https://issuer.example
+export RUNTIME_JWKS_URL=https://issuer.example/.well-known/jwks.json
 cd runtime && cargo run
 ```
 
@@ -76,18 +78,21 @@ gets `LeaseLost` and cannot overwrite the live attempt's terminal state.
 
 ## Telemetry and lifecycle
 
-- `/health` is liveness; `/ready` checks the store and worker heartbeat;
-  `/metrics` is Prometheus.
+- `/health` is liveness; `/ready` checks the store, the worker heartbeat, and
+  that a JWKS key set has loaded; `/metrics` is Prometheus.
 - Metric names live in `src/metric_names.rs` with the `runtime_` prefix.
-- Evidence is one JSON envelope per line on the `runtime.evidence` tracing target.
-  When `OTEL_EXPORTER_OTLP_ENDPOINT` is set, the runtime also exports a
+- Evidence is one raw JSON envelope per stdout line; `RUST_LOG` cannot silence
+  it. When `OTEL_EXPORTER_OTLP_ENDPOINT` is set, the runtime also exports a
   `runtime.job` span parented to the gateway's admission trace; evidence keeps
   the parent IDs so the join works without span export.
 - Each worker is supervised: an unexpected exit restarts it. The heartbeat is
   touched every iteration; a long job is bounded by the job timeout, which is
   validated below the stale threshold.
-- Shutdown stops new claims, waits for in-flight jobs up to
-  `RUNTIME_SHUTDOWN_DRAIN_MS`, then exits; leftover leases recover.
+- `SIGTERM` or Ctrl-C drains open HTTP connections and stops new claims, then
+  waits for in-flight jobs up to `RUNTIME_SHUTDOWN_DRAIN_MS`; leftover leases
+  recover.
+- A stale JWKS is served through an IdP outage while one throttled background
+  refresh runs; readiness only requires that a key set has loaded once.
 - `expired` is reserved for a queue-age policy; v1 does not emit it.
 
 ## Container
@@ -115,5 +120,12 @@ the database path against a separate `api_runtime` database.
 
 - `engine::UnconfiguredConnector` fails every job rather than pretending to
   execute one. The first real connector is the next slice.
-- Approvals and the egress proxy are not wired yet. Write tools do not ship
-  without a payload-bound approval.
+- Approvals, checkpoints (`progress`), and the egress proxy are not wired yet.
+  Write tools do not ship without a payload-bound approval.
+- Cancellation is observed between claims, not by a running connector: a
+  `DELETE` on `running` marks the job cancelled and the worker's terminal write
+  loses the fence, but the connector runs to completion. A cooperative
+  cancellation token arrives with the first real connector.
+- The connector receives only the job record. A job-scoped delegated token and
+  refresh handle are not persisted yet; the first connector must define that
+  contract before it can call an internal system on the caller's behalf.

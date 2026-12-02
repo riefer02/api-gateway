@@ -144,8 +144,8 @@ pub struct Job {
 }
 
 /// A caller-chosen replay key and the hash of the admission request it binds.
-/// The key is scoped to the tenant. A replay with the same hash returns the
-/// original job; a different hash is a conflict.
+/// The key is scoped to `(tenant, subject)`. A replay with the same hash
+/// returns the original job; a different hash is a conflict.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Idempotency {
     pub key: String,

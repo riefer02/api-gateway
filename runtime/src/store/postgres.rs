@@ -8,7 +8,7 @@ use sqlx::{PgPool, Row, postgres::PgRow, types::Json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{Claim, JobStore, StoreError};
+use super::{Cancellation, Claim, JobStore, StoreError};
 use crate::domain::{Actor, Job, JobError, JobState, NewJob, Progress, Transition};
 
 const COLUMNS: &str = "id, tenant_id, job_type, state, customer_id, subject, actor, \
@@ -129,7 +129,7 @@ impl JobStore for PgJobStore {
             .ok_or(StoreError::NotFound)
     }
 
-    async fn cancel(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError> {
+    async fn cancel(&self, tenant_id: &str, id: Uuid) -> Result<Cancellation, StoreError> {
         // One statement: a claim that races with the cancel either wins the
         // state transition or is cancelled, never a spurious 409.
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -145,12 +145,18 @@ impl JobStore for PgJobStore {
         .await?;
 
         if let Some(row) = row {
-            return Ok(row_to_job(&row)?);
+            return Ok(Cancellation {
+                job: row_to_job(&row)?,
+                transitioned: true,
+            });
         }
 
         let job = self.get(tenant_id, id).await?;
         if job.state.is_terminal() {
-            Ok(job)
+            Ok(Cancellation {
+                job,
+                transitioned: false,
+            })
         } else {
             Err(StoreError::Conflict {
                 from: job.state,

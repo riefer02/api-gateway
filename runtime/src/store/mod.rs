@@ -31,6 +31,13 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
 }
 
+/// The result of a cancellation request. `transitioned` is true only when this
+/// call moved a live job, so a replay cannot emit a second cancellation event.
+pub struct Cancellation {
+    pub job: Job,
+    pub transitioned: bool,
+}
+
 /// Proof that a worker still owns the claim it is writing for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claim {
@@ -42,7 +49,7 @@ pub struct Claim {
 pub trait JobStore: Send + Sync {
     async fn create(&self, new: crate::domain::NewJob) -> Result<Job, StoreError>;
     async fn get(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError>;
-    async fn cancel(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError>;
+    async fn cancel(&self, tenant_id: &str, id: Uuid) -> Result<Cancellation, StoreError>;
     /// The oldest queued job, moved to `running` under a lease. At most one
     /// caller wins. `lease_expires_at` is computed by the caller so the claim
     /// and the sweep use one clock.

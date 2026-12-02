@@ -5,8 +5,13 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
-    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    extract::{DefaultBodyLimit, FromRequestParts, Path, State, rejection::JsonRejection},
+    http::{
+        HeaderMap, HeaderValue, StatusCode,
+        header::{AUTHORIZATION, WWW_AUTHENTICATE},
+        request::Parts,
+    },
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -16,7 +21,7 @@ use uuid::Uuid;
 use crate::{
     auth::{AuthError, Claims, TokenValidator},
     contract::{CreateJob, ErrorView, JobEvidence, JobView},
-    domain::{Idempotency, JobState, NewJob},
+    domain::{Idempotency, NewJob},
     evidence::EvidenceSink,
     metric_names,
     store::{JobStore, StoreError},
@@ -35,6 +40,22 @@ pub struct AppState {
     pub worker_stale: Duration,
 }
 
+/// Resolves the caller before any body extractor runs, so an unauthenticated
+/// request cannot make the runtime parse or allocate its JSON body.
+struct Authenticated(Claims);
+
+impl FromRequestParts<AppState> for Authenticated {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let claims = authenticate(state, &parts.headers).await?;
+        Ok(Self(claims))
+    }
+}
+
 pub fn router(state: AppState) -> Router {
     let max_body_bytes = state.max_body_bytes;
 
@@ -45,7 +66,34 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs", post(create_job))
         .route("/jobs/{id}", get(get_job).delete(cancel_job))
         .layer(DefaultBodyLimit::max(max_body_bytes))
+        .layer(middleware::from_fn(observe))
         .with_state(state)
+}
+
+/// One span/log line and one bounded-label counter per request. Without this
+/// the runtime answers 401/403/503 with no record of who asked or how often.
+async fn observe(request: axum::extract::Request, next: Next) -> Response {
+    let started = std::time::Instant::now();
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let response = next.run(request).await;
+    let status = response.status();
+
+    metrics::counter!(
+        metric_names::API_REQUESTS_TOTAL,
+        "method" => method.as_str().to_owned(),
+        "status" => status.as_u16().to_string(),
+    )
+    .increment(1);
+    tracing::info!(
+        method = %method,
+        path = %path,
+        status = status.as_u16(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "runtime request"
+    );
+
+    response
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -55,7 +103,8 @@ async fn health() -> Json<serde_json::Value> {
 async fn ready(State(state): State<AppState>) -> StatusCode {
     let database = state.store.ping().await.is_ok();
     let workers = state.heartbeat.age() <= state.worker_stale;
-    let status = if database && workers {
+    let tokens = state.tokens.ready();
+    let status = if database && workers && tokens {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
@@ -72,11 +121,25 @@ async fn metrics_endpoint(State(state): State<AppState>) -> String {
 
 async fn create_job(
     State(state): State<AppState>,
+    Authenticated(claims): Authenticated,
     headers: HeaderMap,
     body: Result<Json<CreateJob>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = body.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
-    let claims = authenticate(&state, &headers).await?;
+    let Json(body) = body.map_err(|rejection| {
+        // The contract documents 400 and 413 only. Extractor rejections also
+        // carry 415/422; collapsing them keeps the published surface honest.
+        let status = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        let code = if status == StatusCode::PAYLOAD_TOO_LARGE {
+            "payload_too_large"
+        } else {
+            "bad_request"
+        };
+        ApiError::new(status, code, rejection.body_text())
+    })?;
     validate(&body)?;
 
     // The token's customer is the grant; the body may narrow it but never
@@ -131,10 +194,9 @@ async fn create_job(
 
 async fn get_job(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Authenticated(claims): Authenticated,
     Path(id): Path<String>,
 ) -> Result<Json<JobView>, ApiError> {
-    let claims = authenticate(&state, &headers).await?;
     let id = parse_id(&id)?;
     let job = state
         .store
@@ -146,19 +208,19 @@ async fn get_job(
 
 async fn cancel_job(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Authenticated(claims): Authenticated,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let claims = authenticate(&state, &headers).await?;
     let id = parse_id(&id)?;
-    let job = state
+    let cancellation = state
         .store
         .cancel(&claims.tenant_id, id)
         .await?;
+    let job = cancellation.job;
 
     // A terminal job is returned unchanged; only a real transition is a
-    // cancellation event.
-    if job.state == JobState::Cancelled {
+    // cancellation event, so retrying DELETE cannot duplicate the evidence.
+    if cancellation.transitioned {
         state
             .evidence
             .emit(&JobEvidence::for_job(
@@ -242,7 +304,11 @@ fn trace_context(headers: &HeaderMap) -> (Option<String>, Option<String>, Option
         return (None, None, None);
     };
 
-    let valid = trace_id.len() == 32
+    // Version 00 has exactly four fields, and W3C forbids the all-zero trace
+    // and span ids. OTel would reject those too, which would silently start a
+    // new trace instead of joining the gateway's.
+    let valid = parts.next().is_none()
+        && trace_id.len() == 32
         && span_id.len() == 16
         && flags.len() == 2
         && trace_id
@@ -253,7 +319,9 @@ fn trace_context(headers: &HeaderMap) -> (Option<String>, Option<String>, Option
             .all(|c| c.is_ascii_hexdigit())
         && flags
             .chars()
-            .all(|c| c.is_ascii_hexdigit());
+            .all(|c| c.is_ascii_hexdigit())
+        && trace_id.chars().any(|c| c != '0')
+        && span_id.chars().any(|c| c != '0');
 
     let Some(flags) = valid
         .then(|| u8::from_str_radix(flags, 16).ok())
@@ -277,7 +345,7 @@ fn idempotency(headers: &HeaderMap, body: &CreateJob) -> Result<Option<Idempoten
         .to_str()
         .map_err(|_| ApiError::bad_request("`Idempotency-Key` must be ASCII"))?;
 
-    if key.is_empty() || key.len() > 128 {
+    if key.is_empty() || key.chars().count() > 128 {
         return Err(ApiError::bad_request(
             "`Idempotency-Key` must be 1..=128 characters",
         ));
@@ -352,7 +420,7 @@ impl ApiError {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
-            "job store unavailable",
+            "runtime dependency unavailable",
         )
     }
 }
@@ -378,7 +446,11 @@ impl From<StoreError> for ApiError {
                 Self::conflict("idempotency key was reused with a different request")
             }
             StoreError::LeaseLost => Self::conflict("the job is owned by another worker"),
-            StoreError::Store(_) | StoreError::Json(_) => Self::unavailable(),
+            StoreError::Store(_) | StoreError::Json(_) => {
+                metrics::counter!(metric_names::STORE_ERRORS_TOTAL).increment(1);
+                tracing::warn!("job store request failed");
+                Self::unavailable()
+            }
         }
     }
 }
@@ -389,8 +461,15 @@ impl IntoResponse for ApiError {
             code: self.code,
             message: self.message,
         });
+        let mut response = (self.status, body).into_response();
 
-        (self.status, body).into_response()
+        if self.status == StatusCode::UNAUTHORIZED {
+            response
+                .headers_mut()
+                .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+
+        response
     }
 }
 
@@ -454,11 +533,19 @@ mod tests {
                 claims_with_customer("acme", "user-4", "customer-1"),
             ),
         ]);
+
+        app_with_validator(Arc::new(tokens), heartbeat)
+    }
+
+    fn app_with_validator(
+        tokens: Arc<dyn TokenValidator>,
+        heartbeat: Heartbeat,
+    ) -> (Router, Arc<crate::evidence::RecordingSink>) {
         let evidence = Arc::new(crate::evidence::RecordingSink::new());
 
         let app = router(AppState {
             store: Arc::new(InMemoryJobStore::new()),
-            tokens: Arc::new(tokens),
+            tokens,
             evidence: evidence.clone(),
             environment: "test".to_owned(),
             max_body_bytes: 1_048_576,
@@ -554,6 +641,40 @@ mod tests {
         assert!(text.contains("runtime_jobs_accepted_total"));
     }
 
+    struct UnreadyValidator;
+
+    #[async_trait::async_trait]
+    impl TokenValidator for UnreadyValidator {
+        async fn validate(&self, _token: &str) -> Result<Claims, AuthError> {
+            Err(AuthError::Unavailable)
+        }
+
+        fn ready(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_fails_before_the_jwks_has_loaded() {
+        let (app, _) = app_with_validator(Arc::new(UnreadyValidator), Heartbeat::new());
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a replica that cannot validate tokens must stay out of rotation"
+        );
+    }
+
     #[tokio::test]
     async fn readiness_fails_when_the_worker_heartbeat_is_stale() {
         let (app, _) = app_with_heartbeat(Heartbeat::with_age(Duration::from_secs(120)));
@@ -569,6 +690,34 @@ mod tests {
             .expect("response");
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn an_all_zero_trace_context_is_ignored() {
+        let (app, evidence) = app_with_sink();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/jobs")
+                    .header("authorization", "Bearer alpha")
+                    .header("content-type", "application/json")
+                    .header(
+                        "traceparent",
+                        "00-00000000000000000000000000000000-0000000000000000-01",
+                    )
+                    .body(Body::from(IDEMPOTENT_BODY))
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let event = evidence.last().expect("evidence");
+        assert!(
+            event.get("trace_id").is_none(),
+            "an invalid parent must not be persisted as a join key"
+        );
     }
 
     #[tokio::test]
@@ -636,6 +785,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_repeated_cancellation_does_not_duplicate_evidence() {
+        let (app, evidence) = app_with_sink();
+
+        let created = app
+            .clone()
+            .oneshot(post_with("alpha", Some("k2"), IDEMPOTENT_BODY))
+            .await
+            .expect("created");
+        let body = to_bytes(created.into_body(), 16_384)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let id = body["id"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri(format!("/jobs/{id}"))
+                        .header("authorization", "Bearer alpha")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("cancel");
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+        }
+
+        assert_eq!(
+            evidence.event_types(),
+            ["runtime.job.accepted", "runtime.job.cancelled"]
+        );
+    }
+
+    #[tokio::test]
     async fn health_is_public() {
         let response = app()
             .oneshot(
@@ -657,6 +846,72 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_content_type_is_a_bad_request() {
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/jobs")
+                    .header("authorization", "Bearer alpha")
+                    .body(Body::from(IDEMPOTENT_BODY))
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "the contract documents 400 and 413 only"
+        );
+    }
+
+    #[tokio::test]
+    async fn authentication_precedes_body_parsing() {
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/jobs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"type":"report.generate""#))
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "an unauthenticated caller must not reach JSON parsing"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_body_is_payload_too_large() {
+        let oversized = "x".repeat(1_048_577);
+        let response = app()
+            .oneshot(post_with("alpha", None, &oversized))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let body = to_bytes(response.into_body(), 16_384)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(body["code"], "payload_too_large");
     }
 
     #[tokio::test]

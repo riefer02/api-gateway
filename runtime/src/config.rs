@@ -108,8 +108,17 @@ impl Config {
             claim_name(&get, "RUNTIME_PARENT_REQUEST_CLAIM", "parent_request_id")?;
 
         let environment = get("APP_ENV").unwrap_or_else(|| "development".to_owned());
-        if environment.trim().is_empty() {
+        let environment = environment.trim().to_owned();
+        if environment.is_empty() {
             return Err(ConfigError::Invalid("APP_ENV"));
+        }
+
+        if environment == "production"
+            && (!jwks_url.starts_with("https://") || !issuer.starts_with("https://"))
+        {
+            // A plaintext JWKS can be substituted by anyone on the path,
+            // which would let them mint accepted tokens.
+            return Err(ConfigError::Invalid("RUNTIME_JWKS_URL"));
         }
 
         let worker_idle = duration_ms(&get, "RUNTIME_WORKER_IDLE_MS", Duration::from_secs(1))?;
@@ -127,9 +136,14 @@ impl Config {
             return Err(ConfigError::Invalid("RUNTIME_JOB_LEASE_MS"));
         }
 
-        let worker_id =
-            get("RUNTIME_WORKER_ID").unwrap_or_else(|| format!("runtime-{}", std::process::id()));
-        if worker_id.trim().is_empty() {
+        let worker_id = get("RUNTIME_WORKER_ID").unwrap_or_else(|| {
+            // PID 1 is every container; add entropy so `claimed_by` identifies
+            // one replica. Fencing still uses `lease_id`.
+            format!("runtime-{}-{:08x}", std::process::id(), fastrand::u32(..))
+        });
+        let worker_id = worker_id.trim().to_owned();
+        // The database column is 128; the worker suffix is appended per slot.
+        if worker_id.is_empty() || worker_id.chars().count() > 100 {
             return Err(ConfigError::Invalid("RUNTIME_WORKER_ID"));
         }
 
@@ -227,10 +241,11 @@ fn claim_name(
     default: &str,
 ) -> Result<String, ConfigError> {
     let value = get(key).unwrap_or_else(|| default.to_owned());
-    if value.trim().is_empty() {
+    let value = value.trim();
+    if value.is_empty() {
         return Err(ConfigError::Invalid(key));
     }
-    Ok(value)
+    Ok(value.to_owned())
 }
 
 fn duration_ms(
@@ -252,10 +267,11 @@ fn required(
     key: &'static str,
 ) -> Result<String, ConfigError> {
     let value = get(key).ok_or(ConfigError::Missing(key))?;
-    if value.trim().is_empty() {
+    let value = value.trim();
+    if value.is_empty() {
         return Err(ConfigError::Invalid(key));
     }
-    Ok(value)
+    Ok(value.to_owned())
 }
 
 #[cfg(test)]
@@ -426,6 +442,63 @@ mod tests {
         assert_eq!(
             Config::from_source(source(&pairs)).unwrap_err(),
             ConfigError::Invalid("RUNTIME_TENANT_CLAIM")
+        );
+    }
+
+    #[test]
+    fn surrounding_whitespace_in_required_settings_is_trimmed() {
+        let mut pairs = base();
+        pairs.push(("RUNTIME_AUDIENCE", " runtime "));
+        pairs.push(("RUNTIME_TENANT_CLAIM", " tenant "));
+        pairs.push(("APP_ENV", " production "));
+
+        let config = Config::from_source(source(&pairs)).expect("config");
+        assert_eq!(config.runtime_audience, "runtime");
+        assert_eq!(config.tenant_claim, "tenant");
+        assert_eq!(config.environment, "production");
+    }
+
+    #[test]
+    fn production_requires_https_for_the_issuer_and_jwks() {
+        let mut pairs = base();
+        pairs.push(("APP_ENV", "production"));
+        pairs.push(("RUNTIME_JWKS_URL", "http://issuer.test/jwks"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_JWKS_URL")
+        );
+
+        let mut pairs = base();
+        pairs.push(("APP_ENV", "production"));
+        pairs.push(("RUNTIME_ISSUER", "http://issuer.test"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_JWKS_URL")
+        );
+
+        let mut pairs = base();
+        pairs.push(("APP_ENV", "production"));
+        assert!(Config::from_source(source(&pairs)).is_ok());
+    }
+
+    #[test]
+    fn an_overlong_worker_id_is_rejected() {
+        let overlong = "w".repeat(101);
+        let mut pairs = base();
+        pairs.push(("RUNTIME_WORKER_ID", overlong.as_str()));
+
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_WORKER_ID")
+        );
+    }
+
+    #[test]
+    fn the_default_worker_id_is_not_just_the_pid() {
+        let config = Config::from_source(source(&base())).expect("config");
+        assert!(
+            config.worker_id.len() > format!("runtime-{}", std::process::id()).len(),
+            "the default must distinguish replicas that all run as PID 1"
         );
     }
 

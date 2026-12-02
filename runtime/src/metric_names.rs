@@ -12,7 +12,11 @@ pub const JOBS_CANCELLED_TOTAL: &str = "runtime_jobs_cancelled_total";
 pub const JOB_DURATION_SECONDS: &str = "runtime_job_duration_seconds";
 pub const LEASES_REQUEUED_TOTAL: &str = "runtime_leases_requeued_total";
 pub const JOBS_PRUNED_TOTAL: &str = "runtime_jobs_pruned_total";
+pub const EVIDENCE_EMITTED_TOTAL: &str = "runtime_evidence_emitted_total";
 pub const EVIDENCE_EMIT_FAILURES_TOTAL: &str = "runtime_evidence_emit_failures_total";
+pub const LEASES_LOST_TOTAL: &str = "runtime_leases_lost_total";
+pub const API_REQUESTS_TOTAL: &str = "runtime_api_requests_total";
+pub const STORE_ERRORS_TOTAL: &str = "runtime_store_errors_total";
 pub const READY: &str = "runtime_ready";
 
 /// Every name above. Dashboards and alert rules walk this list.
@@ -25,7 +29,11 @@ pub const ALL: &[&str] = &[
     JOB_DURATION_SECONDS,
     LEASES_REQUEUED_TOTAL,
     JOBS_PRUNED_TOTAL,
+    EVIDENCE_EMITTED_TOTAL,
     EVIDENCE_EMIT_FAILURES_TOTAL,
+    LEASES_LOST_TOTAL,
+    API_REQUESTS_TOTAL,
+    STORE_ERRORS_TOTAL,
     READY,
 ];
 

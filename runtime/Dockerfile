@@ -17,4 +17,8 @@ COPY --from=builder /app/target/release/api-runtime /usr/local/bin/api-runtime
 USER nonroot:nonroot
 EXPOSE 8081
 
+# The bare default is loopback for `cargo run`; a container must accept traffic
+# on its pod interface or probes and service traffic never arrive.
+ENV RUNTIME_BIND=0.0.0.0:8081
+
 ENTRYPOINT ["/usr/local/bin/api-runtime"]

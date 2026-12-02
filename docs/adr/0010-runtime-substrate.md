@@ -29,7 +29,7 @@ api-gateway/
 │       ├── config.rs       # every setting, validated and tested
 │       ├── engine.rs       # Connector trait + executor
 │       ├── evidence.rs     # the runtime half of the shared envelope
-│       ├── job.rs          # Job, NewJob, and the one transition table
+│       ├── domain/job.rs          # Job, NewJob, and the one transition table
 │       ├── store/          # JobStore trait, Postgres and in-memory
 │       └── worker.rs       # claim, execute, transition
 ├── schemas/                # language-neutral contract, shared
