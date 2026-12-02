@@ -39,6 +39,9 @@ check: fmt-check architecture clippy test-db deny
 
 # --- runtime workspace (its own Cargo.lock) ---
 
+architecture-runtime:
+    ./scripts/check-runtime-architecture.sh
+
 fmt-runtime:
     cd runtime && cargo fmt --all
 
@@ -62,7 +65,7 @@ deny-runtime:
     cd runtime && cargo deny --config ../deny.toml check
 
 # Runtime gate; independent of the gateway's.
-check-runtime: fmt-check-runtime clippy-runtime test-runtime deny-runtime
+check-runtime: fmt-check-runtime architecture-runtime clippy-runtime test-runtime deny-runtime
     @echo "runtime checks passed"
 
 # Both gates, when you want one command.

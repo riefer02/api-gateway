@@ -13,6 +13,11 @@ use api_runtime::{
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().any(|arg| arg == "--version" || arg == "-V") {
+        println!("api-runtime {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     dotenvy::dotenv().ok();
 
     tracing_subscriber::fmt()
