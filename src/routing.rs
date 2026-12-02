@@ -696,44 +696,32 @@ pub(crate) fn parse_methods(methods: &[String]) -> Result<Vec<Method>, String> {
 /// One route/API-key scope. The same limit is used by the admin write path and
 /// the compiler; OAuth scopes use the same ceiling.
 pub(crate) fn validate_scope(scope: &str) -> Result<(), String> {
-    if scope != scope.trim() {
-        return Err("scope must not have leading or trailing whitespace".to_owned());
-    }
-
-    if scope.is_empty() {
-        return Err("scope must not be empty".to_owned());
-    }
-
-    if scope.len() > MAX_SCOPE_LEN {
-        return Err(format!("scope must be at most {MAX_SCOPE_LEN} bytes"));
-    }
-
-    if scope.chars().any(char::is_control) {
-        return Err("scope must not contain control characters".to_owned());
-    }
-
-    Ok(())
+    validate_token("scope", scope, MAX_SCOPE_LEN)
 }
 
 /// The upstream exchange scope is a request parameter, not a list: bound it and
 /// keep it to printable text.
 pub(crate) fn validate_exchange_scope(scope: &str) -> Result<(), String> {
-    if scope != scope.trim() {
-        return Err("exchange_scope must not have leading or trailing whitespace".to_owned());
-    }
+    validate_token("exchange_scope", scope, MAX_EXCHANGE_SCOPE_LEN)
+}
 
-    if scope.is_empty() {
-        return Err("exchange_scope must not be empty".to_owned());
-    }
-
-    if scope.len() > MAX_EXCHANGE_SCOPE_LEN {
+fn validate_token(kind: &str, value: &str, max: usize) -> Result<(), String> {
+    if value != value.trim() {
         return Err(format!(
-            "exchange_scope must be at most {MAX_EXCHANGE_SCOPE_LEN} bytes"
+            "{kind} must not have leading or trailing whitespace"
         ));
     }
 
-    if scope.chars().any(char::is_control) {
-        return Err("exchange_scope must not contain control characters".to_owned());
+    if value.is_empty() {
+        return Err(format!("{kind} must not be empty"));
+    }
+
+    if value.len() > max {
+        return Err(format!("{kind} must be at most {max} bytes"));
+    }
+
+    if value.chars().any(char::is_control) {
+        return Err(format!("{kind} must not contain control characters"));
     }
 
     Ok(())

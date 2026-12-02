@@ -181,8 +181,8 @@ impl AuditDraft {
             .decision
             .unwrap_or(if status < 400 { "allow" } else { "deny" });
 
-        let run_id = self.run_id.clone();
-        let sequence_rule = self.sequence_rule.clone();
+        let run_id = self.run_id;
+        let sequence_rule = self.sequence_rule;
         let (trace_id, span_id) = current_trace();
 
         Some(DataAuditEvent {

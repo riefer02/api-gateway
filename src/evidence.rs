@@ -57,54 +57,14 @@ struct Actor<'a> {
     iss: Option<&'a str>,
 }
 
-/// The fields the evidence envelope needs from the audit read model. Keeping
-/// this explicit stops the projection from growing into a second event model.
-struct AuditFields<'a> {
-    event_id: String,
-    occurred_at: time::OffsetDateTime,
-    tenant_id: &'a str,
-    subject: Option<&'a str>,
-    assistant: Option<&'a str>,
-    decision: &'a str,
-    request_id: Option<&'a str>,
-    run_id: Option<&'a str>,
-    sequence_rule: Option<&'a str>,
-    trace_id: Option<&'a str>,
-    span_id: Option<&'a str>,
-    detail: &'a Value,
-}
-
-impl<'a> From<&'a DataAuditEntry> for AuditFields<'a> {
-    fn from(entry: &'a DataAuditEntry) -> Self {
-        Self {
-            event_id: entry.event_id(),
-            occurred_at: entry.occurred_at,
-            tenant_id: &entry.tenant_id,
-            subject: entry.subject.as_deref(),
-            assistant: entry.assistant.as_deref(),
-            decision: &entry.decision,
-            request_id: entry.request_id.as_deref(),
-            run_id: entry.run_id.as_deref(),
-            sequence_rule: entry.sequence_rule.as_deref(),
-            trace_id: entry.trace_id.as_deref(),
-            span_id: entry.span_id.as_deref(),
-            detail: &entry.detail,
-        }
-    }
-}
-
 impl<'a> EvidenceView<'a> {
     pub(crate) fn from_entry(entry: &'a DataAuditEntry, environment: &'a str) -> Self {
-        Self::new(entry.into(), environment)
-    }
-
-    fn new(fields: AuditFields<'a>, environment: &'a str) -> Self {
         // Prefer the producer's recorded metadata. A fallback is needed only
-        // for rows written before the sink stamped it, or for a custom sink.
-        let environment = detail_str(fields.detail, "environment").unwrap_or(environment);
+        // for rows written before the sink stamped it.
+        let environment = detail_str(&entry.detail, "environment").unwrap_or(environment);
         let version =
-            detail_str(fields.detail, "service_version").unwrap_or(env!("CARGO_PKG_VERSION"));
-        let schema_version = fields
+            detail_str(&entry.detail, "service_version").unwrap_or(env!("CARGO_PKG_VERSION"));
+        let schema_version = entry
             .detail
             .get("schema_version")
             .and_then(Value::as_u64)
@@ -115,8 +75,8 @@ impl<'a> EvidenceView<'a> {
             schema_version,
             // The row is the event. Reusing its identity avoids a second,
             // parallel notion of "which audit event is this".
-            event_id: fields.event_id,
-            occurred_at: fields
+            event_id: entry.event_id(),
+            occurred_at: entry
                 .occurred_at
                 .format(&Rfc3339)
                 .unwrap_or_default(),
@@ -125,20 +85,21 @@ impl<'a> EvidenceView<'a> {
                 version,
             },
             environment,
-            tenant_id: fields.tenant_id,
-            subject: fields.subject,
-            actor: fields
+            tenant_id: &entry.tenant_id,
+            subject: entry.subject.as_deref(),
+            actor: entry
                 .assistant
+                .as_deref()
                 .map(|sub| Actor { sub, iss: None }),
-            request_id: fields.request_id,
-            run_id: fields.run_id,
-            job_id: detail_str(fields.detail, "job_id"),
-            trace_id: fields.trace_id,
-            span_id: fields.span_id,
+            request_id: entry.request_id.as_deref(),
+            run_id: entry.run_id.as_deref(),
+            job_id: detail_str(&entry.detail, "job_id"),
+            trace_id: entry.trace_id.as_deref(),
+            span_id: entry.span_id.as_deref(),
             event_type: GATEWAY_EVENT_TYPE,
-            decision: fields.decision,
-            rule: fields.sequence_rule,
-            detail: without_promoted_fields(fields.detail),
+            decision: &entry.decision,
+            rule: entry.sequence_rule.as_deref(),
+            detail: without_promoted_fields(&entry.detail),
         }
     }
 }
