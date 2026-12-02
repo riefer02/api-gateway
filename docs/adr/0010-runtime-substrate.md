@@ -70,9 +70,9 @@ before.
 
 - `JobStore` has a Postgres implementation and an in-memory implementation;
   API and worker tests use the in-memory one. Production does not.
-- `TokenValidator` has a `DenyAll` production placeholder that returns `503`
-  and a `StaticValidator` for tests. The runtime refuses requests until JWKS
-  validation lands; it never trusts a forwarded header.
+- `TokenValidator` has a `JwtValidator` (cached JWKS, issuer/audience/exp/nbf,
+  clock-skew leeway, configurable claim mapping) and a `StaticValidator` for
+  tests. It never trusts a forwarded header.
 - `Connector` has an `UnconfiguredConnector` that fails loudly and an
   `EchoConnector` for tests. A connector that silently "succeeds" is worse than
   a red job.
@@ -95,9 +95,9 @@ payload. The wire contract is
   migrations to the gateway database.
 - The cross-service identity, event, metric, and lifecycle map is
   [telemetry.md](../telemetry.md).
-- Token validation is deliberately unfinished. A deployed runtime returns
-  `503` until JWKS validation is wired; that is the honest state, recorded here
-  rather than hidden behind a permissive validator.
+- JWKS validation is configuration: a missing issuer or JWKS URL is a startup
+  error, not a permissive fallback. The IdP must issue the configured tenant,
+  customer, and parent-request claims.
 
 ## Non-goals
 
@@ -114,6 +114,7 @@ payload. The wire contract is
 - The worker needs concurrency beyond one job per process, or timers and
   fan-out that a row state machine makes awkward; then introduce a workflow
   engine behind the same `JobStore`/worker seam.
-- JWKS validation lands; replace `DenyAll` and add revocation-at-step tests.
+- IdP revocation semantics need a step-boundary test; the validator checks the
+  token at admission, not every worker call.
 - The first write tool lands; add the approval table and payload-bound
   approval before the connector can write.

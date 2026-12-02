@@ -25,6 +25,13 @@ pub struct Config {
     pub bind: SocketAddr,
     pub database_url: DatabaseUrl,
     pub runtime_audience: String,
+    pub issuer: String,
+    pub jwks_url: String,
+    pub clock_skew: Duration,
+    pub jwks_ttl: Duration,
+    pub tenant_claim: String,
+    pub customer_claim: String,
+    pub parent_request_claim: String,
     pub environment: String,
     pub worker_id: String,
     /// How many jobs this process executes concurrently. One is a scalability
@@ -79,6 +86,26 @@ impl Config {
             .map_err(|_| ConfigError::Invalid("RUNTIME_BIND"))?;
 
         let runtime_audience = required(&get, "RUNTIME_AUDIENCE")?;
+        let issuer = required(&get, "RUNTIME_ISSUER")?;
+        let jwks_url = required(&get, "RUNTIME_JWKS_URL")?;
+        if !jwks_url.starts_with("https://") && !jwks_url.starts_with("http://") {
+            return Err(ConfigError::Invalid("RUNTIME_JWKS_URL"));
+        }
+
+        let clock_skew = Duration::from_secs(parse_or(&get, "RUNTIME_CLOCK_SKEW_SECS", 30_u64)?);
+        if clock_skew > Duration::from_secs(300) {
+            return Err(ConfigError::Invalid("RUNTIME_CLOCK_SKEW_SECS"));
+        }
+
+        let jwks_ttl = Duration::from_secs(parse_or(&get, "RUNTIME_JWKS_TTL_SECS", 300_u64)?);
+        if jwks_ttl.is_zero() {
+            return Err(ConfigError::Invalid("RUNTIME_JWKS_TTL_SECS"));
+        }
+
+        let tenant_claim = claim_name(&get, "RUNTIME_TENANT_CLAIM", "tenant")?;
+        let customer_claim = claim_name(&get, "RUNTIME_CUSTOMER_CLAIM", "customer_id")?;
+        let parent_request_claim =
+            claim_name(&get, "RUNTIME_PARENT_REQUEST_CLAIM", "parent_request_id")?;
 
         let environment = get("APP_ENV").unwrap_or_else(|| "development".to_owned());
         if environment.trim().is_empty() {
@@ -147,6 +174,13 @@ impl Config {
             bind,
             database_url: DatabaseUrl(database_url),
             runtime_audience,
+            issuer,
+            jwks_url,
+            clock_skew,
+            jwks_ttl,
+            tenant_claim,
+            customer_claim,
+            parent_request_claim,
             environment,
             worker_id,
             worker_concurrency,
@@ -185,6 +219,18 @@ where
             .parse()
             .map_err(|_| ConfigError::Invalid(key)),
     }
+}
+
+fn claim_name(
+    get: &impl Fn(&str) -> Option<String>,
+    key: &'static str,
+    default: &str,
+) -> Result<String, ConfigError> {
+    let value = get(key).unwrap_or_else(|| default.to_owned());
+    if value.trim().is_empty() {
+        return Err(ConfigError::Invalid(key));
+    }
+    Ok(value)
 }
 
 fn duration_ms(
@@ -231,6 +277,8 @@ mod tests {
                 "postgres://user:pass@localhost/runtime",
             ),
             ("RUNTIME_AUDIENCE", "runtime"),
+            ("RUNTIME_ISSUER", "https://issuer.test"),
+            ("RUNTIME_JWKS_URL", "https://issuer.test/jwks"),
         ]
     }
 
@@ -241,6 +289,13 @@ mod tests {
         assert_eq!(config.runtime_audience, "runtime");
         assert_eq!(config.environment, "development");
         assert_eq!(config.worker_idle, Duration::from_secs(1));
+        assert_eq!(config.issuer, "https://issuer.test");
+        assert_eq!(config.jwks_url, "https://issuer.test/jwks");
+        assert_eq!(config.clock_skew, Duration::from_secs(30));
+        assert_eq!(config.jwks_ttl, Duration::from_secs(300));
+        assert_eq!(config.tenant_claim, "tenant");
+        assert_eq!(config.customer_claim, "customer_id");
+        assert_eq!(config.parent_request_claim, "parent_request_id");
         assert_eq!(config.job_timeout, Duration::from_secs(300));
         assert_eq!(config.job_lease, Duration::from_secs(600));
         assert_eq!(config.worker_concurrency, 4);
@@ -350,6 +405,27 @@ mod tests {
             Config::from_source(source(&pairs)).unwrap_err(),
             ConfigError::Invalid("RUNTIME_WORKER_STALE_MS"),
             "the heartbeat threshold must exceed the job timeout"
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_JWKS_URL", "ftp://issuer.test/jwks"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_JWKS_URL")
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_CLOCK_SKEW_SECS", "301"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_CLOCK_SKEW_SECS")
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_TENANT_CLAIM", "  "));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_TENANT_CLAIM")
         );
     }
 

@@ -1,9 +1,13 @@
 //! Token validation is a trait, not an assumption. The runtime must validate
 //! the exchanged token itself and never trust a forwarded identity header.
 //!
-//! `DenyAll` is the production placeholder until JWKS validation lands: it
-//! rejects every request rather than pretending the caller is authenticated.
+//! `JwtValidator` is the production validator: JWKS signature, issuer,
+//! audience, expiry, `nbf`, leeway, and the configured claim mapping.
 //! `StaticValidator` exists for tests and local wiring only.
+
+mod jwks;
+
+pub use jwks::{HttpJwks, JwksProvider, JwtConfig, JwtValidator};
 
 use std::collections::HashMap;
 
@@ -35,17 +39,6 @@ pub enum AuthError {
 #[async_trait]
 pub trait TokenValidator: Send + Sync {
     async fn validate(&self, token: &str) -> Result<Claims, AuthError>;
-}
-
-/// The production placeholder. Refuses every token until JWKS validation is
-/// implemented; refusing is honest, accepting would not be.
-pub struct DenyAll;
-
-#[async_trait]
-impl TokenValidator for DenyAll {
-    async fn validate(&self, _token: &str) -> Result<Claims, AuthError> {
-        Err(AuthError::Unavailable)
-    }
 }
 
 /// A token-to-claims map for tests and local wiring. Never enable this in a
@@ -108,17 +101,6 @@ mod tests {
                 .await
                 .unwrap_err(),
             AuthError::Invalid
-        );
-    }
-
-    #[tokio::test]
-    async fn deny_all_reports_that_validation_is_not_configured() {
-        assert_eq!(
-            DenyAll
-                .validate("anything")
-                .await
-                .unwrap_err(),
-            AuthError::Unavailable
         );
     }
 }

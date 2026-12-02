@@ -16,7 +16,8 @@ src/
 ├── domain/     # pure: Job, JobState, the one transition table, NewJob
 ├── contract/   # wire DTOs, evidence envelope, schema conformance tests
 ├── store/      # JobStore port + Postgres and in-memory adapters
-├── auth.rs     # TokenValidator port + DenyAll/StaticValidator
+├── auth.rs     # TokenValidator port + JwtValidator/StaticValidator
+├── auth/jwks.rs # JWKS cache, signature/issuer/audience validation
 ├── engine.rs   # Connector port + Unconfigured/Echo adapters
 ├── evidence.rs # EvidenceSink port + tracing adapter
 ├── worker.rs   # claim, execute, transition, emit
@@ -48,7 +49,14 @@ this database.
 |---|---|---|
 | `RUNTIME_DATABASE_URL` | required | The runtime database; must be `postgres://` or `postgresql://`. There is no fallback to the gateway's `DATABASE_URL`. |
 | `RUNTIME_BIND` | `127.0.0.1:8081` | HTTP listener |
-| `RUNTIME_AUDIENCE` | required | Reserved for the JWKS validator |
+| `RUNTIME_AUDIENCE` | required | Audience the access token must carry |
+| `RUNTIME_ISSUER` | required | Expected `iss` |
+| `RUNTIME_JWKS_URL` | required | `https://` or `http://` JWKS endpoint |
+| `RUNTIME_CLOCK_SKEW_SECS` | `30` | Validation leeway; maximum 300 |
+| `RUNTIME_JWKS_TTL_SECS` | `300` | Cached key lifetime; unknown `kid` forces one refresh |
+| `RUNTIME_TENANT_CLAIM` | `tenant` | Claim mapped to the job tenant |
+| `RUNTIME_CUSTOMER_CLAIM` | `customer_id` | Claim mapped to the data partition |
+| `RUNTIME_PARENT_REQUEST_CLAIM` | `parent_request_id` | Claim mapped to the gateway request |
 | `RUNTIME_WORKER_ID` | `runtime-<pid>` | Lease owner shown in the database |
 | `RUNTIME_WORKER_CONCURRENCY` | `4` | Jobs executed concurrently per process |
 | `RUNTIME_DB_MAX_CONNECTIONS` | `10` | Pool size; must exceed the worker concurrency |
@@ -105,8 +113,6 @@ the database path against a separate `api_runtime` database.
 
 ## Deliberately stubbed
 
-- `auth::DenyAll` rejects every token until JWKS validation is configured. The
-  service returns `503`, not a fabricated identity.
 - `engine::UnconfiguredConnector` fails every job rather than pretending to
   execute one. The first real connector is the next slice.
 - Approvals and the egress proxy are not wired yet. Write tools do not ship

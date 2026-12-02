@@ -169,8 +169,9 @@ The wire contract is [`schemas/job-api.v1.yaml`](schemas/job-api.v1.yaml). The b
 the substrate, and the workspace split are
 [ADR 0008](docs/adr/0008-agent-runtime-boundary.md),
 [ADR 0010](docs/adr/0010-runtime-substrate.md), and
-[ADR 0011](docs/adr/0011-independent-cargo-workspaces.md). Token validation is
-deliberately `DenyAll` in the scaffold until JWKS validation lands.
+[ADR 0011](docs/adr/0011-independent-cargo-workspaces.md). The runtime validates
+access tokens against a cached JWKS; issuer, JWKS URL, audience, clock skew, and the
+tenant/customer/parent claim names are configuration.
 
 ## Routing model
 

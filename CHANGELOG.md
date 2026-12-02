@@ -12,6 +12,11 @@ versions follow [Semantic Versioning](https://semver.org).
   data layer enforces record authorization. `schemas/job-api.v1.yaml` is the
   language-neutral job API; it reuses the existing evidence envelope and
   `outcome` vocabulary. No service code changes.
+- **The runtime validates JWKS access tokens.** Signature, issuer, audience,
+  `exp`/`nbf`, clock-skew leeway, configurable tenant/customer/parent claim
+  mapping, and a cached JWKS with one refresh on an unknown `kid`. A missing
+  issuer or JWKS URL is a startup error.
+
 - **Runtime trace spans and worker supervision.** The worker creates a
   `runtime.job` span parented to the admission trace (exported over OTLP when
   configured), supervisors restart a worker that exits unexpectedly, and

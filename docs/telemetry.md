@@ -185,7 +185,8 @@ after retention starts a new job by design.
   example collector still needs a filelog receiver for evidence.
 - `runtime.job.progress` and `runtime.job.approved` are future events.
 - `expired` is reserved and not emitted.
-- Token validation is `DenyAll` until JWKS; the connector is unconfigured;
+- The runtime validates access tokens against a cached JWKS; issuer, audience,
+  leeway, and claim names are configuration. The connector is unconfigured;
   approvals and the egress proxy are not wired.
 - Contract tests assert required fields; they are not a full JSON Schema
   validator.

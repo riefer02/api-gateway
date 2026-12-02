@@ -42,10 +42,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let jobs: Arc<dyn store::JobStore> = Arc::new(store::postgres::PgJobStore::new(pool));
 
-    // Token validation is the next slice. Until then every authenticated route
-    // refuses the caller rather than trusting a header.
-    let tokens: Arc<dyn auth::TokenValidator> = Arc::new(auth::DenyAll);
-    tracing::warn!("token validation is not configured; authenticated routes return 503");
+    let jwks = Arc::new(
+        auth::HttpJwks::new(config.jwks_url.clone(), config.jwks_ttl)
+            .map_err(|error| format!("could not build the JWKS client: {error}"))?,
+    );
+    let tokens: Arc<dyn auth::TokenValidator> = Arc::new(auth::JwtValidator::new(
+        auth::JwtConfig {
+            issuer: config.issuer.clone(),
+            audience: config.runtime_audience.clone(),
+            leeway: config.clock_skew.as_secs(),
+            tenant_claim: config.tenant_claim.clone(),
+            customer_claim: config.customer_claim.clone(),
+            parent_request_claim: config.parent_request_claim.clone(),
+        },
+        jwks,
+    ));
+    tracing::info!(
+        issuer = %config.issuer,
+        audience = %config.runtime_audience,
+        "JWKS token validation configured"
+    );
 
     let engine = Arc::new(engine::Engine::new(Arc::new(engine::UnconfiguredConnector)));
     let evidence: Arc<dyn evidence::EvidenceSink> = Arc::new(evidence::TracingEvidenceSink);

@@ -1,0 +1,455 @@
+//! JWKS-backed access-token validation.
+//!
+//! The runtime validates the exchanged token itself: signature against the
+//! IdP's JWKS, issuer, audience, `exp`, `nbf`, a clock-skew leeway, and the
+//! configured claim mapping. It never trusts a forwarded identity header.
+
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use async_trait::async_trait;
+use jsonwebtoken::{
+    Algorithm, DecodingKey, Validation, decode, decode_header,
+    errors::ErrorKind,
+    jwk::{Jwk, JwkSet},
+};
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::sync::Mutex;
+
+use super::{AuthError, Claims, TokenValidator};
+use crate::domain::Actor;
+
+const MAX_JWKS_BYTES: usize = 1024 * 1024;
+const MAX_SUBJECT_LEN: usize = 512;
+const MAX_TENANT_LEN: usize = 128;
+const MAX_CUSTOMER_LEN: usize = 128;
+const MAX_REQUEST_LEN: usize = 128;
+
+#[async_trait]
+pub trait JwksProvider: Send + Sync {
+    /// The current key set. `refresh` forces a fetch; callers use it once after
+    /// an unknown `kid` before rejecting the token.
+    async fn keys(&self, refresh: bool) -> Result<JwkSet, AuthError>;
+}
+
+pub struct HttpJwks {
+    url: String,
+    client: reqwest::Client,
+    ttl: Duration,
+    cache: Mutex<Option<(JwkSet, Instant)>>,
+}
+
+impl HttpJwks {
+    pub fn new(url: String, ttl: Duration) -> Result<Self, reqwest::Error> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+
+        Ok(Self {
+            url,
+            client,
+            ttl,
+            cache: Mutex::new(None),
+        })
+    }
+}
+
+#[async_trait]
+impl JwksProvider for HttpJwks {
+    async fn keys(&self, refresh: bool) -> Result<JwkSet, AuthError> {
+        if !refresh {
+            let cache = self.cache.lock().await;
+            if let Some((set, fetched)) = cache.as_ref()
+                && fetched.elapsed() < self.ttl
+            {
+                return Ok(set.clone());
+            }
+        }
+
+        let response = self
+            .client
+            .get(&self.url)
+            .send()
+            .await
+            .map_err(|_| AuthError::Unavailable)?;
+        if !response.status().is_success() {
+            return Err(AuthError::Unavailable);
+        }
+
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| AuthError::Unavailable)?;
+        if bytes.len() > MAX_JWKS_BYTES {
+            return Err(AuthError::Unavailable);
+        }
+
+        let set: JwkSet = serde_json::from_slice(&bytes).map_err(|_| AuthError::Unavailable)?;
+        *self.cache.lock().await = Some((set.clone(), Instant::now()));
+
+        Ok(set)
+    }
+}
+
+pub struct JwtConfig {
+    pub issuer: String,
+    pub audience: String,
+    pub leeway: u64,
+    pub tenant_claim: String,
+    pub customer_claim: String,
+    pub parent_request_claim: String,
+}
+
+pub struct JwtValidator {
+    config: JwtConfig,
+    jwks: Arc<dyn JwksProvider>,
+}
+
+impl JwtValidator {
+    pub fn new(config: JwtConfig, jwks: Arc<dyn JwksProvider>) -> Self {
+        Self { config, jwks }
+    }
+
+    fn map(&self, raw: RawClaims) -> Result<Claims, AuthError> {
+        let tenant_id = raw
+            .extra
+            .get(&self.config.tenant_claim)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .ok_or(AuthError::Invalid)?;
+        let customer_id = raw
+            .extra
+            .get(&self.config.customer_claim)
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let parent_request_id = raw
+            .extra
+            .get(&self.config.parent_request_claim)
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        let within_bounds = !raw.sub.is_empty()
+            && raw.sub.len() <= MAX_SUBJECT_LEN
+            && tenant_id.len() <= MAX_TENANT_LEN
+            && customer_id
+                .as_ref()
+                .is_none_or(|value| value.len() <= MAX_CUSTOMER_LEN)
+            && parent_request_id
+                .as_ref()
+                .is_none_or(|value| value.len() <= MAX_REQUEST_LEN);
+        if !within_bounds {
+            return Err(AuthError::Invalid);
+        }
+
+        Ok(Claims {
+            subject: raw.sub,
+            tenant_id,
+            customer_id,
+            parent_request_id,
+            actor: raw.act,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct RawClaims {
+    sub: String,
+    #[serde(default)]
+    act: Option<Actor>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
+}
+
+#[async_trait]
+impl TokenValidator for JwtValidator {
+    async fn validate(&self, token: &str) -> Result<Claims, AuthError> {
+        let header = decode_header(token).map_err(|_| AuthError::Invalid)?;
+        if !matches!(
+            header.alg,
+            Algorithm::RS256
+                | Algorithm::RS384
+                | Algorithm::RS512
+                | Algorithm::ES256
+                | Algorithm::ES384
+        ) {
+            return Err(AuthError::Invalid);
+        }
+
+        let mut set = self.jwks.keys(false).await?;
+        let mut key = find_key(&set, header.kid.as_deref()).cloned();
+        if key.is_none() {
+            set = self.jwks.keys(true).await?;
+            key = find_key(&set, header.kid.as_deref()).cloned();
+        }
+        let jwk = key.ok_or(AuthError::Invalid)?;
+
+        if let Some(key_algorithm) = jwk.common.key_algorithm
+            && !key_algorithm_matches(key_algorithm, header.alg)
+        {
+            return Err(AuthError::Invalid);
+        }
+
+        let key = DecodingKey::from_jwk(&jwk).map_err(|_| AuthError::Invalid)?;
+        let mut validation = Validation::new(header.alg);
+        validation.set_issuer(&[&self.config.issuer]);
+        validation.set_audience(&[&self.config.audience]);
+        validation.leeway = self.config.leeway;
+        validation.validate_nbf = true;
+        validation.required_spec_claims = HashSet::from([
+            "exp".to_owned(),
+            "iss".to_owned(),
+            "aud".to_owned(),
+            "sub".to_owned(),
+        ]);
+
+        let data = decode::<RawClaims>(token, &key, &validation).map_err(|error| {
+            if !matches!(
+                error.kind(),
+                ErrorKind::InvalidSignature | ErrorKind::ExpiredSignature
+            ) {
+                tracing::debug!(kind = ?error.kind(), "runtime token rejected");
+            }
+            AuthError::Invalid
+        })?;
+
+        self.map(data.claims)
+    }
+}
+
+fn find_key<'a>(set: &'a JwkSet, kid: Option<&str>) -> Option<&'a Jwk> {
+    match kid {
+        Some(kid) => set
+            .keys
+            .iter()
+            .find(|key| key.common.key_id.as_deref() == Some(kid)),
+        None if set.keys.len() == 1 => set.keys.first(),
+        None => None,
+    }
+}
+
+fn key_algorithm_matches(key: jsonwebtoken::jwk::KeyAlgorithm, header: Algorithm) -> bool {
+    use jsonwebtoken::jwk::KeyAlgorithm;
+
+    matches!(
+        (key, header),
+        (KeyAlgorithm::RS256, Algorithm::RS256)
+            | (KeyAlgorithm::RS384, Algorithm::RS384)
+            | (KeyAlgorithm::RS512, Algorithm::RS512)
+            | (KeyAlgorithm::ES256, Algorithm::ES256)
+            | (KeyAlgorithm::ES384, Algorithm::ES384)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use jsonwebtoken::{EncodingKey, Header, encode};
+    use serde_json::json;
+    use time::OffsetDateTime;
+
+    use super::*;
+
+    const ISSUER: &str = "https://issuer.test";
+    const AUDIENCE: &str = "runtime";
+
+    const TEST_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCmqeyy1U6aPHgP
+mK/K4tu6w++auknAy+AvgvWXYFIU+8PJPoxANGhVIU0NJ//vFWHpqfgCdrCRzhul
+bkrUvfLbeapby13RDGBkqqlew3TTD0POB6ju4SuyEoMLr378816BGThKCLrurX9s
+oobo/meB2Z7Yv4hKFTLXodsyJ86MiEQZOgZC8OhRrWTKlpeMpeOMhwOAXxIsg5nA
+dEojcEsfRmSTnxnq4k6D2UMtYKiksmakr3iXdISV9QOGTIEftopQIwsSkCMFhiP/
+oG+PzUNelpiSVSQRVDKIED6Ls75mNCskK6QC7MtDG0FpvioLEvUQGsogqC17fY4x
+gY5X9v+lAgMBAAECggEAEYdgC+5lDidw+zb0ZPLXkxJGMkWzOcdXmgz8i+zHWp9L
+gsWE1ms3U/N6LqQ321X/jntgHdDiQPDmtc9eqHcdQq8jrJ7m4Z9FyMtYSqK6Yp5s
+ORBTg2MEXP4XG/9bwaVObxE6Jd3lh0fmgIRW4HeCvG9T285yj6l2HPl62+YVknBw
+0dWYQ9m5WfI/aSVXQUNCZ4eSV8rFdFD3JfZhO4zYU6I9CNOG2g/2WRI/1TLXepl2
+tKqAoo/UaJZyRH+/mIi/+bAfg18L9xssIZrclk4iW49U/GQQrXGrrzbGJBbW80tX
+IhJQW0pmn/D+p5w7AL2DHBnNFROinhCQJ+2GOe2sewKBgQDm91dGRGzQgddi9CMj
++POG+OS2pYoFDQ1yO1KWYmN5yYypfBr0c2TCfKbqDRzCemDBieYTdISjqXhmHZI1
+bMeQU3qrjkphfhQivZ7yVPOnUvmC1rXHnYTTnFcJZsxEbJzJEyaeqCz7e+2im8y/
+rYcokWiOBB3uD/lpB4qD/eJ2fwKBgQC4ul+cbbBZqTZ9aab+PddBCGcyVFs5Cz3l
+DfEr5gOOTEPHvehM2bbQZTzf7X0Di5Wn0suf6hOzhe4Tq9B7vDr9SdyqPIcyUufY
++0dymgTyJ0thnsmeJYSwlv1zmzuot4bqBunOXvlCDSbZ4MI7J8RLWtdBsXakmb4c
+0F7Q+n3f2wKBgC8de6843B24rvBfrx9ydHMvKLDdmgcnv3tzAIju7y3z4H7ecz00
+oPRPq1kJbbl6b2xrrgR/+2LLemUSWTYOx7L4ZIjEkQXMS10+40K5865Jbd6z4Acl
+aegk91hSoQ7APUeDYZhx5CM1B6fpMl5TjsPGzdZSnqxmk9FKGYaNbvoPAoGAXztl
+swUxVufPOZRQDN3grJwiZ2XpqVzMSduIK3Nm/eL/Rmf27DeI8aJfYanTOxKo0l3v
+r79C7NfsxqNa1Y9SceW0JucRY7Yt5ESWrtQMHLJ5QBhWJHt/DnKoswKiHPaQTPHH
+cyavJYgWMViXiVuU7KwmMK3GVlEUG1Kort+UKOUCgYBCu6Qn1z00i49TpE7TIn7m
+ercd4hPv3SmnBFyYV4oZRj7+BHGzfT7lkXcJTYQ0IMYTaJx6GfkORE9eawjkP3z3
+ey3KM2ka3++m2mN1U9N1N5Fvhvp3m4rvGashBEc/jIgiXG/XY3z9X+67UhLx6pHO
+IBtZQ7lereVwJCPn4Be5FQ==
+-----END PRIVATE KEY-----"#;
+
+    const TEST_N: &str = "pqnsstVOmjx4D5ivyuLbusPvmrpJwMvgL4L1l2BSFPvDyT6MQDRoVSFNDSf_7xVh6an4Anawkc4bpW5K1L3y23mqW8td0QxgZKqpXsN00w9Dzgeo7uErshKDC69-_PNegRk4Sgi67q1_bKKG6P5ngdme2L-IShUy16HbMifOjIhEGToGQvDoUa1kypaXjKXjjIcDgF8SLIOZwHRKI3BLH0Zkk58Z6uJOg9lDLWCopLJmpK94l3SElfUDhkyBH7aKUCMLEpAjBYYj_6Bvj81DXpaYklUkEVQyiBA-i7O-ZjQrJCukAuzLQxtBab4qCxL1EBrKIKgte32OMYGOV_b_pQ";
+
+    struct StaticJwks(JwkSet);
+
+    #[async_trait]
+    impl JwksProvider for StaticJwks {
+        async fn keys(&self, _refresh: bool) -> Result<JwkSet, AuthError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn jwks() -> JwkSet {
+        JwkSet {
+            keys: vec![jwk("test-key")],
+        }
+    }
+
+    fn jwk(kid: &str) -> Jwk {
+        serde_json::from_value(json!({
+            "kty": "RSA",
+            "kid": kid,
+            "alg": "RS256",
+            "use": "sig",
+            "n": TEST_N,
+            "e": "AQAB",
+        }))
+        .expect("test jwk")
+    }
+
+    fn encoding() -> EncodingKey {
+        EncodingKey::from_rsa_pem(TEST_KEY.as_bytes()).expect("test key")
+    }
+
+    fn config() -> JwtConfig {
+        JwtConfig {
+            issuer: ISSUER.to_owned(),
+            audience: AUDIENCE.to_owned(),
+            leeway: 30,
+            tenant_claim: "tenant".to_owned(),
+            customer_claim: "customer_id".to_owned(),
+            parent_request_claim: "parent_request_id".to_owned(),
+        }
+    }
+
+    fn validator() -> JwtValidator {
+        JwtValidator::new(config(), Arc::new(StaticJwks(jwks())))
+    }
+
+    fn claims() -> serde_json::Value {
+        json!({
+            "sub": "user-1",
+            "iss": ISSUER,
+            "aud": AUDIENCE,
+            "exp": OffsetDateTime::now_utc().unix_timestamp() + 300,
+            "tenant": "acme",
+            "customer_id": "customer-1",
+            "parent_request_id": "req-1",
+            "act": {"sub": "runtime"},
+        })
+    }
+
+    fn token(claims: &serde_json::Value) -> String {
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("test-key".to_owned());
+        encode(&header, claims, &encoding()).expect("token")
+    }
+
+    #[tokio::test]
+    async fn a_valid_token_maps_the_configured_claims() {
+        let claims = validator()
+            .validate(&token(&claims()))
+            .await
+            .expect("valid");
+
+        assert_eq!(claims.subject, "user-1");
+        assert_eq!(claims.tenant_id, "acme");
+        assert_eq!(claims.customer_id.as_deref(), Some("customer-1"));
+        assert_eq!(claims.parent_request_id.as_deref(), Some("req-1"));
+        assert_eq!(
+            claims
+                .actor
+                .as_ref()
+                .map(|actor| actor.sub.as_str()),
+            Some("runtime")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_token_beyond_the_leeway_is_rejected() {
+        let mut claims = claims();
+        claims["exp"] = json!(OffsetDateTime::now_utc().unix_timestamp() - 60);
+
+        assert_eq!(
+            validator()
+                .validate(&token(&claims))
+                .await
+                .unwrap_err(),
+            AuthError::Invalid
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_for_another_audience_is_rejected() {
+        let mut claims = claims();
+        claims["aud"] = json!("other");
+
+        assert_eq!(
+            validator()
+                .validate(&token(&claims))
+                .await
+                .unwrap_err(),
+            AuthError::Invalid
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_tenant_claim_is_rejected() {
+        let mut claims = claims();
+        claims
+            .as_object_mut()
+            .expect("object")
+            .remove("tenant");
+
+        assert_eq!(
+            validator()
+                .validate(&token(&claims))
+                .await
+                .unwrap_err(),
+            AuthError::Invalid
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_kid_is_rejected_after_a_refresh() {
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("missing".to_owned());
+        let token = encode(&header, &claims(), &encoding()).expect("token");
+
+        assert_eq!(
+            validator()
+                .validate(&token)
+                .await
+                .unwrap_err(),
+            AuthError::Invalid
+        );
+    }
+
+    #[tokio::test]
+    async fn the_tenant_claim_is_configurable() {
+        let mut config = config();
+        config.tenant_claim = "org".to_owned();
+        let validator = JwtValidator::new(config, Arc::new(StaticJwks(jwks())));
+
+        let mut claims = claims();
+        claims
+            .as_object_mut()
+            .expect("object")
+            .remove("tenant");
+        claims["org"] = json!("acme");
+
+        let mapped = validator
+            .validate(&token(&claims))
+            .await
+            .expect("valid");
+        assert_eq!(mapped.tenant_id, "acme");
+    }
+}
