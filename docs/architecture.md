@@ -178,8 +178,8 @@ here.
   when its configuration is unchanged, so a route edit does not drain every pool.
 - **Control-plane strings are bounded before compilation.** Ids are at most 128 bytes,
   path/rewrite prefixes 2048, upstream base URLs 2048, exchange scopes 1024, methods
-  16 × 32 bytes, route scopes 256 × 128 bytes, and API-key scope values 128 bytes with
-  the service capping their count at 256. The admin write path and the compiler apply
+  16 × 32 bytes, route scopes 256 × 128 bytes, route tool policy 1 MiB, and API-key
+  scope values 128 bytes with the service capping their count at 256. The admin write path and the compiler apply
   the same checks; the database carries matching `NOT VALID` constraints so a SQL
   writer cannot introduce a row the next reload would try to copy unbounded.
 - **Data-plane audit is recorded when the response body completes.** A stream that fails
