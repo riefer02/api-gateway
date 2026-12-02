@@ -93,6 +93,8 @@ payload. The wire contract is
 - The runtime tests do not need the gateway's database. The Postgres store test
   is gated on `RUNTIME_DATABASE_URL`, so the gateway gate never applies runtime
   migrations to the gateway database.
+- The cross-service identity, event, metric, and lifecycle map is
+  [telemetry.md](../telemetry.md).
 - Token validation is deliberately unfinished. A deployed runtime returns
   `503` until JWKS validation is wired; that is the honest state, recorded here
   rather than hidden behind a permissive validator.

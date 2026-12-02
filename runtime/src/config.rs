@@ -43,6 +43,8 @@ pub struct Config {
     pub job_retention: Duration,
     /// Admission request body ceiling. Job input is caller-controlled.
     pub max_body_bytes: usize,
+    /// How long the process waits for in-flight work after a shutdown signal.
+    pub shutdown_drain: Duration,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -168,6 +170,17 @@ impl Config {
             return Err(ConfigError::Invalid("RUNTIME_MAX_BODY_BYTES"));
         }
 
+        let shutdown_drain = match get("RUNTIME_SHUTDOWN_DRAIN_MS") {
+            None => Duration::from_secs(25),
+            Some(raw) => Duration::from_millis(
+                raw.parse()
+                    .map_err(|_| ConfigError::Invalid("RUNTIME_SHUTDOWN_DRAIN_MS"))?,
+            ),
+        };
+        if shutdown_drain.is_zero() {
+            return Err(ConfigError::Invalid("RUNTIME_SHUTDOWN_DRAIN_MS"));
+        }
+
         Ok(Self {
             bind,
             database_url: DatabaseUrl(database_url),
@@ -182,6 +195,7 @@ impl Config {
             max_attempts,
             job_retention,
             max_body_bytes,
+            shutdown_drain,
         })
     }
 }
@@ -240,6 +254,7 @@ mod tests {
         assert_eq!(config.max_attempts, 3);
         assert_eq!(config.job_retention, Duration::from_secs(30 * 86_400));
         assert_eq!(config.max_body_bytes, 1_048_576);
+        assert_eq!(config.shutdown_drain, Duration::from_secs(25));
         assert!(!config.worker_id.is_empty());
     }
 
@@ -324,6 +339,13 @@ mod tests {
         assert_eq!(
             Config::from_source(source(&pairs)).unwrap_err(),
             ConfigError::Invalid("RUNTIME_MAX_BODY_BYTES")
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_SHUTDOWN_DRAIN_MS", "0"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_SHUTDOWN_DRAIN_MS")
         );
     }
 

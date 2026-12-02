@@ -62,30 +62,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_attempts: config.max_attempts,
     };
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut workers = Vec::new();
+
     for index in 0..config.worker_concurrency {
         let mut worker_config = base_worker.clone();
         worker_config.id = format!("{}-{index}", config.worker_id);
-        tokio::spawn(worker::run_forever(
+        workers.push(tokio::spawn(worker::run_forever(
             Arc::clone(&jobs),
             Arc::clone(&engine),
             Arc::clone(&evidence),
             Arc::new(worker_config),
             config.worker_idle,
-        ));
+            shutdown_rx.clone(),
+        )));
     }
 
-    tokio::spawn(worker::run_lease_sweep(
+    let sweep = tokio::spawn(worker::run_lease_sweep(
         Arc::clone(&jobs),
         std::time::Duration::from_secs(30),
+        shutdown_rx.clone(),
     ));
 
-    if !config.job_retention.is_zero() {
-        tokio::spawn(worker::run_retention(
+    let retention = if config.job_retention.is_zero() {
+        None
+    } else {
+        Some(tokio::spawn(worker::run_retention(
             Arc::clone(&jobs),
             config.job_retention,
             std::time::Duration::from_secs(6 * 60 * 60),
-        ));
-    }
+            shutdown_rx,
+        )))
+    };
+
+    let metrics = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .install_recorder()
+        .map_err(|error| format!("could not install metrics: {error}"))?;
 
     let app = api::router(api::AppState {
         store: jobs,
@@ -93,20 +105,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         evidence: Arc::clone(&evidence),
         environment: config.environment.clone(),
         max_body_bytes: config.max_body_bytes,
+        metrics,
     });
 
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     tracing::info!(bind = %config.bind, "runtime listening");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
+        .with_graceful_shutdown(shutdown_signal(shutdown_tx.clone()))
         .await?;
+
+    // Stop claiming new work and let in-flight jobs finish within the budget.
+    // A job that outlives the budget is recovered by its lease.
+    let _ = shutdown_tx.send(true);
+    let drain = tokio::time::timeout(config.shutdown_drain, async {
+        for handle in workers {
+            let _ = handle.await;
+        }
+        let _ = sweep.await;
+        if let Some(handle) = retention {
+            let _ = handle.await;
+        }
+    })
+    .await;
+
+    if drain.is_err() {
+        tracing::warn!(
+            "runtime drain timed out after {} ms; in-flight leases will recover",
+            config.shutdown_drain.as_millis()
+        );
+    }
 
     Ok(())
 }
 
-async fn shutdown() {
+async fn shutdown_signal(shutdown: tokio::sync::watch::Sender<bool>) {
     if let Err(error) = tokio::signal::ctrl_c().await {
         tracing::warn!(%error, "could not install the shutdown signal");
     }
+    let _ = shutdown.send(true);
 }

@@ -33,6 +33,10 @@ deny:
 architecture:
     ./scripts/check-architecture.sh
 
+# Join the gateway/runtime evidence example
+evidence-demo:
+    ./scripts/evidence-demo.sh
+
 # Gateway gate; the runtime has its own gate below.
 check: fmt-check architecture clippy test-db deny
     @echo "gateway checks passed"

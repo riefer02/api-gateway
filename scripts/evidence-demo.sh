@@ -16,12 +16,11 @@ path = Path("schemas/evidence-event.v1.example.jsonl")
 events = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 for event in events:
-    detail = event.get("detail", {})
     extra = []
-    if "parent_request_id" in detail:
-        extra.append(f"parent_request={detail['parent_request_id']}")
-    if "parent_trace_id" in detail:
-        extra.append(f"parent_trace={detail['parent_trace_id']}")
+    if event.get("request_id"):
+        extra.append(f"request={event['request_id']}")
+    if event.get("trace_id"):
+        extra.append(f"trace={event['trace_id']}")
     if event.get("job_id"):
         extra.append(f"job={event['job_id']}")
     if event.get("run_id"):
@@ -33,11 +32,13 @@ for event in events:
 
 admission = next(event for event in events if event["event_type"] == "gateway.admission")
 accepted = next(event for event in events if event["event_type"] == "runtime.job.accepted")
-terminal = next(event for event in events if event["event_type"] == "runtime.job.terminal")
+terminal = next(event for event in events if event["event_type"] == "runtime.job.succeeded")
 
 assert admission["event_id"] and admission["request_id"]
-assert accepted["detail"]["parent_request_id"] == admission["request_id"]
-assert accepted["detail"]["parent_trace_id"] == admission["trace_id"]
+assert accepted["request_id"] == admission["request_id"]
+assert accepted["trace_id"] == admission["trace_id"]
+assert accepted["job_id"] == terminal["job_id"]
+assert terminal["outcome"] == "succeeded"
 assert accepted["job_id"] == terminal["job_id"]
 assert terminal["outcome"] == "succeeded"
 

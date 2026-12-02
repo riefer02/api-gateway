@@ -5,7 +5,10 @@
 # through `tail_sampling`, and do not point it at a debug-only exporter in
 # production. The gateway's `admin audit data --format evidence` command is the
 # reference exporter for its rows; a runtime emits its own evidence events in
-# the same envelope (see docs/observability-evidence.md).
+# the same envelope (see docs/observability-evidence.md). The runtime currently
+# writes evidence as JSON lines on stdout, not OTLP: ship that stream with the
+# platform log pipeline (or add a filelog receiver). Its traces continue the
+# gateway trace; it does not export its own spans yet.
 #
 # Services export OTLP to this collector; the gateway's
 # OTEL_EXPORTER_OTLP_ENDPOINT should point at the gRPC or HTTP receiver below.

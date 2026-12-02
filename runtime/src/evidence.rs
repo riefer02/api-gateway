@@ -20,7 +20,10 @@ impl EvidenceSink for TracingEvidenceSink {
     fn emit(&self, event: &JobEvidence) {
         match serde_json::to_string(event) {
             Ok(line) => tracing::info!(target: "runtime.evidence", evidence = %line),
-            Err(error) => tracing::warn!(%error, "could not serialize evidence"),
+            Err(error) => {
+                metrics::counter!(crate::metric_names::EVIDENCE_EMIT_FAILURES_TOTAL).increment(1);
+                tracing::warn!(%error, "could not serialize evidence");
+            }
         }
     }
 }

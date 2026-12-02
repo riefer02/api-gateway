@@ -316,21 +316,21 @@ mod tests {
             .expect("accepted event");
         let terminal = events
             .iter()
-            .find(|event| event["event_type"] == "runtime.job.terminal")
+            .find(|event| event["event_type"] == "runtime.job.succeeded")
             .expect("terminal event");
 
         assert_eq!(gateway["event_id"], "data-audit-1");
         assert_eq!(gateway["request_id"], "req-demo-1");
         assert_eq!(
-            accepted["detail"]["parent_request_id"], gateway["request_id"],
+            accepted["request_id"], gateway["request_id"],
             "the runtime records the gateway request as its parent"
         );
         assert_eq!(
-            accepted["detail"]["parent_trace_id"], gateway["trace_id"],
-            "the runtime links the new job trace to the admission trace"
+            accepted["trace_id"], gateway["trace_id"],
+            "the runtime continues the admission trace"
         );
+        assert_eq!(accepted["span_id"], gateway["span_id"]);
         assert_eq!(accepted["job_id"], terminal["job_id"]);
-        assert_eq!(accepted["run_id"], terminal["run_id"]);
         assert_eq!(terminal["outcome"], "succeeded");
     }
 }

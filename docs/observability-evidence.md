@@ -96,21 +96,20 @@ schema version.
   "schema_version": 1,
   "event_id": "01J...",
   "occurred_at": "2026-12-01T15:04:05.123456Z",
-  "service": {"name": "agent-runtime", "version": "1.4.2", "instance": "pod-7"},
+  "service": {"name": "api-runtime", "version": "0.1.0"},
   "environment": "production",
   "tenant_id": "tenant-a",
   "subject": "user-123",
-  "actor": {"sub": "agent-runtime", "iss": "https://idp.example"},
+  "actor": {"sub": "api-runtime", "iss": "https://idp.example"},
   "request_id": "req-...",
-  "run_id": "run-...",
   "job_id": "job-...",
   "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
   "span_id": "00f067aa0ba902b7",
   "event_type": "runtime.job.accepted",
-  "decision": "allow",
+  "decision": null,
   "rule": null,
   "outcome": "accepted",
-  "detail": {}
+  "detail": {"customer_id": "customer-a"}
 }
 ```
 
@@ -229,9 +228,12 @@ The gateway is the reference producer for `gateway.admission`:
   stamps `environment`/`service_version`/`schema_version` into `detail` at the sink. The
   envelope exposes all of them at the top level.
 
-The runtime is a separate producer. Its job record persists `parent_request_id`,
-`parent_trace_id`, `parent_span_id`, and `job_id`; its evidence uses the same schema and
-`runtime.*` event types. The gateway does not need to parse those events.
+The runtime is a separate producer (service name `api-runtime`). Its job record
+persists `parent_request_id`, `parent_trace_id`, `parent_span_id`, and `job_id`; its
+evidence uses the same schema and `runtime.*` event types. It currently emits those
+events as JSON lines on stdout, not OTLP, and continues the admission trace rather than
+exporting its own spans. The gateway does not need to parse those events. The full
+identity/event/metric/lifecycle map is [telemetry.md](telemetry.md).
 
 Try the contract locally:
 

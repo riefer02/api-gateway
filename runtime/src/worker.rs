@@ -10,6 +10,7 @@ use crate::{
     domain::{Job, JobError, JobState, Transition},
     engine::Engine,
     evidence::EvidenceSink,
+    metric_names,
     store::{Claim, JobStore, StoreError},
 };
 
@@ -45,6 +46,8 @@ pub async fn process_one(
         worker_id: config.id.clone(),
         lease_id: job.lease_id,
     };
+    let started = std::time::Instant::now();
+    metrics::counter!(metric_names::JOBS_CLAIMED_TOTAL).increment(1);
 
     if job.attempts > config.max_attempts {
         finish(
@@ -69,6 +72,8 @@ pub async fn process_one(
         )
         .await?;
 
+        metrics::histogram!(metric_names::JOB_DURATION_SECONDS)
+            .record(started.elapsed().as_secs_f64());
         return Ok(true);
     }
 
@@ -166,6 +171,7 @@ pub async fn process_one(
         }
     }
 
+    metrics::histogram!(metric_names::JOB_DURATION_SECONDS).record(started.elapsed().as_secs_f64());
     Ok(true)
 }
 
@@ -178,9 +184,19 @@ async fn finish(
     transition: Transition,
     outcome: &str,
 ) -> Result<(), StoreError> {
+    let failure_code = transition
+        .error
+        .as_ref()
+        .map(|error| error.code.clone());
     let finished = store
         .transition_claimed(&job.tenant_id, job.id, clip_transition(transition), claim)
         .await?;
+
+    if let Some(code) = failure_code {
+        metrics::counter!(metric_names::JOBS_FAILED_TOTAL, "code" => code).increment(1);
+    } else if outcome == "succeeded" {
+        metrics::counter!(metric_names::JOBS_SUCCEEDED_TOTAL).increment(1);
+    }
 
     evidence.emit(&JobEvidence::for_job(
         &format!("runtime.job.{outcome}"),
@@ -220,7 +236,12 @@ fn idle_sleep(idle: Duration) -> Duration {
 
 /// Deletes terminal jobs on a timer. `retention` is the age of the oldest job
 /// that survives; `0` disables pruning.
-pub async fn run_retention(store: Arc<dyn JobStore>, retention: Duration, interval: Duration) {
+pub async fn run_retention(
+    store: Arc<dyn JobStore>,
+    retention: Duration,
+    interval: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     if retention.is_zero() {
         return;
     }
@@ -229,7 +250,13 @@ pub async fn run_retention(store: Arc<dyn JobStore>, retention: Duration, interv
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        ticker.tick().await;
+        if *shutdown.borrow() {
+            return;
+        }
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = ticker.tick() => {}
+        }
 
         let seconds = i64::try_from(
             retention
@@ -241,7 +268,10 @@ pub async fn run_retention(store: Arc<dyn JobStore>, retention: Duration, interv
 
         match store.prune_terminal(cutoff).await {
             Ok(0) => {}
-            Ok(removed) => tracing::info!(removed, "pruned terminal jobs"),
+            Ok(removed) => {
+                metrics::counter!(metric_names::JOBS_PRUNED_TOTAL).increment(removed);
+                tracing::info!(removed, "pruned terminal jobs");
+            }
             Err(error) => tracing::warn!(%error, "job retention failed"),
         }
     }
@@ -249,19 +279,32 @@ pub async fn run_retention(store: Arc<dyn JobStore>, retention: Duration, interv
 
 /// Returns abandoned leases to the queue on a timer, independent of whether
 /// this process ever sees an empty queue.
-pub async fn run_lease_sweep(store: Arc<dyn JobStore>, interval: Duration) {
+pub async fn run_lease_sweep(
+    store: Arc<dyn JobStore>,
+    interval: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        ticker.tick().await;
+        if *shutdown.borrow() {
+            return;
+        }
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = ticker.tick() => {}
+        }
 
         match store
             .requeue_expired(time::OffsetDateTime::now_utc())
             .await
         {
             Ok(0) => {}
-            Ok(requeued) => tracing::warn!(requeued, "requeued jobs with expired leases"),
+            Ok(requeued) => {
+                metrics::counter!(metric_names::LEASES_REQUEUED_TOTAL).increment(requeued);
+                tracing::warn!(requeued, "requeued jobs with expired leases");
+            }
             Err(error) => tracing::warn!(%error, "lease sweep failed"),
         }
     }
@@ -275,8 +318,13 @@ pub async fn run_forever(
     evidence: Arc<dyn EvidenceSink>,
     config: Arc<WorkerConfig>,
     idle: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     loop {
+        if *shutdown.borrow() {
+            return;
+        }
+
         match process_one(
             store.as_ref(),
             engine.as_ref(),
@@ -286,10 +334,18 @@ pub async fn run_forever(
         .await
         {
             Ok(true) => {}
-            Ok(false) => tokio::time::sleep(idle_sleep(idle)).await,
+            Ok(false) => {
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(idle_sleep(idle)) => {}
+                }
+            }
             Err(error) => {
                 tracing::warn!(%error, "worker iteration failed");
-                tokio::time::sleep(idle_sleep(idle)).await;
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(idle_sleep(idle)) => {}
+                }
             }
         }
     }

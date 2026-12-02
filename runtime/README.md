@@ -58,10 +58,22 @@ this database.
 | `RUNTIME_MAX_ATTEMPTS` | `3` | A poison job fails after this many claims |
 | `RUNTIME_JOB_RETENTION_DAYS` | `30` | Terminal jobs older than this are deleted; `0` keeps them |
 | `RUNTIME_MAX_BODY_BYTES` | `1048576` | Admission body ceiling |
+| `RUNTIME_SHUTDOWN_DRAIN_MS` | `25000` | In-flight work budget after a shutdown signal |
 | `APP_ENV` | `development` | Evidence `environment` |
 
 A claim carries a fencing token. A worker that resumes after its lease expired
 gets `LeaseLost` and cannot overwrite the live attempt's terminal state.
+
+## Telemetry and lifecycle
+
+- `/health` is liveness; `/ready` checks the store; `/metrics` is Prometheus.
+- Metric names live in `src/metric_names.rs` with the `runtime_` prefix.
+- Evidence is one JSON envelope per line on the `runtime.evidence` tracing target.
+  The runtime continues the gateway's `traceparent`; it does not export OTLP
+  spans yet. Ship stdout with the platform log pipeline.
+- Shutdown stops new claims, waits for in-flight jobs up to
+  `RUNTIME_SHUTDOWN_DRAIN_MS`, then exits; leftover leases recover.
+- `expired` is reserved for a queue-age policy; v1 does not emit it.
 
 ## Container
 

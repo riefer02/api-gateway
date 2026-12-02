@@ -15,6 +15,8 @@ axum = "0.8"
 dotenvy = "0.15.7"
 fastrand = "2.5.0"
 futures-util = "0.3.34"
+metrics = "0.24.6"
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"

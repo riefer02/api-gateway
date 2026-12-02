@@ -10,13 +10,15 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use metrics_exporter_prometheus::PrometheusHandle;
 use uuid::Uuid;
 
 use crate::{
     auth::{AuthError, Claims, TokenValidator},
     contract::{CreateJob, ErrorView, JobEvidence, JobView},
-    domain::{Idempotency, NewJob},
+    domain::{Idempotency, JobState, NewJob},
     evidence::EvidenceSink,
+    metric_names,
     store::{JobStore, StoreError},
 };
 
@@ -27,6 +29,7 @@ pub struct AppState {
     pub evidence: Arc<dyn EvidenceSink>,
     pub environment: String,
     pub max_body_bytes: usize,
+    pub metrics: PrometheusHandle,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -35,6 +38,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
+        .route("/metrics", get(metrics_endpoint))
         .route("/jobs", post(create_job))
         .route("/jobs/{id}", get(get_job).delete(cancel_job))
         .layer(DefaultBodyLimit::max(max_body_bytes))
@@ -46,10 +50,18 @@ async fn health() -> Json<serde_json::Value> {
 }
 
 async fn ready(State(state): State<AppState>) -> StatusCode {
-    match state.store.ping().await {
+    let status = match state.store.ping().await {
         Ok(()) => StatusCode::OK,
         Err(_) => StatusCode::SERVICE_UNAVAILABLE,
-    }
+    };
+
+    metrics::gauge!(metric_names::READY).set(if status == StatusCode::OK { 1.0 } else { 0.0 });
+
+    status
+}
+
+async fn metrics_endpoint(State(state): State<AppState>) -> String {
+    state.metrics.render()
 }
 
 async fn create_job(
@@ -98,6 +110,7 @@ async fn create_job(
             &job,
             "accepted",
         ));
+    metrics::counter!(metric_names::JOBS_ACCEPTED_TOTAL).increment(1);
 
     let location = format!("/jobs/{}", job.id);
 
@@ -136,14 +149,19 @@ async fn cancel_job(
         .cancel(&claims.tenant_id, id)
         .await?;
 
-    state
-        .evidence
-        .emit(&JobEvidence::for_job(
-            "runtime.job.cancelled",
-            &state.environment,
-            &job,
-            "cancelled",
-        ));
+    // A terminal job is returned unchanged; only a real transition is a
+    // cancellation event.
+    if job.state == JobState::Cancelled {
+        state
+            .evidence
+            .emit(&JobEvidence::for_job(
+                "runtime.job.cancelled",
+                &state.environment,
+                &job,
+                "cancelled",
+            ));
+        metrics::counter!(metric_names::JOBS_CANCELLED_TOTAL).increment(1);
+    }
 
     Ok((StatusCode::ACCEPTED, Json(JobView::from(job))).into_response())
 }
@@ -391,6 +409,22 @@ mod tests {
         app_with_sink().0
     }
 
+    fn test_metrics() -> PrometheusHandle {
+        use std::sync::OnceLock;
+
+        static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+
+        HANDLE
+            .get_or_init(|| {
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let handle = recorder.handle();
+                let _ = metrics::set_global_recorder(recorder);
+                handle
+            })
+            .clone()
+    }
+
     fn app_with_sink() -> (Router, Arc<crate::evidence::RecordingSink>) {
         let tokens = StaticValidator::new([
             ("alpha".to_owned(), claims("acme", "user-1")),
@@ -409,6 +443,7 @@ mod tests {
             evidence: evidence.clone(),
             environment: "test".to_owned(),
             max_body_bytes: 1_048_576,
+            metrics: test_metrics(),
         });
 
         (app, evidence)
@@ -468,6 +503,34 @@ mod tests {
             .expect("response");
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_renders_runtime_counters() {
+        let (app, _) = app_with_sink();
+        let created = app
+            .clone()
+            .oneshot(post_with("alpha", Some("metrics-1"), IDEMPOTENT_BODY))
+            .await
+            .expect("created");
+        assert_eq!(created.status(), StatusCode::ACCEPTED);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("metrics");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1_048_576)
+            .await
+            .expect("body");
+        let text = String::from_utf8(body.to_vec()).expect("utf8");
+        assert!(text.contains("runtime_jobs_accepted_total"));
     }
 
     #[tokio::test]

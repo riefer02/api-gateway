@@ -18,6 +18,7 @@ pub enum JobState {
     Succeeded,
     Failed,
     Cancelled,
+    /// Reserved for a queue-age policy; v1 does not emit it.
     Expired,
 }
 

@@ -1,0 +1,30 @@
+//! Every runtime metric name, in one place.
+//!
+//! The names are a contract with dashboards and alerts. Nothing here wraps the
+//! `metrics` macros: the constants keep the macro's label checking, and a
+//! rename becomes one edit instead of a grep.
+
+pub const JOBS_ACCEPTED_TOTAL: &str = "runtime_jobs_accepted_total";
+pub const JOBS_CLAIMED_TOTAL: &str = "runtime_jobs_claimed_total";
+pub const JOBS_SUCCEEDED_TOTAL: &str = "runtime_jobs_succeeded_total";
+pub const JOBS_FAILED_TOTAL: &str = "runtime_jobs_failed_total";
+pub const JOBS_CANCELLED_TOTAL: &str = "runtime_jobs_cancelled_total";
+pub const JOB_DURATION_SECONDS: &str = "runtime_job_duration_seconds";
+pub const LEASES_REQUEUED_TOTAL: &str = "runtime_leases_requeued_total";
+pub const JOBS_PRUNED_TOTAL: &str = "runtime_jobs_pruned_total";
+pub const EVIDENCE_EMIT_FAILURES_TOTAL: &str = "runtime_evidence_emit_failures_total";
+pub const READY: &str = "runtime_ready";
+
+/// Every name above. Dashboards and alert rules walk this list.
+pub const ALL: &[&str] = &[
+    JOBS_ACCEPTED_TOTAL,
+    JOBS_CLAIMED_TOTAL,
+    JOBS_SUCCEEDED_TOTAL,
+    JOBS_FAILED_TOTAL,
+    JOBS_CANCELLED_TOTAL,
+    JOB_DURATION_SECONDS,
+    LEASES_REQUEUED_TOTAL,
+    JOBS_PRUNED_TOTAL,
+    EVIDENCE_EMIT_FAILURES_TOTAL,
+    READY,
+];
