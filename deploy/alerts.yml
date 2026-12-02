@@ -244,6 +244,15 @@ groups:
           summary: "Runtime jobs are failing"
           description: "Inspect the failure code labels and the connector logs."
 
+      - alert: RuntimeRetriesExhausted
+        expr: increase(runtime_jobs_failed_total{code="max_attempts"}[30m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Runtime jobs exhausted their retry budget"
+          description: "A connector or dependency is failing persistently. Inspect the failure code and the last retry evidence."
+
       - alert: RuntimeLeasesRequeued
         expr: increase(runtime_leases_requeued_total[10m]) > 0
         for: 5m

@@ -75,7 +75,7 @@ still works when span export is disabled.
 
 Event vocabulary and envelope: [observability-evidence.md](observability-evidence.md).
 The runtime emits `runtime.job.accepted`, `started`, `succeeded`, `failed`, and
-`cancelled`, plus the ADR 0012 approval family (`approval_requested`,
+`cancelled`, `runtime.job.retry`, plus the ADR 0012 approval family (`approval_requested`,
 `approval_granted`, `approval_denied`, `approval_consumed`, `approval_revoked`,
 `approval_expired`, `approval_outcome`), plus `runtime.job.progress` for connector
 checkpoints.
@@ -89,7 +89,8 @@ Neither service uses a metric-name literal outside its module. The gateway
 scrapes `/metrics` with a token; the runtime's `/metrics` is unauthenticated and
 must be exposed only on the monitoring network or behind a policy.
 
-Approval counters (`runtime_approvals_{requested,granted,denied,consumed,revoked,expired}_total`,
+Job retry counter (`runtime_jobs_retried_total`) is incremented when a transient
+connector failure requeues a job. Approval counters (`runtime_approvals_{requested,granted,denied,consumed,revoked,expired}_total`,
 `runtime_approval_outcomes_total{outcome}`, and
 `runtime_approval_item_decisions_total{decision}`) live in
 `runtime/src/metric_names.rs` and are incremented by admission, decisions, per-item

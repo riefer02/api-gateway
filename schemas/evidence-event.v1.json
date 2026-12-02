@@ -109,6 +109,7 @@
         "denied",
         "consumed",
         "revoked",
+        "retrying",
         null
       ]
     },

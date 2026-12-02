@@ -12,8 +12,13 @@ use crate::domain::{ActionIntent, Job, Progress, RiskClass};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectorError {
+    /// A permanent connector or input failure. The job fails.
     #[error("{0}")]
     Failed(String),
+    /// A temporary upstream or transport failure. The worker requeues with
+    /// backoff; `max_attempts` bounds the retries.
+    #[error("{0}")]
+    Transient(String),
 }
 
 /// One action a connector wants to take. The worker turns it into an immutable

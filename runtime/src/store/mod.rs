@@ -76,6 +76,17 @@ pub trait JobStore: Send + Sync {
         next: Transition,
     ) -> Result<Job, StoreError>;
 
+    /// Return a claimed job to the queue with a durable backoff after a
+    /// transient connector failure. Fails with `LeaseLost` if the claim moved.
+    async fn retry_claimed(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        delay: Duration,
+        error: crate::domain::JobError,
+        claim: &Claim,
+    ) -> Result<Job, StoreError>;
+
     /// Persist connector progress and an opaque checkpoint under the current
     /// claim. The job stays `running`; the connector is called again.
     async fn checkpoint_claimed(

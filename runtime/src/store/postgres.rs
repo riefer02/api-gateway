@@ -208,10 +208,12 @@ impl JobStore for PgJobStore {
                  attempts = attempts + 1,
                  lease_id = lease_id + 1,
                  lease_expires_at = $2,
+                 retry_at = NULL,
                  updated_at = now()
              WHERE id = (
                  SELECT id FROM jobs
                  WHERE state = 'queued'
+                   AND (retry_at IS NULL OR retry_at <= now())
                  ORDER BY created_at, id
                  LIMIT 1
                  FOR UPDATE SKIP LOCKED
@@ -253,6 +255,41 @@ impl JobStore for PgJobStore {
     ) -> Result<Job, StoreError> {
         self.transition_inner(tenant_id, id, next, None)
             .await
+    }
+
+    async fn retry_claimed(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        delay: Duration,
+        error: crate::domain::JobError,
+        claim: &Claim,
+    ) -> Result<Job, StoreError> {
+        let seconds = i64::try_from(delay.as_secs().min(3600)).unwrap_or(3600);
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE jobs
+             SET state = 'queued', claimed_by = NULL, lease_expires_at = NULL,
+                 error_code = $3, error_message = $4,
+                 retry_at = now() + ($5::bigint * interval '1 second'),
+                 updated_at = now()
+             WHERE tenant_id = $1 AND id = $2 AND state = 'running'
+               AND claimed_by = $6 AND lease_id = $7
+             RETURNING {COLUMNS}"
+        )))
+        .bind(tenant_id)
+        .bind(id)
+        .bind(&error.code)
+        .bind(&error.message)
+        .bind(seconds)
+        .bind(&claim.worker_id)
+        .bind(claim.lease_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref()
+            .map(row_to_job)
+            .transpose()?
+            .ok_or(StoreError::LeaseLost)
     }
 
     async fn checkpoint_claimed(
@@ -383,8 +420,8 @@ impl PgJobStore {
             "UPDATE jobs
              SET state = $3,
                  outcome = COALESCE($4, outcome),
-                 error_code = COALESCE($5, error_code),
-                 error_message = COALESCE($6, error_message),
+                 error_code = $5,
+                 error_message = $6,
                  progress = COALESCE($7, progress),
                  claimed_by = CASE
                      WHEN $3 IN ('succeeded', 'failed', 'cancelled', 'expired',

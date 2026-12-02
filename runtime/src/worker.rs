@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::{
     contract::JobEvidence,
     domain::{ActionIntent, Actor, Decision, Job, JobState, Transition},
-    engine::{ConnectorOutcome, Engine, PlannedAction},
+    engine::{ConnectorError, ConnectorOutcome, Engine, PlannedAction},
     evidence::EvidenceSink,
     metric_names,
     store::{
@@ -256,7 +256,35 @@ pub async fn process_one(
                     }
                 }
             }
-            Ok(Ok(Err(error))) => {
+            Ok(Ok(Err(ConnectorError::Transient(error)))) => {
+                match store
+                    .retry_claimed(
+                        &job.tenant_id,
+                        job.id,
+                        retry_delay(job.attempts),
+                        crate::domain::JobError {
+                            code: "connector_transient".to_owned(),
+                            message: error.to_string(),
+                        },
+                        &claim,
+                    )
+                    .await
+                {
+                    Ok(retried) => {
+                        evidence.emit(&JobEvidence::for_job(
+                            "runtime.job.retry",
+                            &config.environment,
+                            &retried,
+                            "retrying",
+                        ));
+                        metrics::counter!(metric_names::JOBS_RETRIED_TOTAL).increment(1);
+                        break 'execution (false, Some("connector_transient".to_owned()));
+                    }
+                    Err(StoreError::LeaseLost) => return Ok(true),
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(Ok(Err(ConnectorError::Failed(error)))) => {
                 finish(
                     store,
                     evidence,
@@ -466,6 +494,14 @@ async fn park_for_approval(
     metrics::counter!(metric_names::APPROVALS_REQUESTED_TOTAL).increment(record.items.len() as u64);
 
     Ok(())
+}
+
+fn retry_delay(attempts: u32) -> Duration {
+    let base = 1_u64 << attempts.min(5);
+    // Spread retries so a connector outage does not produce a synchronized
+    // thundering herd across every worker.
+    let jitter = fastrand::u64(0..=base / 2);
+    Duration::from_secs(base + jitter)
 }
 
 fn ttl_seconds(ttl: Duration) -> i64 {
@@ -914,6 +950,19 @@ mod tests {
         }
     }
 
+    struct TransientConnector;
+
+    #[async_trait]
+    impl Connector for TransientConnector {
+        async fn run(
+            &self,
+            _job: &Job,
+            _approved: &[ActionIntent],
+        ) -> Result<ConnectorOutcome, ConnectorError> {
+            Err(ConnectorError::Transient("temporary outage".to_owned()))
+        }
+    }
+
     struct CheckpointConnector;
 
     #[async_trait]
@@ -1222,6 +1271,41 @@ mod tests {
             ["runtime.job.started", "runtime.job.succeeded"]
         );
         assert_eq!(evidence.outcomes(), ["started", "succeeded"]);
+    }
+
+    #[tokio::test]
+    async fn a_transient_connector_failure_requeues_with_backoff() {
+        let store = InMemoryJobStore::new();
+        let job = store
+            .create(new_job())
+            .await
+            .expect("create");
+        let engine = Engine::new(Arc::new(TransientConnector));
+        let evidence = RecordingSink::new();
+        let approvals = InMemoryApprovalStore::new();
+
+        assert!(
+            process_one(&store, &approvals, None, &engine, &evidence, &config())
+                .await
+                .expect("processed")
+        );
+        let queued = store
+            .get("acme", job.id)
+            .await
+            .expect("job");
+        assert_eq!(queued.state, JobState::Queued);
+        assert_eq!(
+            queued
+                .error
+                .as_ref()
+                .map(|error| error.code.as_str()),
+            Some("connector_transient")
+        );
+        assert!(
+            evidence
+                .event_types()
+                .contains(&"runtime.job.retry".to_owned())
+        );
     }
 
     #[tokio::test]

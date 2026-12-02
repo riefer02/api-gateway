@@ -131,7 +131,9 @@ release gate and an item denial blocks that action at consumption.
 
 A connector can return `NeedsApproval` with planned actions. The worker parks the
 running job, creates the request, and releases the lease; on resume the connector
-receives the consumed approved actions. Not wired: a gateway-proxied dashboard.
+receives the consumed approved actions. Transient connector failures requeue the job
+with bounded exponential backoff and consume `RUNTIME_MAX_ATTEMPTS`; permanent input or
+4xx failures are terminal. Not wired: a gateway-proxied dashboard.
 Approval rows still cascade after approval retention; export or archive them before
 production write tools (ADR 0012).
 

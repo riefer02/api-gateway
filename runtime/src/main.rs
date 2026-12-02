@@ -63,9 +63,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let approvals_concrete = Arc::new(store::PgApprovalStore::new(pool));
     let approvals: Arc<dyn store::ApprovalStore> = approvals_concrete.clone();
     let policy = api::ApprovalPolicy::from_config(&config);
-    let admission: Option<Arc<dyn store::AdmissionStore>> = if policy.types.is_empty() {
-        None
-    } else {
+    // Always available: old approvals must remain decidable/revocable even if
+    // the current deployment has an empty gated-type set. `create_job` only
+    // consults it for a type that the policy actually gates.
+    let admission: Option<Arc<dyn store::AdmissionStore>> = {
         let admission: Arc<dyn store::AdmissionStore> = approvals_concrete;
         Some(admission)
     };

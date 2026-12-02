@@ -147,7 +147,12 @@ impl JobStore for InMemoryJobStore {
         let mut jobs = self.jobs.lock().await;
         let next = jobs
             .values()
-            .filter(|stored| stored.job.state == JobState::Queued)
+            .filter(|stored| {
+                stored.job.state == JobState::Queued
+                    && stored
+                        .lease_expires_at
+                        .is_none_or(|retry_at| retry_at <= OffsetDateTime::now_utc())
+            })
             .min_by_key(|stored| (stored.job.created_at, stored.job.id))
             .map(|stored| stored.job.id);
 
@@ -215,6 +220,33 @@ impl JobStore for InMemoryJobStore {
     ) -> Result<Job, StoreError> {
         self.transition_inner(tenant_id, id, next, None)
             .await
+    }
+
+    async fn retry_claimed(
+        &self,
+        tenant_id: &str,
+        id: Uuid,
+        delay: Duration,
+        error: crate::domain::JobError,
+        claim: &Claim,
+    ) -> Result<Job, StoreError> {
+        let mut jobs = self.jobs.lock().await;
+        let stored = jobs
+            .get_mut(&id)
+            .filter(|stored| stored.job.tenant_id == tenant_id)
+            .ok_or(StoreError::NotFound)?;
+        if stored.job.state != JobState::Running
+            || stored.claimed_by.as_deref() != Some(claim.worker_id.as_str())
+            || stored.job.lease_id != claim.lease_id
+        {
+            return Err(StoreError::LeaseLost);
+        }
+        stored.job.state = JobState::Queued;
+        stored.job.error = Some(error);
+        stored.job.updated_at = OffsetDateTime::now_utc();
+        stored.claimed_by = None;
+        stored.lease_expires_at = Some(OffsetDateTime::now_utc() + delay);
+        Ok(stored.job.clone())
     }
 
     async fn checkpoint_claimed(

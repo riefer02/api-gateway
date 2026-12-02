@@ -8,6 +8,7 @@ pub const JOBS_ACCEPTED_TOTAL: &str = "runtime_jobs_accepted_total";
 pub const JOBS_CLAIMED_TOTAL: &str = "runtime_jobs_claimed_total";
 pub const JOBS_SUCCEEDED_TOTAL: &str = "runtime_jobs_succeeded_total";
 pub const JOBS_FAILED_TOTAL: &str = "runtime_jobs_failed_total";
+pub const JOBS_RETRIED_TOTAL: &str = "runtime_jobs_retried_total";
 pub const JOBS_CANCELLED_TOTAL: &str = "runtime_jobs_cancelled_total";
 pub const JOB_DURATION_SECONDS: &str = "runtime_job_duration_seconds";
 pub const LEASES_REQUEUED_TOTAL: &str = "runtime_leases_requeued_total";
@@ -33,6 +34,7 @@ pub const ALL: &[&str] = &[
     JOBS_CLAIMED_TOTAL,
     JOBS_SUCCEEDED_TOTAL,
     JOBS_FAILED_TOTAL,
+    JOBS_RETRIED_TOTAL,
     JOBS_CANCELLED_TOTAL,
     JOB_DURATION_SECONDS,
     LEASES_REQUEUED_TOTAL,

@@ -1640,7 +1640,8 @@ impl AdmissionStore for PgApprovalStore {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE jobs
              SET state = 'awaiting_approval', claimed_by = NULL,
-                 lease_expires_at = NULL, updated_at = now()
+                 lease_expires_at = NULL, error_code = NULL, error_message = NULL,
+                 updated_at = now()
              WHERE tenant_id = $1 AND id = $2 AND state = 'running'
                AND claimed_by = $3 AND lease_id = $4
              RETURNING {COLUMNS}"

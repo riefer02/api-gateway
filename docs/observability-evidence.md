@@ -143,6 +143,7 @@ runtime.job.started        job_id, trace_id, span_id
 runtime.job.succeeded      job_id, outcome
 runtime.job.failed         job_id, error code
 runtime.job.cancelled      job_id
+runtime.job.retry          job_id, error code
 runtime.tool.call          tool, decision, outcome          (future)
 
 runtime.job.approval_requested  approval_id, action_id, tool_name, payload_hash

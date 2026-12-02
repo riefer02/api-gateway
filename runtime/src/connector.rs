@@ -21,6 +21,7 @@ use crate::{
 };
 
 const MAX_PAGES: u32 = 10_000;
+const MAX_CURSOR: usize = 1024;
 const MAX_QUERY: usize = 256;
 const MAX_ID: usize = 128;
 const DEFAULT_LIMIT: u32 = 50;
@@ -103,13 +104,16 @@ impl ReadOnlyHttpConnector {
         request = request.header("idempotency-key", idempotency);
 
         let response = request.send().await.map_err(|error| {
-            ConnectorError::Failed(format!("connector request failed: {}", error.without_url()))
+            ConnectorError::Transient(format!("connector request failed: {}", error.without_url()))
         })?;
         if !response.status().is_success() {
-            return Err(ConnectorError::Failed(format!(
-                "connector returned HTTP {}",
-                response.status().as_u16()
-            )));
+            let status = response.status();
+            let message = format!("connector returned HTTP {}", status.as_u16());
+            return Err(if status.as_u16() == 429 || status.is_server_error() {
+                ConnectorError::Transient(message)
+            } else {
+                ConnectorError::Failed(message)
+            });
         }
         if !response
             .headers()
@@ -135,7 +139,7 @@ impl ReadOnlyHttpConnector {
             .chunk()
             .await
             .map_err(|error| {
-                ConnectorError::Failed(format!(
+                ConnectorError::Transient(format!(
                     "connector response failed: {}",
                     error.without_url()
                 ))
@@ -285,6 +289,15 @@ impl Cursor {
                 "checkpoint does not match the search query".to_owned(),
             ));
         }
+        if cursor
+            .cursor
+            .as_ref()
+            .is_some_and(|value| value.len() > MAX_CURSOR || value.chars().any(char::is_control))
+        {
+            return Err(ConnectorError::Failed(
+                "checkpoint cursor is invalid".to_owned(),
+            ));
+        }
 
         Ok(cursor)
     }
@@ -340,8 +353,18 @@ impl Connector for ReadOnlyHttpConnector {
                     })?;
                 let next = match page.get("next_cursor") {
                     None | Some(Value::Null) => None,
-                    Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
-                    Some(Value::String(_)) => None,
+                    Some(Value::String(value))
+                        if !value.is_empty()
+                            && value.len() <= MAX_CURSOR
+                            && !value.chars().any(char::is_control) =>
+                    {
+                        Some(value.clone())
+                    }
+                    Some(Value::String(_)) => {
+                        return Err(ConnectorError::Failed(
+                            "next_cursor must be 1..=1024 printable characters".to_owned(),
+                        ));
+                    }
                     Some(_) => {
                         return Err(ConnectorError::Failed(
                             "next_cursor must be a string or null".to_owned(),
@@ -540,6 +563,41 @@ mod tests {
                 .run(&job(json!({"tool":"get","id":"../secret"}), None), &[])
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_cursor_is_rejected() {
+        let cursor = "x".repeat(MAX_CURSOR + 1);
+        let app = Router::new().route(
+            "/records",
+            get(move || {
+                let cursor = cursor.clone();
+                async move { Json(json!({"items": [], "next_cursor": cursor})) }
+            }),
+        );
+        let connector = connector(serve(app).await);
+        assert!(
+            connector
+                .run(&job(json!({"tool":"list"}), None), &[])
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_error_is_marked_transient() {
+        let unavailable = Router::new().route(
+            "/records",
+            get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        );
+        let connector = connector(serve(unavailable).await);
+        let result = connector
+            .run(&job(json!({"tool":"list"}), None), &[])
+            .await;
+        assert!(
+            matches!(result, Err(ConnectorError::Transient(_))),
+            "{result:?}"
         );
     }
 
