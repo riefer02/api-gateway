@@ -169,7 +169,7 @@ impl AuditDraft {
     }
 
     pub(crate) fn finish(self, status: u16, latency: Duration) -> Option<DataAuditEvent> {
-        let mut detail = self.detail();
+        let detail = self.detail();
         let tenant_id = self.tenant_id?;
         let auth_method = self.auth_method?;
         // Only requests that reached a route are per-call audit; unauthenticated
@@ -184,14 +184,6 @@ impl AuditDraft {
         let run_id = self.run_id.clone();
         let sequence_rule = self.sequence_rule.clone();
         let (trace_id, span_id) = current_trace();
-
-        // The promoted fields are columns; keep `detail` for the remaining
-        // dynamic identifiers only.
-        if let Some(object) = detail.as_object_mut() {
-            for key in ["run_id", "sequence_rule", "trace_id", "span_id"] {
-                object.remove(key);
-            }
-        }
 
         Some(DataAuditEvent {
             occurred_at: time::OffsetDateTime::now_utc(),
@@ -632,8 +624,8 @@ mod tests {
 
         assert_eq!(count, 1);
 
-        // The detail is the whole point of the claims and run id: read it back
-        // through the same path an operator uses, not out of the insert.
+        // Read the claims and the promoted run id back through the same
+        // columns an operator uses, not out of the insert.
         let stored: (String, String, serde_json::Value, Option<String>) = sqlx::query_as(
             "SELECT decision, auth_method, detail, run_id
              FROM data_audit_events WHERE tenant_id = $1",

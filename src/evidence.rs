@@ -143,23 +143,14 @@ impl<'a> EvidenceView<'a> {
     }
 }
 
-/// The envelope names these at the top level; do not repeat them inside
-/// `detail`.
+/// The envelope names producer metadata and `job_id` at the top level; do not
+/// repeat them inside `detail`. Run/trace/rule are columns, so they cannot
+/// appear here.
 fn without_promoted_fields(detail: &Value) -> Value {
     let mut detail = detail.clone();
 
     if let Some(object) = detail.as_object_mut() {
-        for key in [
-            "event_id",
-            "environment",
-            "service_version",
-            "schema_version",
-            "trace_id",
-            "span_id",
-            "run_id",
-            "job_id",
-            "sequence_rule",
-        ] {
+        for key in ["environment", "service_version", "schema_version", "job_id"] {
             object.remove(key);
         }
     }
