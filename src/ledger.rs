@@ -1011,7 +1011,8 @@ pub(crate) async fn verify_tenant(
     pool: &PgPool,
     tenant_id: &str,
 ) -> Result<TenantLedgerReport, LedgerError> {
-    const RUN_PAGE: i64 = 512;
+    // Small pages in tests exercise the `(principal, run_id)` keyset cursor.
+    const RUN_PAGE: i64 = if cfg!(test) { 2 } else { 512 };
 
     let mut report = TenantLedgerReport {
         runs: 0,
@@ -1379,6 +1380,14 @@ mod tests {
 
         let base = hash_row(&row);
         assert_eq!(base, hash_row(&row), "the same row hashes the same way");
+
+        let mut moved = row.clone();
+        moved.run.principal = "oauth:other".to_owned();
+        assert_eq!(
+            base,
+            hash_row(&moved),
+            "principal is a key dimension, not chain material"
+        );
 
         let mut edited = row.clone();
         edited.tool_name = "delete".to_owned();
@@ -2077,7 +2086,10 @@ mod tests {
         )
         .await
         .expect("prune");
-        assert_eq!(removed, 1);
+        assert!(
+            removed >= 1,
+            "the old run is removed; unrelated stale rows may also be pruned"
+        );
 
         assert!(matches!(
             verify(&pool, &tenant, &old_run).await,
@@ -2088,6 +2100,101 @@ mod tests {
             .await
             .expect("verify live");
         assert_eq!(report.verified, 2);
+        assert_eq!(report.broken, None);
+
+        cleanup(&pool, &tenant).await;
+    }
+
+    #[tokio::test]
+    async fn retention_of_one_principal_leaves_the_other_verifiable() {
+        let Some(pool) = crate::testing::pg_pool().await else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+
+        let tenant = crate::testing::unique("ledger-prune-principal");
+        let run_id = crate::testing::unique("run");
+        let policy = SequencePolicy::default();
+
+        for principal in ["oauth:alice", "oauth:bob"] {
+            record_calls(
+                &pool,
+                &policy,
+                &context_for(&tenant, principal, &run_id),
+                &[call("search")],
+            )
+            .await
+            .expect("record");
+        }
+
+        sqlx::query(
+            "UPDATE run_state SET updated_at = now() - interval '10 days'
+             WHERE tenant_id = $1 AND principal = $2 AND run_id = $3",
+        )
+        .bind(&tenant)
+        .bind("oauth:alice")
+        .bind(&run_id)
+        .execute(&pool)
+        .await
+        .expect("age alice");
+
+        let removed = prune_runs(
+            &pool,
+            std::time::Duration::from_secs(86_400),
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .expect("prune");
+        assert!(removed >= 1, "alice's run is removed");
+
+        assert!(matches!(
+            verify_run(
+                &pool,
+                &RunKey::new(tenant.as_str(), "oauth:alice", run_id.as_str())
+            )
+            .await,
+            Err(LedgerError::NotFound(_))
+        ));
+
+        let bob = verify_run(
+            &pool,
+            &RunKey::new(tenant.as_str(), "oauth:bob", run_id.as_str()),
+        )
+        .await
+        .expect("bob survives");
+        assert_eq!(bob.verified, 1);
+        assert_eq!(bob.broken, None);
+
+        cleanup(&pool, &tenant).await;
+    }
+
+    #[tokio::test]
+    async fn tenant_verification_walks_every_principal_and_page() {
+        let Some(pool) = crate::testing::pg_pool().await else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+
+        let tenant = crate::testing::unique("ledger-walk");
+        let run_id = crate::testing::unique("run");
+        let policy = SequencePolicy::default();
+
+        for principal in ["oauth:a", "oauth:b", "oauth:c"] {
+            record_calls(
+                &pool,
+                &policy,
+                &context_for(&tenant, principal, &run_id),
+                &[call("search")],
+            )
+            .await
+            .expect("record");
+        }
+
+        let report = verify_tenant(&pool, &tenant)
+            .await
+            .expect("verify tenant");
+        assert_eq!(report.runs, 3);
+        assert_eq!(report.verified, 3);
         assert_eq!(report.broken, None);
 
         cleanup(&pool, &tenant).await;

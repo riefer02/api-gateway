@@ -93,6 +93,19 @@ async fn the_ledger_listing_and_verification_are_tenant_scoped_and_paginated() {
         "a run under another tenant must not be confirmed"
     );
 
+    let other_principal = service
+        .list_run_ledger(
+            PageRequest::new(Some(10), None).expect("page"),
+            &tenant,
+            "oauth:other",
+            &run_id,
+        )
+        .await;
+    assert!(
+        matches!(other_principal, Err(AdminError::NotFound { .. })),
+        "a run under another principal must not be confirmed"
+    );
+
     sqlx::query("DELETE FROM call_ledger WHERE tenant_id = $1 AND run_id = $2")
         .bind(&tenant)
         .bind(&run_id)
