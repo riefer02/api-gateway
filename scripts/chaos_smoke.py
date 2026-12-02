@@ -10,6 +10,7 @@ the job state, approval state, and upstream call history agree.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -32,6 +33,23 @@ RUNTIME = "http://127.0.0.1:8081"
 GATEWAY = "http://127.0.0.1:8080"
 IDP = "http://127.0.0.1:8099"
 UPSTREAM = "http://127.0.0.1:18080"
+
+# The host admin CLI constructs the same Config as the gateway container, so it
+# needs the OAuth block to validate an upstream audience.
+os.environ.update(
+    {
+        "OAUTH_ISSUER": "http://mock-idp:8099",
+        "OAUTH_AUDIENCE": "http://gateway:8080/mcp",
+        "OAUTH_JWKS_URI": "http://mock-idp:8099/jwks",
+        "OAUTH_RESOURCE": "http://gateway:8080/mcp",
+        "OAUTH_AUTHORIZATION_SERVERS": "http://mock-idp:8099",
+        "OAUTH_SCOPES_SUPPORTED": "runtime:jobs data:read",
+        "OAUTH_TOKEN_ENDPOINT": "http://mock-idp:8099/token",
+        "OAUTH_CLIENT_ID": "mock-client",
+        "OAUTH_CLIENT_SECRET": "mock-secret",
+        "OAUTH_DEFAULT_TENANT": "acme",
+    }
+)
 
 
 def run(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -78,6 +96,18 @@ def http(
         except json.JSONDecodeError:
             value = raw.decode(errors="replace")
         return error.code, value
+
+
+def http_raw(url: str, token: str | None = None) -> tuple[int, str]:
+    headers = {"accept": "*/*"}
+    if token:
+        headers["authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return response.status, response.read().decode(errors="replace")
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode(errors="replace")
 
 
 def wait_for(url: str, timeout: float = 90) -> None:
@@ -256,6 +286,52 @@ def main() -> int:
         assert status == 403, (status, value)
         assert "requester" in str(value), value
 
+    def gateway_proxy() -> None:
+        run(
+            "cargo",
+            "run",
+            "--quiet",
+            "--",
+            "admin",
+            "upstream",
+            "put",
+            "runtime",
+            "--base-url",
+            "http://runtime:8081",
+            "--audience",
+            "runtime",
+        )
+        run(
+            "cargo",
+            "run",
+            "--quiet",
+            "--",
+            "admin",
+            "route",
+            "put",
+            "runtime-smoke",
+            "--prefix",
+            "/agent",
+            "--upstream",
+            "runtime",
+            "--method",
+            "POST",
+            "--method",
+            "GET",
+            "--method",
+            "DELETE",
+            "--scope",
+            "runtime:jobs",
+        )
+        time.sleep(3)
+        gateway_token = token("user-1", "http://gateway:8080/mcp")
+        status, body = http_raw(f"{GATEWAY}/agent/dashboard", gateway_token)
+        assert status == 200 and "Runtime approvals" in body, (status, body[:200])
+        status, value = http(
+            "GET", f"{GATEWAY}/agent/approvals?limit=1", token=gateway_token
+        )
+        assert status == 200 and isinstance(value, list), (status, value)
+
     def checkpoint_resume_after_restart() -> None:
         reset()
         chaos("slow", pages=3, page_size=2, delay_ms=3000)
@@ -302,6 +378,7 @@ def main() -> int:
     results.append(scenario("permanent 4xx failure", permanent_failure))
     results.append(scenario("oversized response", oversized_response))
     results.append(scenario("self-approval rejected", self_approval_rejected))
+    results.append(scenario("gateway proxy dashboard", gateway_proxy))
     results.append(scenario("checkpoint resumes after restart", checkpoint_resume_after_restart))
     results.append(scenario("revocation fails the job", revocation))
 
