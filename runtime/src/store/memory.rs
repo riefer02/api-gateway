@@ -28,14 +28,6 @@ impl InMemoryJobStore {
     pub fn new() -> Self {
         Self::default()
     }
-
-    pub async fn len(&self) -> usize {
-        self.jobs.lock().await.len()
-    }
-
-    pub async fn is_empty(&self) -> bool {
-        self.jobs.lock().await.is_empty()
-    }
 }
 
 #[async_trait]

@@ -7,7 +7,7 @@ use futures_util::FutureExt as _;
 
 use crate::{
     contract::JobEvidence,
-    domain::{Job, JobError, JobState, Transition},
+    domain::{Job, JobState, Transition},
     engine::Engine,
     evidence::EvidenceSink,
     metric_names,
@@ -55,19 +55,13 @@ pub async fn process_one(
             config,
             &job,
             &claim,
-            Transition {
-                state: JobState::Failed,
-                outcome: None,
-                error: Some(JobError {
-                    code: "max_attempts".to_owned(),
-                    message: format!(
-                        "job exceeded {} attempts without reaching a terminal state",
-                        config.max_attempts
-                    ),
-                }),
-                progress: None,
-            },
-            "failed",
+            Transition::failed(
+                "max_attempts",
+                format!(
+                    "job exceeded {} attempts without reaching a terminal state",
+                    config.max_attempts
+                ),
+            ),
         )
         .await?;
 
@@ -98,13 +92,7 @@ pub async fn process_one(
                 config,
                 &job,
                 &claim,
-                Transition {
-                    state: JobState::Succeeded,
-                    outcome: Some(outcome),
-                    error: None,
-                    progress: None,
-                },
-                "succeeded",
+                Transition::succeeded(outcome),
             )
             .await?;
         }
@@ -115,16 +103,7 @@ pub async fn process_one(
                 config,
                 &job,
                 &claim,
-                Transition {
-                    state: JobState::Failed,
-                    outcome: None,
-                    error: Some(JobError {
-                        code: "connector_failed".to_owned(),
-                        message: error.to_string(),
-                    }),
-                    progress: None,
-                },
-                "failed",
+                Transition::failed("connector_failed", error.to_string()),
             )
             .await?;
         }
@@ -135,16 +114,10 @@ pub async fn process_one(
                 config,
                 &job,
                 &claim,
-                Transition {
-                    state: JobState::Failed,
-                    outcome: None,
-                    error: Some(JobError {
-                        code: "timeout".to_owned(),
-                        message: format!("job exceeded {} ms", config.timeout.as_millis()),
-                    }),
-                    progress: None,
-                },
-                "failed",
+                Transition::failed(
+                    "timeout",
+                    format!("job exceeded {} ms", config.timeout.as_millis()),
+                ),
             )
             .await?;
         }
@@ -155,16 +128,7 @@ pub async fn process_one(
                 config,
                 &job,
                 &claim,
-                Transition {
-                    state: JobState::Failed,
-                    outcome: None,
-                    error: Some(JobError {
-                        code: "connector_panic".to_owned(),
-                        message: "connector panicked".to_owned(),
-                    }),
-                    progress: None,
-                },
-                "failed",
+                Transition::failed("connector_panic", "connector panicked"),
             )
             .await?;
         }
@@ -181,8 +145,12 @@ async fn finish(
     job: &Job,
     claim: &Claim,
     transition: Transition,
-    outcome: &str,
 ) -> Result<(), StoreError> {
+    let outcome = if transition.state == JobState::Succeeded {
+        "succeeded"
+    } else {
+        "failed"
+    };
     let failure_code = transition
         .error
         .as_ref()

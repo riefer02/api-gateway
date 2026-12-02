@@ -28,3 +28,20 @@ pub const ALL: &[&str] = &[
     EVIDENCE_EMIT_FAILURES_TOTAL,
     READY,
 ];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::ALL;
+
+    #[test]
+    fn every_name_is_prefixed_and_unique() {
+        let mut seen = HashSet::new();
+
+        for name in ALL {
+            assert!(name.starts_with("runtime_"), "`{name}` is not namespaced");
+            assert!(seen.insert(*name), "`{name}` is listed twice");
+        }
+    }
+}

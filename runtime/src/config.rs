@@ -81,35 +81,17 @@ impl Config {
             return Err(ConfigError::Invalid("APP_ENV"));
         }
 
-        let worker_idle = match get("RUNTIME_WORKER_IDLE_MS") {
-            None => Duration::from_secs(1),
-            Some(raw) => Duration::from_millis(
-                raw.parse()
-                    .map_err(|_| ConfigError::Invalid("RUNTIME_WORKER_IDLE_MS"))?,
-            ),
-        };
+        let worker_idle = duration_ms(&get, "RUNTIME_WORKER_IDLE_MS", Duration::from_secs(1))?;
         if worker_idle.is_zero() {
             return Err(ConfigError::Invalid("RUNTIME_WORKER_IDLE_MS"));
         }
 
-        let job_timeout = match get("RUNTIME_JOB_TIMEOUT_MS") {
-            None => Duration::from_secs(300),
-            Some(raw) => Duration::from_millis(
-                raw.parse()
-                    .map_err(|_| ConfigError::Invalid("RUNTIME_JOB_TIMEOUT_MS"))?,
-            ),
-        };
+        let job_timeout = duration_ms(&get, "RUNTIME_JOB_TIMEOUT_MS", Duration::from_secs(300))?;
         if job_timeout.is_zero() {
             return Err(ConfigError::Invalid("RUNTIME_JOB_TIMEOUT_MS"));
         }
 
-        let job_lease = match get("RUNTIME_JOB_LEASE_MS") {
-            None => Duration::from_secs(600),
-            Some(raw) => Duration::from_millis(
-                raw.parse()
-                    .map_err(|_| ConfigError::Invalid("RUNTIME_JOB_LEASE_MS"))?,
-            ),
-        };
+        let job_lease = duration_ms(&get, "RUNTIME_JOB_LEASE_MS", Duration::from_secs(600))?;
         if job_lease.is_zero() || job_timeout >= job_lease {
             return Err(ConfigError::Invalid("RUNTIME_JOB_LEASE_MS"));
         }
@@ -120,63 +102,31 @@ impl Config {
             return Err(ConfigError::Invalid("RUNTIME_WORKER_ID"));
         }
 
-        let worker_concurrency = match get("RUNTIME_WORKER_CONCURRENCY") {
-            None => 4,
-            Some(raw) => raw
-                .parse()
-                .map_err(|_| ConfigError::Invalid("RUNTIME_WORKER_CONCURRENCY"))?,
-        };
+        let worker_concurrency: usize = parse_or(&get, "RUNTIME_WORKER_CONCURRENCY", 4)?;
         if !(1..=64).contains(&worker_concurrency) {
             return Err(ConfigError::Invalid("RUNTIME_WORKER_CONCURRENCY"));
         }
 
-        let db_max_connections = match get("RUNTIME_DB_MAX_CONNECTIONS") {
-            None => 10,
-            Some(raw) => raw
-                .parse()
-                .map_err(|_| ConfigError::Invalid("RUNTIME_DB_MAX_CONNECTIONS"))?,
-        };
+        let db_max_connections: u32 = parse_or(&get, "RUNTIME_DB_MAX_CONNECTIONS", 10)?;
         if db_max_connections <= worker_concurrency as u32 {
             return Err(ConfigError::Invalid("RUNTIME_DB_MAX_CONNECTIONS"));
         }
 
-        let max_attempts = match get("RUNTIME_MAX_ATTEMPTS") {
-            None => 3,
-            Some(raw) => raw
-                .parse()
-                .map_err(|_| ConfigError::Invalid("RUNTIME_MAX_ATTEMPTS"))?,
-        };
+        let max_attempts: u32 = parse_or(&get, "RUNTIME_MAX_ATTEMPTS", 3)?;
         if !(1..=100).contains(&max_attempts) {
             return Err(ConfigError::Invalid("RUNTIME_MAX_ATTEMPTS"));
         }
 
-        let job_retention = match get("RUNTIME_JOB_RETENTION_DAYS") {
-            None => Duration::from_secs(30 * 86_400),
-            Some(raw) => {
-                let days: u64 = raw
-                    .parse()
-                    .map_err(|_| ConfigError::Invalid("RUNTIME_JOB_RETENTION_DAYS"))?;
-                Duration::from_secs(days.saturating_mul(86_400))
-            }
-        };
+        let retention_days: u64 = parse_or(&get, "RUNTIME_JOB_RETENTION_DAYS", 30)?;
+        let job_retention = Duration::from_secs(retention_days.saturating_mul(86_400));
 
-        let max_body_bytes = match get("RUNTIME_MAX_BODY_BYTES") {
-            None => 1_048_576,
-            Some(raw) => raw
-                .parse()
-                .map_err(|_| ConfigError::Invalid("RUNTIME_MAX_BODY_BYTES"))?,
-        };
+        let max_body_bytes: usize = parse_or(&get, "RUNTIME_MAX_BODY_BYTES", 1_048_576)?;
         if max_body_bytes < 1024 {
             return Err(ConfigError::Invalid("RUNTIME_MAX_BODY_BYTES"));
         }
 
-        let shutdown_drain = match get("RUNTIME_SHUTDOWN_DRAIN_MS") {
-            None => Duration::from_secs(25),
-            Some(raw) => Duration::from_millis(
-                raw.parse()
-                    .map_err(|_| ConfigError::Invalid("RUNTIME_SHUTDOWN_DRAIN_MS"))?,
-            ),
-        };
+        let shutdown_drain =
+            duration_ms(&get, "RUNTIME_SHUTDOWN_DRAIN_MS", Duration::from_secs(25))?;
         if shutdown_drain.is_zero() {
             return Err(ConfigError::Invalid("RUNTIME_SHUTDOWN_DRAIN_MS"));
         }
@@ -205,6 +155,36 @@ impl Config {
 /// password; the runtime applies the same redaction discipline as the gateway.
 pub fn redact_database_error(message: &str, url: &str) -> String {
     message.replace(url, "<redacted-database-url>")
+}
+
+fn parse_or<T>(
+    get: &impl Fn(&str) -> Option<String>,
+    key: &'static str,
+    default: T,
+) -> Result<T, ConfigError>
+where
+    T: std::str::FromStr,
+{
+    match get(key) {
+        None => Ok(default),
+        Some(raw) => raw
+            .parse()
+            .map_err(|_| ConfigError::Invalid(key)),
+    }
+}
+
+fn duration_ms(
+    get: &impl Fn(&str) -> Option<String>,
+    key: &'static str,
+    default: Duration,
+) -> Result<Duration, ConfigError> {
+    match get(key) {
+        None => Ok(default),
+        Some(raw) => raw
+            .parse::<u64>()
+            .map(Duration::from_millis)
+            .map_err(|_| ConfigError::Invalid(key)),
+    }
 }
 
 fn required(

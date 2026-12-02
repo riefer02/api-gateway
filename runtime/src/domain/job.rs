@@ -219,6 +219,29 @@ pub struct Transition {
     pub progress: Option<Progress>,
 }
 
+impl Transition {
+    pub fn succeeded(outcome: impl Into<String>) -> Self {
+        Self {
+            state: JobState::Succeeded,
+            outcome: Some(outcome.into()),
+            error: None,
+            progress: None,
+        }
+    }
+
+    pub fn failed(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            state: JobState::Failed,
+            outcome: None,
+            error: Some(JobError {
+                code: code.into(),
+                message: message.into(),
+            }),
+            progress: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
