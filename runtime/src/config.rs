@@ -27,11 +27,20 @@ pub struct Config {
     pub runtime_audience: String,
     pub environment: String,
     pub worker_id: String,
+    /// How many jobs this process executes concurrently. One is a scalability
+    /// bug: agent jobs are minutes-to-hours long.
+    pub worker_concurrency: usize,
     pub worker_idle: Duration,
     /// A connector that hangs must not hold the worker forever.
     pub job_timeout: Duration,
     /// The lease a worker holds on a claimed job. Must outlive `job_timeout`.
     pub job_lease: Duration,
+    /// The pool must serve the concurrent workers and at least one API query.
+    pub db_max_connections: u32,
+    /// A poison job fails after this many claims instead of retrying forever.
+    pub max_attempts: u32,
+    /// Terminal jobs older than this are deleted. `0` keeps them forever.
+    pub job_retention: Duration,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -104,15 +113,59 @@ impl Config {
             return Err(ConfigError::Invalid("RUNTIME_WORKER_ID"));
         }
 
+        let worker_concurrency = match get("RUNTIME_WORKER_CONCURRENCY") {
+            None => 4,
+            Some(raw) => raw
+                .parse()
+                .map_err(|_| ConfigError::Invalid("RUNTIME_WORKER_CONCURRENCY"))?,
+        };
+        if !(1..=64).contains(&worker_concurrency) {
+            return Err(ConfigError::Invalid("RUNTIME_WORKER_CONCURRENCY"));
+        }
+
+        let db_max_connections = match get("RUNTIME_DB_MAX_CONNECTIONS") {
+            None => 10,
+            Some(raw) => raw
+                .parse()
+                .map_err(|_| ConfigError::Invalid("RUNTIME_DB_MAX_CONNECTIONS"))?,
+        };
+        if db_max_connections <= worker_concurrency as u32 {
+            return Err(ConfigError::Invalid("RUNTIME_DB_MAX_CONNECTIONS"));
+        }
+
+        let max_attempts = match get("RUNTIME_MAX_ATTEMPTS") {
+            None => 3,
+            Some(raw) => raw
+                .parse()
+                .map_err(|_| ConfigError::Invalid("RUNTIME_MAX_ATTEMPTS"))?,
+        };
+        if !(1..=100).contains(&max_attempts) {
+            return Err(ConfigError::Invalid("RUNTIME_MAX_ATTEMPTS"));
+        }
+
+        let job_retention = match get("RUNTIME_JOB_RETENTION_DAYS") {
+            None => Duration::from_secs(30 * 86_400),
+            Some(raw) => {
+                let days: u64 = raw
+                    .parse()
+                    .map_err(|_| ConfigError::Invalid("RUNTIME_JOB_RETENTION_DAYS"))?;
+                Duration::from_secs(days.saturating_mul(86_400))
+            }
+        };
+
         Ok(Self {
             bind,
             database_url: DatabaseUrl(database_url),
             runtime_audience,
             environment,
             worker_id,
+            worker_concurrency,
             worker_idle,
             job_timeout,
             job_lease,
+            db_max_connections,
+            max_attempts,
+            job_retention,
         })
     }
 }
@@ -163,6 +216,10 @@ mod tests {
         assert_eq!(config.worker_idle, Duration::from_secs(1));
         assert_eq!(config.job_timeout, Duration::from_secs(300));
         assert_eq!(config.job_lease, Duration::from_secs(600));
+        assert_eq!(config.worker_concurrency, 4);
+        assert_eq!(config.db_max_connections, 10);
+        assert_eq!(config.max_attempts, 3);
+        assert_eq!(config.job_retention, Duration::from_secs(30 * 86_400));
         assert!(!config.worker_id.is_empty());
     }
 
@@ -213,6 +270,34 @@ mod tests {
             ConfigError::Invalid("RUNTIME_JOB_LEASE_MS"),
             "the execution timeout must be shorter than the lease"
         );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_WORKER_CONCURRENCY", "0"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_WORKER_CONCURRENCY")
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_WORKER_CONCURRENCY", "8"));
+        pairs.push(("RUNTIME_DB_MAX_CONNECTIONS", "8"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_DB_MAX_CONNECTIONS"),
+            "the pool must leave a connection for the API"
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_MAX_ATTEMPTS", "0"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_MAX_ATTEMPTS")
+        );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_JOB_RETENTION_DAYS", "0"));
+        let config = Config::from_source(source(&pairs)).expect("retention can be disabled");
+        assert_eq!(config.job_retention, Duration::ZERO);
     }
 
     #[test]

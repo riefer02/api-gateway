@@ -20,6 +20,7 @@ pub struct WorkerConfig {
     /// claim the same job.
     pub timeout: Duration,
     pub lease: Duration,
+    pub max_attempts: u32,
 }
 
 /// Claims and executes one job. Returns `false` when the queue is empty.
@@ -35,6 +36,31 @@ pub async fn process_one(
     else {
         return Ok(false);
     };
+
+    if job.attempts > config.max_attempts {
+        finish(
+            store,
+            evidence,
+            config,
+            &job,
+            Transition {
+                state: JobState::Failed,
+                outcome: None,
+                error: Some(JobError {
+                    code: "max_attempts".to_owned(),
+                    message: format!(
+                        "job exceeded {} attempts without reaching a terminal state",
+                        config.max_attempts
+                    ),
+                }),
+                progress: None,
+            },
+            "failed",
+        )
+        .await?;
+
+        return Ok(true);
+    }
 
     evidence.emit(&JobEvidence::for_job(
         "runtime.job.started",
@@ -127,6 +153,44 @@ async fn finish(
 
 /// Runs until the process is stopped. A failed iteration is logged and the
 /// loop continues; a poisoned queue must not kill the worker.
+/// Jitter the idle sleep so a fleet of workers does not poll in lockstep.
+fn idle_sleep(idle: Duration) -> Duration {
+    if idle.is_zero() {
+        return idle;
+    }
+
+    idle + Duration::from_millis(fastrand::u64(0..=250))
+}
+
+/// Deletes terminal jobs on a timer. `retention` is the age of the oldest job
+/// that survives; `0` disables pruning.
+pub async fn run_retention(store: Arc<dyn JobStore>, retention: Duration, interval: Duration) {
+    if retention.is_zero() {
+        return;
+    }
+
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        ticker.tick().await;
+
+        let seconds = i64::try_from(
+            retention
+                .as_secs()
+                .min(100 * 365 * 86_400),
+        )
+        .unwrap_or(i64::MAX);
+        let cutoff = time::OffsetDateTime::now_utc() - time::Duration::seconds(seconds);
+
+        match store.prune_terminal(cutoff).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "pruned terminal jobs"),
+            Err(error) => tracing::warn!(%error, "job retention failed"),
+        }
+    }
+}
+
 pub async fn run_forever(
     store: Arc<dyn JobStore>,
     engine: Arc<Engine>,
@@ -155,11 +219,11 @@ pub async fn run_forever(
                     }
                     Err(error) => tracing::warn!(%error, "lease sweep failed"),
                 }
-                tokio::time::sleep(idle).await;
+                tokio::time::sleep(idle_sleep(idle)).await;
             }
             Err(error) => {
                 tracing::warn!(%error, "worker iteration failed");
-                tokio::time::sleep(idle).await;
+                tokio::time::sleep(idle_sleep(idle)).await;
             }
         }
     }
@@ -195,6 +259,7 @@ mod tests {
             environment: "test".to_owned(),
             timeout: Duration::from_secs(1),
             lease: Duration::from_secs(30),
+            max_attempts: 3,
         }
     }
 
@@ -279,6 +344,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_job_over_the_attempt_cap_fails_without_executing() {
+        let store = InMemoryJobStore::new();
+        let job = store
+            .create(new_job())
+            .await
+            .expect("create");
+
+        // Two abandoned attempts: claim and requeue each time.
+        for _ in 0..2 {
+            store
+                .claim_next("dead-worker", Duration::from_millis(1))
+                .await
+                .expect("claim")
+                .expect("job");
+            store
+                .requeue_expired(time::OffsetDateTime::now_utc() + time::Duration::seconds(1))
+                .await
+                .expect("requeue");
+        }
+
+        let config = WorkerConfig {
+            id: "worker-test".to_owned(),
+            environment: "test".to_owned(),
+            timeout: Duration::from_secs(1),
+            lease: Duration::from_secs(30),
+            max_attempts: 1,
+        };
+        let engine = Engine::new(Arc::new(EchoConnector));
+        let evidence = RecordingSink::new();
+
+        assert!(
+            process_one(&store, &engine, &evidence, &config)
+                .await
+                .expect("processed")
+        );
+
+        let finished = store
+            .get("acme", job.id)
+            .await
+            .expect("job");
+        assert_eq!(finished.state, JobState::Failed);
+        assert_eq!(finished.error.expect("error").code, "max_attempts");
+        assert_eq!(finished.attempts, 3);
+        assert_eq!(evidence.outcomes(), ["failed"]);
+    }
+
+    #[tokio::test]
     async fn a_hung_connector_times_out_and_fails_the_job() {
         let store = InMemoryJobStore::new();
         let job = store
@@ -292,6 +404,7 @@ mod tests {
             environment: "test".to_owned(),
             timeout: Duration::from_millis(1),
             lease: Duration::from_secs(30),
+            max_attempts: 3,
         };
 
         assert!(

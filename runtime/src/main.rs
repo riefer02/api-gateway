@@ -25,7 +25,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env()?;
 
     let pool = match sqlx::postgres::PgPoolOptions::new()
-        .max_connections(8)
+        .max_connections(config.db_max_connections)
+        .acquire_timeout(std::time::Duration::from_secs(5))
         .connect(config.database_url.as_str())
         .await
     {
@@ -48,20 +49,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let engine = Arc::new(engine::Engine::new(Arc::new(engine::UnconfiguredConnector)));
     let evidence: Arc<dyn evidence::EvidenceSink> = Arc::new(evidence::TracingEvidenceSink);
-    let worker_config = Arc::new(worker::WorkerConfig {
+    let base_worker = worker::WorkerConfig {
         id: config.worker_id.clone(),
         environment: config.environment.clone(),
         timeout: config.job_timeout,
         lease: config.job_lease,
-    });
+        max_attempts: config.max_attempts,
+    };
 
-    tokio::spawn(worker::run_forever(
-        Arc::clone(&jobs),
-        Arc::clone(&engine),
-        evidence,
-        worker_config,
-        config.worker_idle,
-    ));
+    for index in 0..config.worker_concurrency {
+        let mut worker_config = base_worker.clone();
+        worker_config.id = format!("{}-{index}", config.worker_id);
+        tokio::spawn(worker::run_forever(
+            Arc::clone(&jobs),
+            Arc::clone(&engine),
+            Arc::clone(&evidence),
+            Arc::new(worker_config),
+            config.worker_idle,
+        ));
+    }
+
+    if !config.job_retention.is_zero() {
+        tokio::spawn(worker::run_retention(
+            Arc::clone(&jobs),
+            config.job_retention,
+            std::time::Duration::from_secs(6 * 60 * 60),
+        ));
+    }
 
     let app = api::router(api::AppState {
         store: jobs,

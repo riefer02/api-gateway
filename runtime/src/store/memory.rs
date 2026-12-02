@@ -86,6 +86,7 @@ impl JobStore for InMemoryJobStore {
             outcome: None,
             error: None,
             input: new.input,
+            attempts: 0,
         };
 
         jobs.insert(
@@ -163,6 +164,7 @@ impl JobStore for InMemoryJobStore {
                 progress: None,
             },
         )?;
+        stored.job.attempts = stored.job.attempts.saturating_add(1);
         stored.claimed_by = Some(worker_id.to_owned());
         stored.lease_expires_at = Some(lease_deadline(lease));
 
@@ -221,6 +223,14 @@ impl JobStore for InMemoryJobStore {
         }
 
         Ok(stored.job.clone())
+    }
+
+    async fn prune_terminal(&self, before: OffsetDateTime) -> Result<u64, StoreError> {
+        let mut jobs = self.jobs.lock().await;
+        let before_len = jobs.len();
+        jobs.retain(|_, stored| !stored.job.state.is_terminal() || stored.job.updated_at >= before);
+
+        Ok((before_len - jobs.len()) as u64)
     }
 }
 
@@ -310,6 +320,7 @@ mod tests {
 
         let first = claim(&store).await;
         assert_eq!(first.state, JobState::Running);
+        assert_eq!(first.attempts, 1);
 
         let second = claim(&store).await;
         assert_ne!(first.id, second.id);
@@ -478,6 +489,53 @@ mod tests {
             created.id, other_job.id,
             "two principals must not share an idempotency key"
         );
+    }
+
+    #[tokio::test]
+    async fn retention_removes_only_old_terminal_jobs() {
+        let store = InMemoryJobStore::new();
+        let old = store
+            .create(new_job("acme"))
+            .await
+            .expect("old");
+        claim(&store).await;
+        store
+            .transition(
+                "acme",
+                old.id,
+                Transition {
+                    state: JobState::Succeeded,
+                    outcome: Some("done".to_owned()),
+                    error: None,
+                    progress: None,
+                },
+            )
+            .await
+            .expect("succeed");
+
+        {
+            let mut jobs = store.jobs.lock().await;
+            jobs.get_mut(&old.id)
+                .expect("stored job")
+                .job
+                .updated_at = OffsetDateTime::now_utc() - time::Duration::days(60);
+        }
+
+        let live = store
+            .create(new_job("acme"))
+            .await
+            .expect("live");
+        let removed = store
+            .prune_terminal(OffsetDateTime::now_utc() - time::Duration::days(30))
+            .await
+            .expect("prune");
+
+        assert_eq!(removed, 1);
+        assert!(matches!(
+            store.get("acme", old.id).await,
+            Err(StoreError::NotFound)
+        ));
+        assert!(store.get("acme", live.id).await.is_ok());
     }
 
     #[tokio::test]

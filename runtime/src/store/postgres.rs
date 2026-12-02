@@ -13,7 +13,7 @@ use crate::domain::{Actor, Job, JobError, JobState, NewJob, Progress, Transition
 
 const COLUMNS: &str = "id, tenant_id, job_type, state, customer_id, subject, actor, \
      parent_request_id, input, outcome, error_code, error_message, progress, \
-     created_at, updated_at";
+     created_at, updated_at, attempts";
 
 #[derive(Clone)]
 pub struct PgJobStore {
@@ -154,6 +154,7 @@ impl JobStore for PgJobStore {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE jobs
              SET state = 'running', claimed_by = $1,
+                 attempts = attempts + 1,
                  lease_expires_at = now() + ($2::bigint * interval '1 millisecond'),
                  updated_at = now()
              WHERE id = (
@@ -263,6 +264,19 @@ impl JobStore for PgJobStore {
             }
         }
     }
+
+    async fn prune_terminal(&self, before: OffsetDateTime) -> Result<u64, StoreError> {
+        let result = sqlx::query(
+            "DELETE FROM jobs
+             WHERE state IN ('succeeded', 'failed', 'cancelled', 'expired')
+               AND updated_at < $1",
+        )
+        .bind(before)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected())
+    }
 }
 
 fn row_to_job(row: &PgRow) -> Result<Job, sqlx::Error> {
@@ -306,6 +320,7 @@ fn row_to_job(row: &PgRow) -> Result<Job, sqlx::Error> {
             _ => None,
         },
         input,
+        attempts: u32::try_from(row.try_get::<i32, _>("attempts")?).unwrap_or(0),
     })
 }
 
@@ -398,6 +413,7 @@ mod tests {
             .expect("queued job");
         assert_eq!(claimed.id, job.id);
         assert_eq!(claimed.state, JobState::Running);
+        assert_eq!(claimed.attempts, 1);
 
         let done = store
             .transition(
@@ -486,6 +502,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retention_removes_old_terminal_jobs() {
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
+            return;
+        };
+
+        let store = PgJobStore::new(pool.clone());
+        let tenant = format!("runtime-retention-{}", Uuid::new_v4());
+        let job = store
+            .create(new_job(&tenant))
+            .await
+            .expect("create");
+        store
+            .cancel(&tenant, job.id)
+            .await
+            .expect("cancel");
+
+        sqlx::query("UPDATE jobs SET updated_at = now() - interval '60 days' WHERE id = $1")
+            .bind(job.id)
+            .execute(&pool)
+            .await
+            .expect("age the job");
+
+        let removed = store
+            .prune_terminal(OffsetDateTime::now_utc() - time::Duration::days(30))
+            .await
+            .expect("prune");
+        assert_eq!(removed, 1);
+        assert!(matches!(
+            store.get(&tenant, job.id).await,
+            Err(StoreError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
     async fn an_expired_lease_returns_the_job_to_the_queue() {
         let _guard = claim_guard().await;
         let Some(pool) = pool().await else {
@@ -519,6 +571,7 @@ mod tests {
             .expect("claim")
             .expect("queued job");
         assert_eq!(reclaimed.id, job.id);
+        assert_eq!(reclaimed.attempts, 2);
 
         sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
             .bind(&tenant)

@@ -158,6 +158,7 @@ mod tests {
             outcome: Some("ok".to_owned()),
             error: None,
             input: serde_json::json!({"secret_marker": "do-not-export"}),
+            attempts: 1,
         }
     }
 

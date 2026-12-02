@@ -125,6 +125,9 @@ pub struct Job {
     pub error: Option<JobError>,
     #[serde(skip_serializing)]
     pub input: serde_json::Value,
+    /// Claims so far. Internal: never part of the API response.
+    #[serde(skip)]
+    pub attempts: u32,
 }
 
 /// A caller-chosen replay key and the hash of the admission request it binds.

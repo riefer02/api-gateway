@@ -50,4 +50,8 @@ pub trait JobStore: Send + Sync {
         id: Uuid,
         next: Transition,
     ) -> Result<Job, StoreError>;
+
+    /// Deletes terminal jobs older than `before` and returns how many rows were
+    /// removed. Non-terminal jobs are never deleted.
+    async fn prune_terminal(&self, before: OffsetDateTime) -> Result<u64, StoreError>;
 }
