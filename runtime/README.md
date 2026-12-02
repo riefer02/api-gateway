@@ -250,6 +250,13 @@ docker run --rm --env-file .env api-runtime:dev
 The image is a distroless build of the runtime binary; the gateway image is a
 separate build because the lockfiles and sources are separate.
 
+## Chaos
+
+`deploy/chaos/README.md` runs the gateway, runtime, mock IdP, and a fault-injecting
+upstream locally. `scripts/chaos_smoke.py` covers transient retry, pagination,
+checkpoint restart, self-approval, revocation, and the gateway proxy. See
+[`docs/chaos.md`](../docs/chaos.md) for the current limits.
+
 ## Test
 
 ```bash
