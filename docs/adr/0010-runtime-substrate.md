@@ -1,7 +1,8 @@
 # ADR 0010 — Runtime execution substrate and repository layout
 
 Status: accepted · 2026-12-02 · implements the boundary in
-[ADR 0008](0008-agent-runtime-boundary.md)
+[ADR 0008](0008-agent-runtime-boundary.md); the workspace layout is superseded
+by [ADR 0011](0011-independent-cargo-workspaces.md)
 
 ## Context
 
@@ -35,9 +36,9 @@ api-gateway/
 └── migrations/             # api-gateway database only
 ```
 
-One Cargo workspace, two binaries, two databases. `default-members` includes
-both, so a bare `cargo test` or `cargo clippy` covers both services. The
-gateway's `src/` does not move: the change is additive.
+Two binaries, two databases, and two independent Cargo workspaces
+([ADR 0011](0011-independent-cargo-workspaces.md)). The gateway's `src/` does
+not move: the change is additive.
 
 ### Durable execution
 

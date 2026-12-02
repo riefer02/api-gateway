@@ -1,4 +1,6 @@
 /target
+# the runtime is an independent workspace
+/runtime/target
 .env*
 !.env.example
 .vscode

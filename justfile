@@ -3,7 +3,9 @@ set shell := ["bash", "-uc"]
 default:
     @just --list
 
-# Format the workspace
+# --- gateway workspace ---
+
+# Format the gateway workspace
 fmt:
     cargo fmt --all
 
@@ -23,10 +25,6 @@ test-db:
     : "${DATABASE_URL:?DATABASE_URL is not set: run 'just db-up' and add it to .env, or export it}"; \
     cargo test --all-targets --locked
 
-# Join the gateway/runtime evidence example
-evidence-demo:
-    ./scripts/evidence-demo.sh
-
 # Dependency, license, and advisory policy
 deny:
     cargo deny check
@@ -35,8 +33,40 @@ deny:
 architecture:
     ./scripts/check-architecture.sh
 
-# Full local gate; mirrors CI
+# Gateway gate; the runtime has its own gate below.
 check: fmt-check architecture clippy test-db deny
+    @echo "gateway checks passed"
+
+# --- runtime workspace (its own Cargo.lock) ---
+
+fmt-runtime:
+    cd runtime && cargo fmt --all
+
+fmt-check-runtime:
+    cd runtime && cargo fmt --all -- --check
+
+clippy-runtime:
+    cd runtime && cargo clippy --all-targets --all-features --locked -- -D warnings
+
+test-runtime:
+    cd runtime && cargo test --all-targets --locked
+
+# The runtime Postgres test is gated on RUNTIME_DATABASE_URL, so this explicit
+# recipe is how you prove the database path locally.
+test-db-runtime:
+    @set -a; if [ -f .env ]; then . ./.env; fi; set +a; \
+    : "${RUNTIME_DATABASE_URL:?RUNTIME_DATABASE_URL is not set: point it at the runtime database}"; \
+    cd runtime && cargo test --all-targets --locked
+
+deny-runtime:
+    cd runtime && cargo deny --config ../deny.toml check
+
+# Runtime gate; independent of the gateway's.
+check-runtime: fmt-check-runtime clippy-runtime test-runtime deny-runtime
+    @echo "runtime checks passed"
+
+# Both gates, when you want one command.
+check-all: check check-runtime
     @echo "all checks passed"
 
 run:
@@ -45,6 +75,12 @@ run:
 # Local Postgres from compose.yml
 db-up:
     docker compose up -d db
+
+# Create the runtime's separate database in the local Postgres (needs `psql`).
+db-up-runtime:
+    @set -a; if [ -f .env ]; then . ./.env; fi; set +a; \
+    : "${DATABASE_URL:?DATABASE_URL is not set}"; \
+    psql "$DATABASE_URL" -c 'CREATE DATABASE api_runtime' 2>/dev/null || true
 
 db-down:
     docker compose down

@@ -12,15 +12,20 @@ versions follow [Semantic Versioning](https://semver.org).
   data layer enforces record authorization. `schemas/job-api.v1.yaml` is the
   language-neutral job API; it reuses the existing evidence envelope and
   `outcome` vocabulary. No service code changes.
-- **The runtime is scaffolded as a sibling `api-runtime` crate.** A Postgres
-  state machine with one transition table, a `JobStore` seam (Postgres and
-  in-memory), a `TokenValidator` seam, a `Connector` seam, a worker loop, the
-  job API, and an evidence builder. It has its own database and migrations under
-  `runtime/`; the gateway never shares them. See ADR 0010. Token validation is
-  deliberately `DenyAll` until JWKS lands, so authenticated routes return `503`
-  rather than trusting a header.
+- **The runtime is scaffolded as an independent `api-runtime` workspace.** A
+  Postgres state machine with one transition table, a `JobStore` seam (Postgres
+  and in-memory), a `TokenValidator` seam, a `Connector` seam, a worker loop,
+  the job API, and an evidence builder. It has its own database and migrations
+  under `runtime/`; the gateway never shares them. See ADRs 0010 and 0011.
+  Token validation is deliberately `DenyAll` until JWKS lands, so authenticated
+  routes return `503` rather than trusting a header.
 
 ### Changed
+
+- **The gateway and runtime are independent Cargo workspaces.** The root
+  workspace is the gateway; `runtime/` has its own `Cargo.lock` and gate. The
+  services no longer share dependency resolution or CI, and `just check` never
+  builds the runtime. See ADR 0011.
 
 - **Call-ledger runs are scoped by principal.** The key is now
   `(tenant_id, principal, run_id)`, not `(tenant_id, run_id)`, so two users in
@@ -33,6 +38,13 @@ versions follow [Semantic Versioning](https://semver.org).
   `DataAuditEvent` is the event; `DataAuditEntry` adds the durable row id. Status and
   latency are explicit `Option`s because old rows can lack them. No migration or
   envelope change.
+
+### Fixed
+
+- **The runtime Postgres store test claims a job before succeeding.** It had
+  transitioned `queued -> succeeded`, which the state machine correctly rejects;
+  the fast local gate skips the DB test, so only the separate runtime database
+  run exposed it.
 
 ### Security
 

@@ -1,7 +1,8 @@
 [workspace]
-members = ["runtime"]
-# Bare `cargo test`, `cargo clippy`, and `cargo build` cover both services.
-default-members = [".", "runtime"]
+# The gateway workspace. `runtime/` is an independent workspace with its own
+# lockfile and gate, so the two services never constrain each other's
+# dependency resolution or CI.
+exclude = ["runtime"]
 resolver = "3"
 
 [package]

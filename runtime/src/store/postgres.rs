@@ -290,6 +290,16 @@ mod tests {
             Err(StoreError::NotFound)
         ));
 
+        // The state machine only allows `running -> succeeded`. A test that
+        // skipped the claim hid an illegal transition until the DB path ran.
+        let claimed = store
+            .claim_next()
+            .await
+            .expect("claim")
+            .expect("queued job");
+        assert_eq!(claimed.id, job.id);
+        assert_eq!(claimed.state, JobState::Running);
+
         let done = store
             .transition(
                 &tenant,

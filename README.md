@@ -152,18 +152,21 @@ commit.
 
 ### Agent runtime
 
-`runtime/` is a separate service (`api-runtime`), not a module of the gateway. The
-gateway admits a job and grants its token; the runtime owns the job state machine,
-workers, retries, checkpoints, cancellation, approvals, and execution evidence. It has
-its own database and migrations, and the gateway proxies its job API without
-interpreting job state. Workers call internal systems directly with job-scoped
-delegated tokens; the gateway is not in their data path, and external calls go through
-a separate egress proxy.
+`runtime/` is a separate service (`api-runtime`), not a module of the gateway. It is
+its own Cargo workspace with its own `Cargo.lock` and gate (`just check-runtime`); the
+gateway gate (`just check`) never builds it. The gateway admits a job and grants its
+token; the runtime owns the job state machine, workers, retries, checkpoints,
+cancellation, approvals, and execution evidence. It has its own database and
+migrations, and the gateway proxies its job API without interpreting job state.
+Workers call internal systems directly with job-scoped delegated tokens; the gateway
+is not in their data path, and external calls go through a separate egress proxy.
 
-The wire contract is [`schemas/job-api.v1.yaml`](schemas/job-api.v1.yaml). The boundary
-and the substrate are [ADR 0008](docs/adr/0008-agent-runtime-boundary.md) and
-[ADR 0010](docs/adr/0010-runtime-substrate.md). Token validation is deliberately
-`DenyAll` in the scaffold until JWKS validation lands.
+The wire contract is [`schemas/job-api.v1.yaml`](schemas/job-api.v1.yaml). The boundary,
+the substrate, and the workspace split are
+[ADR 0008](docs/adr/0008-agent-runtime-boundary.md),
+[ADR 0010](docs/adr/0010-runtime-substrate.md), and
+[ADR 0011](docs/adr/0011-independent-cargo-workspaces.md). Token validation is
+deliberately `DenyAll` in the scaffold until JWKS validation lands.
 
 ## Routing model
 
@@ -805,10 +808,13 @@ direction.
 
 | Command | What it does |
 |---|---|
-| `just check` | fmt + architecture checks + clippy + tests + dependency policy (mirrors CI; requires `DATABASE_URL`, loads `.env`) |
+| `just check` | Gateway gate: fmt + architecture checks + clippy + tests + dependency policy (requires `DATABASE_URL`, loads `.env`) |
+| `just check-runtime` | Runtime gate: fmt + clippy + tests + dependency policy in its own workspace; the DB test is skipped |
+| `just check-all` | Both gates |
 | `just architecture` | Module direction, table ownership, metric-name rules |
-| `just test` | Tests; Postgres tests run only when `DATABASE_URL` is set |
-| `just test-db` | Tests with Postgres enforced; loads `.env` and fails when `DATABASE_URL` is missing |
+| `just test` | Gateway tests; Postgres tests run only when `DATABASE_URL` is set |
+| `just test-db` | Gateway tests with Postgres enforced; loads `.env` and fails when `DATABASE_URL` is missing |
+| `just test-db-runtime` | Runtime tests against `RUNTIME_DATABASE_URL`; the explicit database run the fast gate skips |
 | `just evidence-demo` | Joins the gateway/runtime example from `schemas/evidence-event.v1.example.jsonl` |
 | `just deny` | Licenses, advisories, duplicates, wildcards |
 | `just bench` | Measures gateway overhead against a local stub upstream |
@@ -817,7 +823,7 @@ direction.
 | `just demo-route` | Registers the demo upstream and route |
 | `just mcp-stub` | Runs a local MCP upstream on `127.0.0.1:18100` |
 | `just mcp-route` | Registers `/mcp` with a `search_tickets` allow-list |
-| `just db-up` / `just db-down` / `just db-logs` | Local Postgres |
+| `just db-up` / `just db-up-runtime` / `just db-down` / `just db-logs` | Local Postgres; `db-up-runtime` creates the runtime's separate database |
 
 Rules: CI must be green before a change lands; no `unwrap` on request paths; secrets never
 reach logs or error bodies; new dependencies go through `cargo add` and must pass `just deny`.

@@ -42,12 +42,14 @@ runtime. The contract between them is language-neutral: see
 [ADR 0008](adr/0008-agent-runtime-boundary.md) and
 [`schemas/job-api.v1.yaml`](../schemas/job-api.v1.yaml).
 
-The runtime is the sibling `api-runtime` crate in this workspace. It has its own
-database and its own migrations under `runtime/migrations`; the gateway's
-`migrations/` never contains runtime tables. Its seams are `job` (the one transition
+The runtime is the independent `api-runtime` workspace under `runtime/`. It has its
+own `Cargo.lock`, its own database, and its own migrations under
+`runtime/migrations`; the gateway's `migrations/` never contains runtime tables, and
+the gateway gate never builds the runtime. Its seams are `job` (the one transition
 table), `store` (`JobStore`, with Postgres and in-memory implementations), `auth`
 (`TokenValidator`), `engine` (`Connector`), `worker`, `api`, and `evidence`. See
-[ADR 0010](adr/0010-runtime-substrate.md).
+[ADR 0010](adr/0010-runtime-substrate.md) and
+[ADR 0011](adr/0011-independent-cargo-workspaces.md).
 
 ## Module map and dependency direction
 
@@ -250,7 +252,8 @@ make them wrong:
 - 0007 synchronous per-run call ledger (supersedes the data-plane paragraph of 0003)
 - 0008 agent runtime boundary (ingress admits and grants; runtime executes and proves)
 - 0009 principal-scoped run identity (a run id is unique per principal, not per tenant)
-- 0010 runtime substrate and repository layout (sibling crate, Postgres state machine)
+- 0010 runtime substrate and repository layout (sibling service, Postgres state machine)
+- 0011 independent Cargo workspaces per service (separate lockfiles and gates)
 
 Cross-service correlation and the evidence envelope are specified in
 [observability-evidence.md](observability-evidence.md).
