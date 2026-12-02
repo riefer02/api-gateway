@@ -99,7 +99,7 @@ schema version.
   "schema_version": 1,
   "event_id": "01J...",
   "occurred_at": "2026-12-01T15:04:05.123456Z",
-  "service": {"name": "api-runtime", "version": "0.1.0"},
+  "service": {"name": "api-runtime", "version": "0.2.0"},
   "environment": "production",
   "tenant_id": "tenant-a",
   "subject": "user-123",

@@ -19,6 +19,7 @@ src/
 ├── auth.rs     # TokenValidator port + JwtValidator/StaticValidator
 ├── auth/jwks.rs # JWKS cache, signature/issuer/audience validation
 ├── engine.rs   # Connector port + Unconfigured/Echo adapters
+├── connector.rs # Read-only HTTP JSON connector with checkpointed pagination
 ├── evidence.rs # EvidenceSink port + raw stdout adapter
 ├── worker.rs   # claim, execute, transition, emit
 ├── api.rs      # HTTP adapter; uses contract, not domain rows

@@ -3,7 +3,7 @@
 Notable changes, newest first. Format loosely follows [Keep a Changelog](https://keepachangelog.com);
 versions follow [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-02
 
 ### Changed
 

@@ -12,10 +12,10 @@
 
 ## Context
 
-The repository is a production-shaped API gateway: static API-key auth, a
+The repository started as a production-shaped API gateway: static API-key auth, a
 Postgres-backed route table, a streaming proxy, per-tenant limits, breakers,
 metrics/traces, and an audited control plane. It was built for service-to-service
-traffic.
+traffic and now also fronts a durable agent runtime.
 
 The next workload is different. An organization installs an AI connector in
 ChatGPT (custom app) or Claude (custom connector), employees use it, and the vendor
