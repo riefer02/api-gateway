@@ -8,8 +8,8 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::{JobStore, StoreError, Transition};
-use crate::job::{Job, JobState, NewJob, Progress};
+use super::{JobStore, StoreError};
+use crate::domain::{Job, JobState, NewJob, Progress, Transition};
 
 #[derive(Clone, Default)]
 pub struct InMemoryJobStore {
@@ -163,7 +163,7 @@ fn apply(job: &mut Job, next: Transition) -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::job::JobError;
+    use crate::domain::JobError;
 
     fn new_job(tenant: &str) -> NewJob {
         NewJob {

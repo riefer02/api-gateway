@@ -27,6 +27,8 @@ pub struct Config {
     pub runtime_audience: String,
     pub environment: String,
     pub worker_idle: Duration,
+    /// A connector that hangs must not hold the worker forever.
+    pub job_timeout: Duration,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -71,14 +73,33 @@ impl Config {
             return Err(ConfigError::Invalid("RUNTIME_WORKER_IDLE_MS"));
         }
 
+        let job_timeout = match get("RUNTIME_JOB_TIMEOUT_MS") {
+            None => Duration::from_secs(300),
+            Some(raw) => Duration::from_millis(
+                raw.parse()
+                    .map_err(|_| ConfigError::Invalid("RUNTIME_JOB_TIMEOUT_MS"))?,
+            ),
+        };
+        if job_timeout.is_zero() {
+            return Err(ConfigError::Invalid("RUNTIME_JOB_TIMEOUT_MS"));
+        }
+
         Ok(Self {
             bind,
             database_url: DatabaseUrl(database_url),
             runtime_audience,
             environment,
             worker_idle,
+            job_timeout,
         })
     }
+}
+
+/// Remove the connection string from a database error before it reaches a log.
+/// A URL parse or configuration error can embed the URL, including its
+/// password; the runtime applies the same redaction discipline as the gateway.
+pub fn redact_database_error(message: &str, url: &str) -> String {
+    message.replace(url, "<redacted-database-url>")
 }
 
 fn required(
@@ -118,6 +139,7 @@ mod tests {
         assert_eq!(config.runtime_audience, "runtime");
         assert_eq!(config.environment, "development");
         assert_eq!(config.worker_idle, Duration::from_secs(1));
+        assert_eq!(config.job_timeout, Duration::from_secs(300));
     }
 
     #[test]
@@ -151,6 +173,23 @@ mod tests {
             Config::from_source(source(&pairs)).unwrap_err(),
             ConfigError::Invalid("RUNTIME_AUDIENCE")
         );
+
+        let mut pairs = base();
+        pairs.push(("RUNTIME_JOB_TIMEOUT_MS", "0"));
+        assert_eq!(
+            Config::from_source(source(&pairs)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_JOB_TIMEOUT_MS")
+        );
+    }
+
+    #[test]
+    fn database_errors_lose_the_connection_string() {
+        let url = "postgres://user:secret@localhost/runtime";
+        let message = format!("could not connect to {url}: refused");
+        let redacted = redact_database_error(&message, url);
+
+        assert!(!redacted.contains("secret"));
+        assert!(redacted.contains("<redacted-database-url>"));
     }
 
     #[test]

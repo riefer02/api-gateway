@@ -10,8 +10,9 @@
 pub mod api;
 pub mod auth;
 pub mod config;
+pub mod contract;
+pub mod domain;
 pub mod engine;
 pub mod evidence;
-pub mod job;
 pub mod store;
 pub mod worker;

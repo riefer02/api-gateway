@@ -6,8 +6,8 @@ use sqlx::{PgPool, Row, postgres::PgRow, types::Json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{JobStore, StoreError, Transition};
-use crate::job::{Actor, Job, JobError, JobState, NewJob, Progress};
+use super::{JobStore, StoreError};
+use crate::domain::{Actor, Job, JobError, JobState, NewJob, Progress, Transition};
 
 const COLUMNS: &str = "id, tenant_id, job_type, state, customer_id, subject, actor, \
      parent_request_id, input, outcome, error_code, error_message, progress, \

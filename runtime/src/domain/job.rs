@@ -138,6 +138,16 @@ pub struct NewJob {
     pub parent_request_id: Option<String>,
 }
 
+/// A request to move a job. `None` leaves the existing value in place, which
+/// lets a worker report progress without restating the outcome.
+#[derive(Clone, Debug)]
+pub struct Transition {
+    pub state: JobState,
+    pub outcome: Option<String>,
+    pub error: Option<JobError>,
+    pub progress: Option<Progress>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

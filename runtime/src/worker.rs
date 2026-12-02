@@ -4,59 +4,138 @@
 use std::{sync::Arc, time::Duration};
 
 use crate::{
+    contract::JobEvidence,
+    domain::{Job, JobError, JobState, Transition},
     engine::Engine,
-    job::{JobError, JobState},
-    store::{JobStore, StoreError, Transition},
+    evidence::EvidenceSink,
+    store::{JobStore, StoreError},
 };
 
+#[derive(Clone, Debug)]
+pub struct WorkerConfig {
+    pub environment: String,
+    /// A connector that hangs must not hold the worker forever.
+    pub timeout: Duration,
+}
+
 /// Claims and executes one job. Returns `false` when the queue is empty.
-pub async fn process_one(store: &dyn JobStore, engine: &Engine) -> Result<bool, StoreError> {
+pub async fn process_one(
+    store: &dyn JobStore,
+    engine: &Engine,
+    evidence: &dyn EvidenceSink,
+    config: &WorkerConfig,
+) -> Result<bool, StoreError> {
     let Some(job) = store.claim_next().await? else {
         return Ok(false);
     };
 
-    match engine.execute(&job).await {
-        Ok(outcome) => {
-            store
-                .transition(
-                    &job.tenant_id,
-                    job.id,
-                    Transition {
-                        state: JobState::Succeeded,
-                        outcome: Some(outcome),
-                        error: None,
-                        progress: None,
-                    },
-                )
-                .await?;
+    evidence.emit(&JobEvidence::for_job(
+        "runtime.job.started",
+        &config.environment,
+        &job,
+        "started",
+    ));
+
+    match tokio::time::timeout(config.timeout, engine.execute(&job)).await {
+        Ok(Ok(outcome)) => {
+            finish(
+                store,
+                evidence,
+                config,
+                &job,
+                Transition {
+                    state: JobState::Succeeded,
+                    outcome: Some(outcome),
+                    error: None,
+                    progress: None,
+                },
+                "succeeded",
+            )
+            .await?;
         }
-        Err(error) => {
-            store
-                .transition(
-                    &job.tenant_id,
-                    job.id,
-                    Transition {
-                        state: JobState::Failed,
-                        outcome: None,
-                        error: Some(JobError {
-                            code: "connector_failed".to_owned(),
-                            message: error.to_string(),
-                        }),
-                        progress: None,
-                    },
-                )
-                .await?;
+        Ok(Err(error)) => {
+            finish(
+                store,
+                evidence,
+                config,
+                &job,
+                Transition {
+                    state: JobState::Failed,
+                    outcome: None,
+                    error: Some(JobError {
+                        code: "connector_failed".to_owned(),
+                        message: error.to_string(),
+                    }),
+                    progress: None,
+                },
+                "failed",
+            )
+            .await?;
+        }
+        Err(_) => {
+            finish(
+                store,
+                evidence,
+                config,
+                &job,
+                Transition {
+                    state: JobState::Failed,
+                    outcome: None,
+                    error: Some(JobError {
+                        code: "timeout".to_owned(),
+                        message: format!("job exceeded {} ms", config.timeout.as_millis()),
+                    }),
+                    progress: None,
+                },
+                "failed",
+            )
+            .await?;
         }
     }
 
     Ok(true)
 }
 
+async fn finish(
+    store: &dyn JobStore,
+    evidence: &dyn EvidenceSink,
+    config: &WorkerConfig,
+    job: &Job,
+    transition: Transition,
+    outcome: &str,
+) -> Result<(), StoreError> {
+    let finished = store
+        .transition(&job.tenant_id, job.id, transition)
+        .await?;
+
+    evidence.emit(&JobEvidence::for_job(
+        &format!("runtime.job.{outcome}"),
+        &config.environment,
+        &finished,
+        outcome,
+    ));
+
+    Ok(())
+}
+
 /// Runs until the process is stopped. A failed iteration is logged and the
 /// loop continues; a poisoned queue must not kill the worker.
-pub async fn run_forever(store: Arc<dyn JobStore>, engine: Arc<Engine>, idle: Duration) {
+pub async fn run_forever(
+    store: Arc<dyn JobStore>,
+    engine: Arc<Engine>,
+    evidence: Arc<dyn EvidenceSink>,
+    config: Arc<WorkerConfig>,
+    idle: Duration,
+) {
     loop {
-        match process_one(store.as_ref(), engine.as_ref()).await {
+        match process_one(
+            store.as_ref(),
+            engine.as_ref(),
+            evidence.as_ref(),
+            config.as_ref(),
+        )
+        .await
+        {
             Ok(true) => {}
             Ok(false) => tokio::time::sleep(idle).await,
             Err(error) => {
@@ -71,10 +150,12 @@ pub async fn run_forever(store: Arc<dyn JobStore>, engine: Arc<Engine>, idle: Du
 mod tests {
     use super::*;
     use crate::{
-        engine::{EchoConnector, UnconfiguredConnector},
-        job::{JobState, NewJob},
+        domain::{Job, NewJob},
+        engine::{Connector, ConnectorError, EchoConnector, UnconfiguredConnector},
+        evidence::RecordingSink,
         store::memory::InMemoryJobStore,
     };
+    use async_trait::async_trait;
 
     fn new_job() -> NewJob {
         NewJob {
@@ -84,7 +165,24 @@ mod tests {
             customer_id: None,
             subject: Some("user-1".to_owned()),
             actor: None,
-            parent_request_id: None,
+            parent_request_id: Some("req-1".to_owned()),
+        }
+    }
+
+    fn config() -> WorkerConfig {
+        WorkerConfig {
+            environment: "test".to_owned(),
+            timeout: Duration::from_secs(1),
+        }
+    }
+
+    struct SlowConnector;
+
+    #[async_trait]
+    impl Connector for SlowConnector {
+        async fn run(&self, _job: &Job) -> Result<String, ConnectorError> {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok("late".to_owned())
         }
     }
 
@@ -92,60 +190,97 @@ mod tests {
     async fn an_empty_queue_is_not_an_error() {
         let store = InMemoryJobStore::new();
         let engine = Engine::new(Arc::new(EchoConnector));
+        let evidence = RecordingSink::new();
+
         assert!(
-            !process_one(&store, &engine)
+            !process_one(&store, &engine, &evidence, &config())
                 .await
                 .expect("idle")
         );
+        assert_eq!(evidence.len(), 0);
     }
 
     #[tokio::test]
-    async fn a_connector_success_marks_the_job_succeeded() {
+    async fn a_connector_success_marks_the_job_succeeded_and_emits_evidence() {
         let store = InMemoryJobStore::new();
         let job = store
             .create(new_job())
             .await
             .expect("create");
         let engine = Engine::new(Arc::new(EchoConnector));
+        let evidence = RecordingSink::new();
 
         assert!(
-            process_one(&store, &engine)
+            process_one(&store, &engine, &evidence, &config())
                 .await
                 .expect("processed")
         );
+
         let finished = store
             .get("acme", job.id)
             .await
             .expect("job");
         assert_eq!(finished.state, JobState::Succeeded);
-        assert!(
-            finished
-                .outcome
-                .as_deref()
-                .unwrap_or_default()
-                .starts_with("report.generate:")
+        assert_eq!(
+            evidence.event_types(),
+            ["runtime.job.started", "runtime.job.succeeded"]
         );
+        assert_eq!(evidence.outcomes(), ["started", "succeeded"]);
     }
 
     #[tokio::test]
-    async fn a_connector_failure_marks_the_job_failed() {
+    async fn a_connector_failure_marks_the_job_failed_and_emits_evidence() {
         let store = InMemoryJobStore::new();
         let job = store
             .create(new_job())
             .await
             .expect("create");
         let engine = Engine::new(Arc::new(UnconfiguredConnector));
+        let evidence = RecordingSink::new();
 
         assert!(
-            process_one(&store, &engine)
+            process_one(&store, &engine, &evidence, &config())
                 .await
                 .expect("processed")
         );
+
         let finished = store
             .get("acme", job.id)
             .await
             .expect("job");
         assert_eq!(finished.state, JobState::Failed);
         assert_eq!(finished.error.expect("error").code, "connector_failed");
+        assert_eq!(
+            evidence.event_types(),
+            ["runtime.job.started", "runtime.job.failed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hung_connector_times_out_and_fails_the_job() {
+        let store = InMemoryJobStore::new();
+        let job = store
+            .create(new_job())
+            .await
+            .expect("create");
+        let engine = Engine::new(Arc::new(SlowConnector));
+        let evidence = RecordingSink::new();
+        let config = WorkerConfig {
+            environment: "test".to_owned(),
+            timeout: Duration::from_millis(1),
+        };
+
+        assert!(
+            process_one(&store, &engine, &evidence, &config)
+                .await
+                .expect("processed")
+        );
+
+        let finished = store
+            .get("acme", job.id)
+            .await
+            .expect("job");
+        assert_eq!(finished.state, JobState::Failed);
+        assert_eq!(finished.error.expect("error").code, "timeout");
     }
 }

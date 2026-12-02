@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::job::Job;
+use crate::domain::Job;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectorError {
@@ -71,7 +71,7 @@ mod tests {
         Job {
             id: Uuid::nil(),
             job_type: "report.generate".to_owned(),
-            state: crate::job::JobState::Running,
+            state: crate::domain::JobState::Running,
             tenant_id: "acme".to_owned(),
             customer_id: None,
             subject: None,
@@ -79,7 +79,7 @@ mod tests {
             parent_request_id: None,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
-            progress: crate::job::Progress::default(),
+            progress: crate::domain::Progress::default(),
             outcome: None,
             error: None,
             input: serde_json::json!({"secret": "not evidence"}),

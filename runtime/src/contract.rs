@@ -1,0 +1,233 @@
+//! The runtime's wire contract.
+//!
+//! The source of truth is `schemas/` (OpenAPI and JSON Schema). These types
+//! are the runtime's projection of that contract; the tests below check the
+//! evidence envelope's required fields against the checked-in schema so the
+//! two cannot drift silently.
+//!
+//! There is deliberately no shared Rust crate across the gateway and runtime:
+//! the schema is the contract, and each service owns its projection of it.
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::domain::{Actor, Job, JobError, JobState, Progress};
+
+/// `CreateJob` in `schemas/job-api.v1.yaml`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateJob {
+    #[serde(rename = "type")]
+    pub job_type: String,
+    pub input: serde_json::Value,
+    #[serde(default)]
+    pub customer_id: Option<String>,
+}
+
+/// The `Job` response shape. `input` is never part of it.
+#[derive(Debug, Serialize)]
+pub struct JobView {
+    pub id: Uuid,
+    #[serde(rename = "type")]
+    pub job_type: String,
+    pub state: JobState,
+    pub tenant_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub customer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<Actor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_request_id: Option<String>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+    pub progress: Progress,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<JobError>,
+}
+
+impl From<&Job> for JobView {
+    fn from(job: &Job) -> Self {
+        Self {
+            id: job.id,
+            job_type: job.job_type.clone(),
+            state: job.state,
+            tenant_id: job.tenant_id.clone(),
+            customer_id: job.customer_id.clone(),
+            subject: job.subject.clone(),
+            actor: job.actor.clone(),
+            parent_request_id: job.parent_request_id.clone(),
+            created_at: job.created_at,
+            updated_at: job.updated_at,
+            progress: job.progress.clone(),
+            outcome: job.outcome.clone(),
+            error: job.error.clone(),
+        }
+    }
+}
+
+impl From<Job> for JobView {
+    fn from(job: Job) -> Self {
+        Self::from(&job)
+    }
+}
+
+/// The error envelope shared by every failure.
+#[derive(Debug, Serialize)]
+pub struct ErrorView {
+    pub code: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Service {
+    pub name: String,
+    pub version: String,
+}
+
+/// The runtime half of `schemas/evidence-event.v1.json`.
+#[derive(Debug, Serialize)]
+pub struct JobEvidence {
+    pub schema_version: u8,
+    pub event_id: String,
+    pub occurred_at: OffsetDateTime,
+    pub service: Service,
+    pub environment: String,
+    pub tenant_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<Actor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub event_type: String,
+    pub job_id: String,
+    pub outcome: String,
+    pub detail: serde_json::Value,
+}
+
+impl JobEvidence {
+    pub fn for_job(event_type: &str, environment: &str, job: &Job, outcome: &str) -> Self {
+        Self {
+            schema_version: 1,
+            event_id: format!("runtime-{event_type}-{}", job.id),
+            occurred_at: OffsetDateTime::now_utc(),
+            service: Service {
+                name: "api-runtime".to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+            },
+            environment: environment.to_owned(),
+            tenant_id: job.tenant_id.clone(),
+            subject: job.subject.clone(),
+            actor: job.actor.clone(),
+            request_id: job.parent_request_id.clone(),
+            event_type: event_type.to_owned(),
+            job_id: job.id.to_string(),
+            outcome: outcome.to_owned(),
+            detail: serde_json::json!({ "customer_id": job.customer_id }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{Actor, JobState, Progress};
+    use uuid::Uuid;
+
+    fn job() -> Job {
+        Job {
+            id: Uuid::nil(),
+            job_type: "report.generate".to_owned(),
+            state: JobState::Succeeded,
+            tenant_id: "acme".to_owned(),
+            customer_id: Some("customer-1".to_owned()),
+            subject: Some("user-1".to_owned()),
+            actor: Some(Actor {
+                sub: "runtime".to_owned(),
+                iss: None,
+            }),
+            parent_request_id: Some("req-1".to_owned()),
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+            progress: Progress::default(),
+            outcome: Some("ok".to_owned()),
+            error: None,
+            input: serde_json::json!({"secret_marker": "do-not-export"}),
+        }
+    }
+
+    #[test]
+    fn the_job_view_is_the_contract_and_never_the_input() {
+        let value = serde_json::to_value(JobView::from(&job())).expect("json");
+        let object = value.as_object().expect("object");
+
+        for key in [
+            "id",
+            "type",
+            "state",
+            "tenant_id",
+            "created_at",
+            "updated_at",
+            "progress",
+        ] {
+            assert!(object.contains_key(key), "missing `{key}`");
+        }
+
+        assert!(!object.contains_key("input"), "input must not be returned");
+        assert_eq!(value["state"], "succeeded");
+        assert_eq!(value["parent_request_id"], "req-1");
+    }
+
+    #[test]
+    fn the_evidence_has_every_required_envelope_field() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../schemas/evidence-event.v1.json"))
+                .expect("evidence schema");
+        let required = schema["required"]
+            .as_array()
+            .expect("required fields");
+
+        let evidence = JobEvidence::for_job("runtime.job.succeeded", "test", &job(), "succeeded");
+        let value = serde_json::to_value(&evidence).expect("json");
+        let object = value.as_object().expect("object");
+
+        for key in required {
+            let key = key.as_str().expect("field name");
+            assert!(
+                object.contains_key(key),
+                "missing required evidence field `{key}`"
+            );
+        }
+
+        assert_eq!(value["job_id"], Uuid::nil().to_string());
+        assert_eq!(value["request_id"], "req-1");
+        assert_eq!(value["outcome"], "succeeded");
+        assert!(
+            !value
+                .to_string()
+                .contains("do-not-export"),
+            "job input must never reach evidence"
+        );
+    }
+
+    #[test]
+    fn every_job_state_serializes_to_the_documented_vocabulary() {
+        let states = [
+            (JobState::Queued, "queued"),
+            (JobState::Running, "running"),
+            (JobState::Succeeded, "succeeded"),
+            (JobState::Failed, "failed"),
+            (JobState::Cancelled, "cancelled"),
+            (JobState::Expired, "expired"),
+        ];
+
+        for (state, expected) in states {
+            assert_eq!(serde_json::to_value(state).expect("json"), expected);
+        }
+    }
+}

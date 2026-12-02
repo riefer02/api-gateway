@@ -10,7 +10,7 @@ pub mod postgres;
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::job::{Job, JobError, JobState, Progress};
+use crate::domain::{Job, JobState, Transition};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -24,19 +24,9 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
 }
 
-/// A request to move a job. `None` leaves the existing value in place, which
-/// lets a worker report progress without restating the outcome.
-#[derive(Clone, Debug)]
-pub struct Transition {
-    pub state: JobState,
-    pub outcome: Option<String>,
-    pub error: Option<JobError>,
-    pub progress: Option<Progress>,
-}
-
 #[async_trait]
 pub trait JobStore: Send + Sync {
-    async fn create(&self, new: crate::job::NewJob) -> Result<Job, StoreError>;
+    async fn create(&self, new: crate::domain::NewJob) -> Result<Job, StoreError>;
     async fn get(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError>;
     async fn cancel(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError>;
     /// The oldest queued job, moved to `running`. At most one caller wins.

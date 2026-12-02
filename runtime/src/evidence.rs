@@ -1,105 +1,89 @@
-//! The runtime half of the evidence contract.
+//! Evidence emission.
 //!
-//! The envelope is `schemas/evidence-event.v1.json`; this module emits the
-//! fields the runtime owns. It carries identifiers only: never input, tool
-//! arguments, results, or tokens.
+//! `EvidenceSink` is the port; the worker depends on it, not on tracing. The
+//! tracing adapter is the production implementation, and `RecordingSink` lets
+//! the worker tests assert exactly what was emitted.
 
-use serde::Serialize;
-use time::OffsetDateTime;
+#[cfg(test)]
+use std::sync::Mutex;
 
-use crate::job::Job;
+use crate::contract::JobEvidence;
 
-#[derive(Debug, Serialize)]
-pub struct Service {
-    pub name: String,
-    pub version: String,
+pub trait EvidenceSink: Send + Sync {
+    fn emit(&self, event: &JobEvidence);
 }
 
-#[derive(Debug, Serialize)]
-pub struct JobEvidence {
-    pub schema_version: u8,
-    pub event_id: String,
-    pub occurred_at: OffsetDateTime,
-    pub service: Service,
-    pub environment: String,
-    pub tenant_id: String,
-    pub event_type: String,
-    pub job_id: String,
-    pub outcome: String,
-    pub detail: serde_json::Value,
-}
+/// One JSON line per event on the `runtime.evidence` target. Identifiers only.
+pub struct TracingEvidenceSink;
 
-impl JobEvidence {
-    pub fn for_job(event_type: &str, environment: &str, job: &Job, outcome: &str) -> Self {
-        Self {
-            schema_version: 1,
-            event_id: format!("runtime-job-{}", job.id),
-            occurred_at: OffsetDateTime::now_utc(),
-            service: Service {
-                name: "api-runtime".to_owned(),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-            },
-            environment: environment.to_owned(),
-            tenant_id: job.tenant_id.clone(),
-            event_type: event_type.to_owned(),
-            job_id: job.id.to_string(),
-            outcome: outcome.to_owned(),
-            detail: serde_json::json!({
-                "parent_request_id": job.parent_request_id,
-                "customer_id": job.customer_id,
-            }),
-        }
-    }
-
-    /// One JSON line on the evidence target. A serialization failure is logged
-    /// rather than panicking inside a worker.
-    pub fn emit(&self) {
-        match serde_json::to_string(self) {
+impl EvidenceSink for TracingEvidenceSink {
+    fn emit(&self, event: &JobEvidence) {
+        match serde_json::to_string(event) {
             Ok(line) => tracing::info!(target: "runtime.evidence", evidence = %line),
             Err(error) => tracing::warn!(%error, "could not serialize evidence"),
         }
     }
 }
 
+/// Records serialized events for tests. Never compiled into production.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::job::{Actor, JobState, Progress};
-    use uuid::Uuid;
+#[derive(Default)]
+pub struct RecordingSink {
+    events: Mutex<Vec<serde_json::Value>>,
+}
 
-    fn job() -> Job {
-        Job {
-            id: Uuid::nil(),
-            job_type: "report.generate".to_owned(),
-            state: JobState::Succeeded,
-            tenant_id: "acme".to_owned(),
-            customer_id: Some("customer-1".to_owned()),
-            subject: Some("user-1".to_owned()),
-            actor: Some(Actor {
-                sub: "runtime".to_owned(),
-                iss: None,
-            }),
-            parent_request_id: Some("req-1".to_owned()),
-            created_at: OffsetDateTime::UNIX_EPOCH,
-            updated_at: OffsetDateTime::UNIX_EPOCH,
-            progress: Progress::default(),
-            outcome: Some("ok".to_owned()),
-            error: None,
-            input: serde_json::json!({"secret_marker": "do-not-export"}),
-        }
+#[cfg(test)]
+impl RecordingSink {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    #[test]
-    fn evidence_carries_identifiers_and_never_the_input() {
-        let evidence = JobEvidence::for_job("runtime.job.succeeded", "test", &job(), "succeeded");
-        let line = serde_json::to_string(&evidence).expect("serialize");
+    pub fn len(&self) -> usize {
+        self.events
+            .lock()
+            .expect("events")
+            .len()
+    }
 
-        assert!(line.contains("runtime.job.succeeded"));
-        assert!(line.contains("req-1"));
-        assert!(line.contains("customer-1"));
-        assert!(
-            !line.contains("do-not-export"),
-            "job input must never reach evidence"
-        );
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn event_types(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter_map(|event| {
+                event["event_type"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    pub fn outcomes(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter_map(|event| {
+                event["outcome"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+impl EvidenceSink for RecordingSink {
+    fn emit(&self, event: &JobEvidence) {
+        if let Ok(value) = serde_json::to_value(event) {
+            self.events
+                .lock()
+                .expect("events")
+                .push(value);
+        }
     }
 }

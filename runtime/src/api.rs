@@ -5,17 +5,17 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
     auth::{AuthError, Claims, TokenValidator},
-    job::{Job, NewJob},
+    contract::{CreateJob, ErrorView, JobView},
+    domain::NewJob,
     store::{JobStore, StoreError},
 };
 
@@ -37,21 +37,12 @@ async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "ok" }))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateJob {
-    #[serde(rename = "type")]
-    job_type: String,
-    input: serde_json::Value,
-    #[serde(default)]
-    customer_id: Option<String>,
-}
-
 async fn create_job(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<CreateJob>,
+    body: Result<Json<CreateJob>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let Json(body) = body.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
     let claims = authenticate(&state, &headers).await?;
 
     if body.job_type.trim().is_empty() {
@@ -76,7 +67,7 @@ async fn create_job(
     Ok((
         StatusCode::ACCEPTED,
         [(axum::http::header::LOCATION, location)],
-        Json(job),
+        Json(JobView::from(job)),
     )
         .into_response())
 }
@@ -85,7 +76,7 @@ async fn get_job(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<Job>, ApiError> {
+) -> Result<Json<JobView>, ApiError> {
     let claims = authenticate(&state, &headers).await?;
     let id = parse_id(&id)?;
     let job = state
@@ -93,7 +84,7 @@ async fn get_job(
         .get(&claims.tenant_id, id)
         .await?;
 
-    Ok(Json(job))
+    Ok(Json(JobView::from(job)))
 }
 
 async fn cancel_job(
@@ -108,7 +99,7 @@ async fn cancel_job(
         .cancel(&claims.tenant_id, id)
         .await?;
 
-    Ok((StatusCode::ACCEPTED, Json(job)).into_response())
+    Ok((StatusCode::ACCEPTED, Json(JobView::from(job))).into_response())
 }
 
 async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Claims, ApiError> {
@@ -196,10 +187,10 @@ impl From<StoreError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let body = Json(serde_json::json!({
-            "code": self.code,
-            "message": self.message,
-        }));
+        let body = Json(ErrorView {
+            code: self.code,
+            message: self.message,
+        });
 
         (self.status, body).into_response()
     }
@@ -283,6 +274,30 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn malformed_json_uses_the_error_envelope() {
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/jobs")
+                    .header("authorization", "Bearer alpha")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"type":"report.generate""#))
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let body = to_bytes(response.into_body(), 16_384)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(body["code"], "bad_request");
     }
 
     #[tokio::test]

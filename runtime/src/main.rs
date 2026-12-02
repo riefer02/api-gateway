@@ -5,7 +5,11 @@
 
 use std::sync::Arc;
 
-use api_runtime::{api, auth, config::Config, engine, store, worker};
+use api_runtime::{
+    api, auth,
+    config::{self, Config},
+    engine, evidence, store, worker,
+};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -20,10 +24,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = Config::from_env()?;
 
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = match sqlx::postgres::PgPoolOptions::new()
         .max_connections(8)
         .connect(config.database_url.as_str())
-        .await?;
+        .await
+    {
+        Ok(pool) => pool,
+        Err(error) => {
+            let message =
+                config::redact_database_error(&error.to_string(), config.database_url.as_str());
+            tracing::error!(%message, "cannot connect to the runtime database");
+            return Err("cannot connect to the runtime database".into());
+        }
+    };
     store::postgres::PgJobStore::migrate(&pool).await?;
 
     let jobs: Arc<dyn store::JobStore> = Arc::new(store::postgres::PgJobStore::new(pool));
@@ -34,10 +47,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::warn!("token validation is not configured; authenticated routes return 503");
 
     let engine = Arc::new(engine::Engine::new(Arc::new(engine::UnconfiguredConnector)));
+    let evidence: Arc<dyn evidence::EvidenceSink> = Arc::new(evidence::TracingEvidenceSink);
+    let worker_config = Arc::new(worker::WorkerConfig {
+        environment: config.environment.clone(),
+        timeout: config.job_timeout,
+    });
 
     tokio::spawn(worker::run_forever(
         Arc::clone(&jobs),
         Arc::clone(&engine),
+        evidence,
+        worker_config,
         config.worker_idle,
     ));
 

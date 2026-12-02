@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 
-use crate::job::Actor;
+use crate::domain::Actor;
 
 /// The identity the runtime acts for, parsed from a validated token.
 #[derive(Clone, Debug)]

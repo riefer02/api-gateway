@@ -153,7 +153,8 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
-          arguments: --manifest-path runtime/Cargo.toml --all-features
+          manifest-path: runtime/Cargo.toml
+          arguments: --all-features
 
   image:
     name: image
