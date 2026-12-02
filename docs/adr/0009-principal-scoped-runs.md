@@ -58,6 +58,11 @@ a migration side effect.
 - Pre-migration runs remain verifiable under `legacy`.
 - The migration's down path is destructive for non-`legacy` runs: the old key
   cannot represent them, so it deletes rather than silently merging chains.
+- **Rollout:** drain old binaries before applying the migration. The migration
+  drops the `principal` default, so an old binary's `run_state` insert fails
+  closed; and the down path is data loss, not a restore. The PK and unique-index
+  rebuilds take locks on the busiest write tables, so schedule the migration in
+  a maintenance window (or use a concurrent index build on a large ledger).
 
 ## Rejected alternatives
 

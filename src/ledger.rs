@@ -2276,6 +2276,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_principal_migrations_can_be_replayed() {
+        let Some(pool) = crate::testing::pg_pool().await else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+
+        let schema = crate::testing::unique("principal_migration").replace('-', "_");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+            .execute(&pool)
+            .await
+            .expect("create schema");
+
+        let mut transaction = pool.begin().await.expect("transaction");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL search_path TO \"{schema}\""
+        )))
+        .execute(&mut *transaction)
+        .await
+        .expect("search path");
+
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261130120000_call_ledger.up.sql"
+        ))
+        .execute(&mut *transaction)
+        .await
+        .expect("base schema");
+
+        sqlx::query(
+            "INSERT INTO run_state
+             (tenant_id, run_id, last_seq, last_hash, units, calls, distinct_tools, cumulative_cost_micros)
+             VALUES ('acme', 'legacy-run', 0, decode(repeat('00', 32), 'hex'), 0, 0, 0, 0)",
+        )
+        .execute(&mut *transaction)
+        .await
+        .expect("seed legacy run");
+
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261202090000_principal_scoped_runs.up.sql"
+        ))
+        .execute(&mut *transaction)
+        .await
+        .expect("principal up");
+
+        let principal: String = sqlx::query_scalar(
+            "SELECT principal FROM run_state WHERE tenant_id = 'acme' AND run_id = 'legacy-run'",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("legacy backfill");
+        assert_eq!(principal, "legacy");
+
+        sqlx::query(
+            "INSERT INTO run_state
+             (tenant_id, principal, run_id, last_seq, last_hash, units, calls, distinct_tools, cumulative_cost_micros)
+             VALUES ('acme', 'oauth:alice', 'new-run', 0, decode(repeat('00', 32), 'hex'), 0, 0, 0, 0)",
+        )
+        .execute(&mut *transaction)
+        .await
+        .expect("seed namespaced run");
+
+        for migration in [
+            include_str!("../migrations/20261202100000_widen_run_principal.up.sql"),
+            include_str!("../migrations/20261202110000_bound_run_principal_bytes.up.sql"),
+        ] {
+            sqlx::raw_sql(migration)
+                .execute(&mut *transaction)
+                .await
+                .expect("widen principal");
+        }
+
+        let check: String = sqlx::query_scalar(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint
+             WHERE conrelid = 'run_state'::regclass
+               AND conname = 'run_state_principal_check'",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("principal check");
+        assert!(
+            check.contains("octet_length"),
+            "the bound is bytes, not characters: {check}"
+        );
+
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261202090000_principal_scoped_runs.down.sql"
+        ))
+        .execute(&mut *transaction)
+        .await
+        .expect("principal down");
+
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM run_state WHERE tenant_id = 'acme'")
+                .fetch_one(&mut *transaction)
+                .await
+                .expect("count after down");
+        assert_eq!(
+            remaining, 1,
+            "the down path deletes non-legacy runs rather than merging them"
+        );
+
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261202090000_principal_scoped_runs.up.sql"
+        ))
+        .execute(&mut *transaction)
+        .await
+        .expect("principal replay");
+
+        let principal: String = sqlx::query_scalar(
+            "SELECT principal FROM run_state WHERE tenant_id = 'acme' AND run_id = 'legacy-run'",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("legacy backfill after replay");
+        assert_eq!(principal, "legacy");
+
+        transaction
+            .rollback()
+            .await
+            .expect("rollback");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA \"{schema}\" CASCADE"
+        )))
+        .execute(&pool)
+        .await
+        .expect("drop schema");
+    }
+
+    #[tokio::test]
     async fn the_migration_can_be_replayed() {
         let Some(pool) = crate::testing::pg_pool().await else {
             eprintln!("skipping: DATABASE_URL is not set");
