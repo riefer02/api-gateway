@@ -18,7 +18,7 @@ service's work.
 | Layer | Owner | Proves |
 |---|---|---|
 | Gateway admission | `api-gateway` | The caller authenticated, the route/tool was allowed or denied, and the request was accepted |
-| Job lifecycle | Agent runtime | A job was accepted, started, made progress, and reached a terminal state |
+| Job lifecycle | Agent runtime | A job was accepted, started, and reached a terminal state |
 | Tool/record access | MCP server or data API | The action was authorized against the user's own identity and this record |
 | Cross-service causality | Every service | Which request, job, and parent span produced this event |
 
@@ -84,9 +84,10 @@ partially sampled trace that looks authoritative but is not. The current runtime
 the admission trace for its single `runtime.job` span, which has no fan-out; a future
 multi-step worker should link a new root per step instead.
 
-Inbound trace headers are trusted only from a trusted proxy. The gateway already strips
-them from untrusted callers and injects its own context upstream; the runtime must do the
-same at its own boundary.
+Inbound trace headers are trusted only from a trusted proxy. The gateway strips them from
+untrusted callers and injects its own context upstream. The runtime currently accepts a
+`traceparent` on its own listener without a trusted-proxy check; applying the same rule is
+a prerequisite before that listener is exposed beyond the internal network.
 
 ## Evidence envelope
 
@@ -128,7 +129,10 @@ Constraints:
   `act`/`may_act` chain is future work for deployments that use delegated tokens.
 - `detail` holds identifiers, decisions, and classifications only. It never holds tokens,
   verifier material, request/response bodies, tool arguments/results, or record contents.
-- `trace_id` and `span_id` are the W3C hex forms when a trace exists; otherwise omit them.
+- `trace_id` and `span_id` are W3C hex forms when a trace exists; otherwise omit them.
+  They name the admission context an event belongs to. Runtime evidence uses the
+  persisted `parent_trace_id`/`parent_span_id`, not the `runtime.job` span: the span is
+  OTLP-only, while the evidence join must survive with span export disabled.
 
 Event vocabulary (minimum):
 
@@ -140,8 +144,19 @@ runtime.job.succeeded      job_id, outcome
 runtime.job.failed         job_id, error code
 runtime.job.cancelled      job_id
 runtime.tool.call          tool, decision, outcome          (future)
-runtime.job.approved       approval identity and decision   (future)
+
+runtime.job.approval_requested  approval_id, action_id, tool_name, payload_hash
+runtime.job.approval_granted    approval_id, action_id, decision, approver
+runtime.job.approval_denied     approval_id, action_id, decision, approver
+runtime.job.approval_consumed   approval_id, action_id, attempt
+runtime.job.approval_expired    approval_id                 (future expiry sweep)
+runtime.job.approval_revoked    approval_id                 (future revocation event)
 ```
+
+The approval names come from [ADR 0012](adr/0012-action-bound-approvals.md); the
+runtime approval foundation emits none of them yet. Approval events carry
+`approval_id`, `job_id`, `action_id`, `step_id`, `tool_name`, decision, approver
+identity, and `payload_hash` — never the payload.
 
 `progress` and a generic `terminal` event are not emitted in v1; the runtime
 emits the specific terminal event. A future heartbeat event must not replace the
@@ -168,12 +183,14 @@ must never be the only evidence that something did not happen.
 
 - Traces and debug logs: short retention, sampled, query-oriented.
 - Audit/evidence: durable, access-controlled, append-only. The gateway's control-plane
-  chain and the runtime's job log are the models; the best-effort data-plane queue is not.
-  Use a hash chain, WORM storage, or an external anchor when the threat model includes a
-  database writer.
+  chain is the model; the runtime's stdout evidence and the gateway's best-effort
+  data-plane queue are not durable storage. Use a hash chain, WORM storage, or an
+  external anchor when the threat model includes a database writer.
 - Retention is a product decision per event class: admission, execution, and record access
   may have different legal and operational windows. Whole-run deletion is a retention
-  action and must be distinguishable from tampering.
+  action and must be distinguishable from tampering. Approval records currently cascade
+  with job retention, so they need an independent retention or export before production
+  write tools.
 - Reading audit should itself be audited; the current admin read path does not
   yet write an access event.
 
@@ -260,6 +277,9 @@ runtime events in
 - Reading audit is not itself audited yet.
 - Runtime evidence is written directly to stdout, not to durable storage; a
   crash between commit and emit loses that event.
+- Approval records live in the runtime database with append-only triggers but
+  cascade from job retention. They have no independent retention, export, or
+  evidence writer yet; write tools stay disabled until they do.
 
 ## Open questions
 

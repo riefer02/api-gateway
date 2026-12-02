@@ -216,6 +216,13 @@ with `rule="ledger_write_failed"`. Writers for one run are serialized in-process
 so a burst of parallel calls with the same `x-run-id` queues instead of exhausting
 the optimistic retry budget; the database CAS remains the cross-replica guard.
 
+Runtime approvals are not in the gateway database. Migration `0010_approvals` rejects
+updates, but every approval row references `jobs` with `ON DELETE CASCADE`, so the only
+delete path is job retention. `RUNTIME_JOB_RETENTION_DAYS` therefore deletes approvals
+with the job. That is not an independent audit-retention policy: export approval records,
+or give them separate retention, before enabling production write tools. The foundation
+has no API, worker, or dashboard caller yet (ADR 0012).
+
 ## Roll back a tool policy
 
 Tool policy is part of the route row. A route PUT that omits `--tool-policy`, `--tenant`,
@@ -405,7 +412,8 @@ timeout logs `drain timed out; exiting with connections still open` and exits 0.
 ## Runtime
 
 The agent runtime (`runtime/`) is a separate service with its own database and metrics.
-It validates tokens itself against the IdP's JWKS; the gateway does not proxy job traffic.
+It validates tokens itself against the IdP's JWKS. Its API is exposed on its own
+listener and called directly today; the gateway does not proxy job traffic yet.
 
 - **Cold start / JWKS outage.** `/ready` returns 503 until one key set has loaded. A
   background warmup retries every 5 s, so an IdP outage keeps replicas out of rotation
@@ -426,6 +434,11 @@ It validates tokens itself against the IdP's JWKS; the gateway does not proxy jo
   keys. A replay after retention starts a new job by design.
 - **Cancellation.** `DELETE /jobs/{id}` is tenant-scoped and idempotent. It marks the job
   cancelled; a connector already running is not interrupted in v1.
+- **Approvals.** The domain/store foundation and `0010_approvals` are in place:
+  immutable action intents, requests, decisions, and consumptions with append-only
+  triggers. There is no `awaiting_approval` state, approval API, worker checkpoint,
+  dashboard, or connector caller, and approvals cascade with job retention. Write tools
+  stay disabled until those land (ADR 0012).
 - **Migration.** Runtime migrations apply on boot from `runtime/migrations`; the runtime
   never reads the gateway database.
 
@@ -459,6 +472,8 @@ It validates tokens itself against the IdP's JWKS; the gateway does not proxy jo
 11. `DATA_AUDIT_ENABLED` is true and the data-audit tables are in the backup set. If any
     route uses a `sequence` policy, include `call_ledger`, `run_state`, and `run_tools`
     in the backup set too, and schedule `admin ledger verify` at least as often as the
-    retention window.
+    retention window. If approvals will be used, back up the runtime approval tables
+    and export them independently before enabling a write tool; today they cascade with
+    job retention.
 12. Tool policies are `off` or an explicit allow-list; a route left in `off` mode
     is a deliberate decision, not an oversight.

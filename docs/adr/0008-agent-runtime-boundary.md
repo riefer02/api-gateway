@@ -8,10 +8,11 @@ The gateway is the governed front door: it authenticates, authorizes, applies
 ingress policy, exchanges tokens, records admission evidence, and meters the
 request. It is deliberately small and off the execution path.
 
-A separate agent runtime now owns long-running work: jobs, workers, retries,
-checkpoints, cancellation, approvals, and execution evidence. The consumer
-question has changed from "what did this request do?" to "what did this job do,
-for whom, and under whose authority?"
+A separate agent runtime now owns long-running work: jobs, workers, lease-based
+retries, cancellation, and execution evidence. Checkpoints, job-scoped delegated
+tokens, and approvals are the target, not the current slice. The consumer question
+has changed from "what did this request do?" to "what did this job do, for whom, and
+under whose authority?"
 
 There is a strong pull to let the gateway own the job loop because it already
 owns identity and evidence. That would turn the gateway into an orchestrator: a
@@ -29,25 +30,32 @@ runtime executes and proves.
 | Authentication and principal | Owns | Validates the token | Validates the token |
 | Route and user scopes | Owns | Consumes | — |
 | Ingress tool policy | Owns | — | — |
-| Token grant at job admission | Owns | — | — |
-| Downstream token refresh | — | Owns (with the IdP) | — |
+| Token grant at job admission | Owns, planned | — | — |
+| Downstream token refresh | — | Owns (with the IdP), planned | — |
 | Admission evidence and ingress metrics | Owns | — | — |
-| Job lifecycle, queue, retries, checkpoints | Never | Owns | — |
+| Job lifecycle, queue, retries, cancellation | Never | Owns | — |
+| Checkpoints (`progress`) | Never | Owns, planned | — |
 | Execution evidence and job metrics | Correlates | Owns | — |
-| Approvals / HITL | Ceiling only | Owns | Enforces the write |
+| Approvals / HITL | Ceiling only, planned | Owns (foundation only) | Enforces the write |
 | Customer and record authorization | Never | Never | Owns |
 | External egress policy | — | Routes through the proxy | Proxy owns |
+
+The table is the target ownership. v1 does not implement refresh, checkpoints, or an
+approval workflow; see "The runtime" below.
 
 ### The gateway
 
 - Authenticates the caller and resolves tenant, subject, and client.
 - Enforces route and user scopes.
 - Enforces ingress tool policy for traffic that enters the gateway.
-- At job admission, exchanges the caller's token for a runtime-audience token;
-  the job-scoped delegated token (`sub` = user, `act` = runtime, a data audience
-  ceiling, and a refresh token) is the target contract, not yet implemented.
+- At job admission, exchanges the caller's token for a runtime-audience token. This is
+  the target contract, not implemented: the runtime API is currently called directly.
+  The job-scoped delegated token (`sub` = user, `act` = runtime, a data audience
+  ceiling, and a refresh token) is also future work.
 - Records admission evidence and ingress metrics.
-- Proxies the control-plane job API. It does not interpret job state.
+- Does not proxy the control-plane job API yet, and never interprets job state when it
+  does. The runtime exposes the API on its own internal listener today; gateway
+  proxying is planned.
 
 ### The runtime
 
@@ -57,12 +65,14 @@ cancellation, and evidence. Token refresh, persisted delegated tokens, checkpoin
 here but are not wired yet; the first connector defines the persisted token contract.
 
 - Validates the token itself. It never trusts a forwarded identity header.
-- Owns the job state machine, queue, workers, retries, checkpoints, and
-  cancellation.
-- Refreshes or exchanges within the granted ceiling directly with the IdP.
-- Calls internal systems directly with the job-scoped token.
+- Owns the job state machine, queue, workers, lease-based retries, and
+  cancellation. Checkpoints are planned.
+- Refreshes or exchanges within the granted ceiling directly with the IdP
+  (planned; the first connector defines the persisted token contract).
+- Calls internal systems directly with the job-scoped token (planned).
 - Owns execution evidence and job metrics.
-- Owns approval state and workflow.
+- Owns approval state and workflow. The store foundation and migration have landed;
+  the state, API, worker checkpoint, and dashboard are not wired.
 
 ### The data and tool layer
 
@@ -96,7 +106,8 @@ a named cost — job availability becomes coupled to the gateway — not a defau
 ## Job API
 
 The control-plane contract is language-neutral: [`schemas/job-api.v1.yaml`](../../schemas/job-api.v1.yaml).
-The gateway proxies it and does not own its transitions.
+The runtime owns its transitions. The gateway does not proxy the API yet; the runtime
+listener is internal and callers use it directly. The proxy is planned.
 
 - `POST /jobs` → `202` with `Location`; `Idempotency-Key` makes retries safe.
 - `GET /jobs/{id}` → status, progress, outcome.
@@ -135,9 +146,10 @@ principal-scoped so two users in one tenant cannot share a ledger run.
 ## Approvals
 
 The runtime owns approval state and workflow. The gateway enforces the granted
-ceiling at admission. An approval is job-bound and action-bound: it references
-the job and step for traceability and hashes the exact action payload so it
-cannot be edited or replayed. See
+ceiling at admission once admission lands. An approval is job-bound and action-bound:
+it references the job and step for traceability and hashes the exact action payload so
+it cannot be edited or replayed. The domain/store foundation is implemented; the
+admission, decision API, worker checkpoint, and dashboard are not. See
 [ADR 0012](0012-action-bound-approvals.md). Write tools do not ship without this.
 
 ## Non-goals

@@ -156,26 +156,32 @@ commit.
 
 `runtime/` is a separate service (`api-runtime`), not a module of the gateway. It is
 its own Cargo workspace with its own `Cargo.lock` and gate (`just check-runtime`); the
-gateway gate (`just check`) never builds it. The gateway admits a job and grants its
-token; the runtime owns the job state machine, workers, retries, checkpoints,
-cancellation, approvals, and execution evidence. It has its own database and
-migrations, and the gateway proxies its job API without interpreting job state.
-Workers call internal systems directly with job-scoped delegated tokens; the gateway
-is not in their data path, and external calls go through a separate egress proxy.
-The runtime claims jobs under a fencing lease, requeues abandoned leases, runs a
-bounded supervised worker pool with a heartbeat, enforces a per-job timeout, emits
-execution evidence and a job span with W3C trace context (OTLP when configured), and
-honours `Idempotency-Key`.
+gateway gate (`just check`) never builds it. It has its own database and migrations.
 
-The wire contract is [`schemas/job-api.v1.yaml`](schemas/job-api.v1.yaml). The boundary,
-the substrate, and the workspace split are
+The runtime owns the job state machine, workers, lease-based retries, cancellation, and
+execution evidence. Action-bound approvals have landed as a domain and store foundation
+(ADR 0012), but admission, the approval API, the worker checkpoint, a dashboard, and a
+connector caller are not wired. The runtime's HTTP API (`POST /jobs`,
+`GET/DELETE /jobs/{id}`) is exposed on its own listener and called directly today; the
+gateway does not proxy it. Gateway admission and job-API proxying, including a
+runtime-audience token grant, are the planned boundary in ADR 0008.
+
+The first connector is expected to call internal systems directly with a job-scoped
+delegated token, with external calls going through a separate egress proxy; neither is
+implemented yet, and the gateway is never in the worker data path. The runtime claims
+jobs under a fencing lease, requeues abandoned leases, runs a bounded supervised worker
+pool with a heartbeat, enforces a per-job timeout, emits execution evidence and a job
+span with W3C trace context (OTLP when configured), and honours `Idempotency-Key`.
+
+The wire contract is [`schemas/job-api.v1.yaml`](schemas/job-api.v1.yaml), which is the
+runtime's API contract even when called directly. The boundary, the substrate, and the
+workspace split are
 [ADR 0008](docs/adr/0008-agent-runtime-boundary.md),
 [ADR 0010](docs/adr/0010-runtime-substrate.md),
 [ADR 0011](docs/adr/0011-independent-cargo-workspaces.md), and
 [ADR 0012](docs/adr/0012-action-bound-approvals.md) (action-bound human approvals).
-The runtime validates
-access tokens against a cached JWKS; issuer, JWKS URL, audience, clock skew, and the
-tenant/customer/parent claim names are configuration.
+The runtime validates access tokens against a cached JWKS; issuer, JWKS URL, audience,
+clock skew, and the tenant/customer/parent claim names are configuration.
 
 ## Routing model
 
@@ -454,9 +460,17 @@ mandatory in production.
 | `gateway_ready` | — (0/1, set by `/ready`) |
 | `gateway_oauth_jwks_ready` | — (0/1; key set loaded) |
 | `gateway_mcp_denied_total` | `route` |
+| `gateway_mcp_tool_calls_total` | `tenant`, `tool`, `decision` (denied names collapse to `unlisted`) |
+| `gateway_sequence_denials_total` | `rule` |
+| `gateway_ledger_write_failures_total` | — |
+| `gateway_ledger_chain_breaks_total` | — |
+| `gateway_upstream_saturated_total` | `upstream` |
 | `gateway_upstream_auth_failures_total` | `reason` |
 | `gateway_data_audit_dropped_total` | — |
 | `gateway_data_audit_write_failures_total` | — |
+
+This is a selection; the full set and its alert rules live in
+[`src/metric_names.rs`](src/metric_names.rs) and [`deploy/alerts.yml`](deploy/alerts.yml).
 
 Spans carry `route`, `upstream`, `tenant_id`, `client_id`, `key_id`, `subject`, and
 `auth_method` (identifiers only, never secrets). Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export; otherwise logs only.
@@ -634,10 +648,10 @@ CIDR, or `127.0.0.1` when the proxy runs in the same network namespace.
 1. **Rename**: `Cargo.toml` package name, the `name` in `src/admin/cli.rs`, and the
    `ENTRYPOINT` path if you change the binary.
 2. **License**: MIT is set in `LICENSE` and `Cargo.toml`; change it if that is wrong for you.
-3. **Set the pepper story**: `AUTH_PEPPER` must come from your secret manager in production.
-   To rotate, move the old value to `AUTH_PREVIOUS_PEPPERS` and keep it until every key
-   issued under it has been reissued or revoked; removing it earlier makes those keys fail
-   verification immediately, regardless of the credential cache.
+3. **Set the pepper story**: `AUTH_PEPPER` must come from your secret manager in
+   production. Rotate it with the runbook procedure; removing a previous pepper before
+   every key issued under it is reissued or revoked makes those keys fail immediately,
+   regardless of the credential cache.
 4. **Replace the demo upstream**: `just demo-route` points at swapi.dev. Delete it and
    register your own through the admin API or CLI.
 5. **Tune the limits** against a load test; the defaults are guesses for a small deployment.
@@ -656,11 +670,10 @@ CIDR, or `127.0.0.1` when the proxy runs in the same network namespace.
 Deliberately generic: no cloud provider, no vendor SDK, no auth provider. The `AuthError`
 and rate-limiter seams are where those integrations belong.
 
-Known gaps, stated plainly: rate limits, retry budgets, and breakers are per replica;
-`RATE_LIMIT_REPLICAS` divides the local budget as an approximation for a static fleet, but
-a shared limiter is still required once traffic is uneven or the replica count moves.
-Unknown-length request bodies are buffered up to the limit instead of streamed; TLS
-terminates at the edge rather than in the gateway; data-plane audit drops under sustained
+Known gaps, stated plainly: rate limits, retry budgets, and breakers are per replica
+(`RATE_LIMIT_REPLICAS` approximates a static fleet, but uneven load or an autoscaler
+moves the divisor); unknown-length request bodies are buffered up to the limit instead
+of streamed; TLS terminates at the edge; data-plane audit drops under sustained
 overload by design.
 
 ## Enterprise AI connectors (MCP)
@@ -787,7 +800,8 @@ api-gateway admin route put mcp \
   deliberate seam, not a silent fallback.
 - A static upstream credential store. Token exchange is the supported path; a
   service credential is a documented residual risk, not a default.
-- Drift alerts for a pinned schema, and a human approval workflow for write tools.
+- Drift alerts for a pinned schema, and the approval admission/worker path for write
+  tools (the domain/store foundation and migration exist; see ADR 0012).
 - DLP/PII inspection of tool output.
 - Virtual MCP aggregation across multiple upstream servers.
 - Multi-tenant admin and shared deployments. v1 is one organization per deployment.
@@ -822,13 +836,13 @@ direction.
 | `just check` | Gateway gate: fmt + architecture checks + clippy + tests + dependency policy (requires `DATABASE_URL`, loads `.env`) |
 | `just check-runtime` | Runtime gate: fmt + clippy + tests + dependency policy in its own workspace; the DB test is skipped |
 | `just check-all` | Both Rust gates plus `schema-check` |
-| `just schema-check` | JSON Schema and OpenAPI validation (cached venv in `.local/`) |
+| `just schema-check` | Evidence JSON Schema and both OpenAPI documents (`docs/openapi.yaml`, `schemas/job-api.v1.yaml`); cached venv in `.local/` |
 | `just architecture` | Module direction, table ownership, metric-name rules |
 | `just test` | Gateway tests; Postgres tests run only when `DATABASE_URL` is set |
 | `just test-db` | Gateway tests with Postgres enforced; loads `.env` and fails when `DATABASE_URL` is missing |
 | `just test-db-runtime` | Runtime tests against `RUNTIME_DATABASE_URL`; the explicit database run the fast gate skips |
 | `just test-migrations-runtime` | Applies, reverses, and re-applies every runtime migration in a throwaway schema |
-| `just mock-idp` | Development-only IdP: discovery, JWKS, user tokens, and RFC 8693 exchange |
+| `just mock-idp` | Development-only IdP: discovery, JWKS, user tokens, and RFC 8693 exchange (no scope ceiling or audience grant; never deploy) |
 | `just evidence-demo` | Joins the gateway/runtime example from `schemas/evidence-event.v1.example.jsonl` |
 | `just deny` | Licenses, advisories, duplicates, wildcards |
 | `just bench` | Measures gateway overhead against a local stub upstream |
@@ -842,7 +856,7 @@ direction.
 Rules: CI must be green before a change lands; no `unwrap` on request paths; secrets never
 reach logs or error bodies; new dependencies go through `cargo add` and must pass `just deny`.
 
-The suite runs in about two seconds. `just test` skips Postgres tests when
+`just test` skips Postgres tests when
 `DATABASE_URL` is unset; `just check` runs `just test-db`, which loads `.env` and fails
 when `DATABASE_URL` is missing or unreachable, so the local gate covers the database
 paths. Property tests cover the path, header, and client-identity invariants.

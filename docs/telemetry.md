@@ -37,6 +37,9 @@ durable identity; it does not reuse the gateway's `run_id`.
   - `created_at`/`updated_at` on database rows are written by the database
     (`now()`); retention for those rows compares against `now()` in SQL. This
     covers the runtime job table and the gateway `run_state`.
+  - Approval request and decision timestamps are supplied by the caller and covered
+    by the record hash, truncated to microseconds before hashing so the stored row
+    verifies. They are retention-cascaded from the job, not swept on their own clock.
   - Application-generated `occurred_at` (gateway data audit, ledger rows) uses
     the replica clock, and retention for those rows compares against the replica
     clock.
@@ -61,18 +64,21 @@ durable identity; it does not reuse the gateway's `run_id`.
   state are a slow-test gap, not runtime behavior.
 
 The gateway strips caller-supplied `traceparent`/`tracestate`/`baggage` and
-injects its own active context into the upstream request. The runtime parses that
-`traceparent` at admission and persists `parent_trace_id`/`parent_span_id` and
-the flags. It creates a `runtime.job` span parented to that admission context;
-when `OTEL_EXPORTER_OTLP_ENDPOINT` is set, the span is exported over OTLP.
-Evidence keeps the parent `trace_id`/`span_id`, so the admission join still works
-when span export is disabled.
+injects its own active context into the upstream request. The runtime parses a
+`traceparent` at admission when one is present and persists
+`parent_trace_id`/`parent_span_id` and the flags. It creates a `runtime.job` span parented
+to that admission context; when `OTEL_EXPORTER_OTLP_ENDPOINT` is set, the span is
+exported over OTLP. Evidence keeps the parent `trace_id`/`span_id`, so the admission join
+still works when span export is disabled.
 
 ## Events and metrics
 
 Event vocabulary and envelope: [observability-evidence.md](observability-evidence.md).
 The runtime emits `runtime.job.accepted`, `started`, `succeeded`, `failed`, and
-`cancelled`. `progress` and `approved` are future events.
+`cancelled`. ADR 0012 defines the `runtime.job.approval_*` family
+(`approval_requested`, `approval_granted`, `approval_denied`, `approval_consumed`, and
+future `expired`/`revoked`), but no approval writer exists yet. `progress` is still a
+future event.
 
 Metric names live in one module per service:
 
@@ -82,6 +88,9 @@ Metric names live in one module per service:
 Neither service uses a metric-name literal outside its module. The gateway
 scrapes `/metrics` with a token; the runtime's `/metrics` is unauthenticated and
 must be exposed only on the monitoring network or behind a policy.
+
+No approval metric exists yet; add approval counters to `runtime/src/metric_names.rs`
+with the first approval writer rather than inventing names ad hoc.
 
 ## Lifecycles
 
@@ -117,8 +126,9 @@ queued ──claim──► running ──terminal──► succeeded | failed |
    └──lease expiry───┘   (retry; attempts++ on the next claim)
 ```
 
-`expired` is a reserved state for a queue-age policy; v1 does not emit it. A
-claim is a lease: `claimed_by`, `lease_expires_at`, an `attempts` counter, and a
+`expired` is a reserved state for a queue-age policy; v1 does not emit it.
+`awaiting_approval` is specified in ADR 0012 but is not in the transition table yet.
+A claim is a lease: `claimed_by`, `lease_expires_at`, an `attempts` counter, and a
 `lease_id` fencing token. The execution timeout is validated below the lease, so
 a hung connector fails before another worker can claim the job. A worker that
 resumes after its lease lapsed gets `LeaseLost` and cannot overwrite the live
@@ -134,6 +144,15 @@ validate any token.
 The JWKS cache stays usable through an IdP outage: a stale set is served while
 one throttled refresh runs in the background. Token expiry and signature
 validation still bound a stale key; only an unknown `kid` waits for a fetch.
+
+### Runtime approvals (foundation only)
+
+Migration `0010_approvals` and the runtime domain/store implement immutable action
+intents, approval requests and items, decisions, and consumptions, with append-only
+triggers. The job state machine has no `awaiting_approval` state, and no API route,
+worker checkpoint, dashboard, or connector calls the store. A write tool must not ship
+until that path and the atomic admission unit of work exist
+([ADR 0012](adr/0012-action-bound-approvals.md)).
 
 ### Runtime evidence
 
@@ -152,14 +171,21 @@ on `job_id`. A `DELETE` on a job that is already terminal does not emit a
 
 | Data | Owner | Policy |
 |---|---|---|
-| Gateway data audit | Gateway | `AUDIT_RETENTION_DAYS` |
-| Gateway call ledger | Gateway | whole-run retention |
-| Gateway control audit | Gateway | append-only chain |
+| Gateway data audit | Gateway | `DATA_AUDIT_RETENTION_DAYS` |
+| Gateway call ledger | Gateway | `DATA_AUDIT_RETENTION_DAYS`; whole runs |
+| Gateway control audit | Gateway | `AUDIT_RETENTION_DAYS`; append-only chain |
 | Runtime jobs | Runtime | `RUNTIME_JOB_RETENTION_DAYS`; `0` keeps forever |
+| Runtime approvals | Runtime | cascade with the parent job; not an independent audit policy |
 
 Gateway ledger retention removes whole runs so a retained chain starts at
 `seq = 1`. Runtime retention removes terminal jobs; a reused idempotency key
 after retention starts a new job by design.
+
+Approval records (`action_intents`, requests, decisions, consumptions) reference `jobs`
+with `ON DELETE CASCADE`. They disappear with the terminal job under
+`RUNTIME_JOB_RETENTION_DAYS`, which is acceptable for the foundation but not a
+production approval-audit policy: export them or give them independent retention before
+enabling write tools.
 
 ### Shutdown
 
@@ -182,6 +208,7 @@ after retention starts a new job by design.
 | Call ledger / run state | shared Postgres, per run | Gateway |
 | Control audit / outbox | shared Postgres | Gateway |
 | Runtime jobs | shared runtime Postgres | Runtime |
+| Runtime approvals | shared runtime Postgres, immutable | Runtime |
 | Runtime leases / attempts | job columns in the runtime DB | Runtime |
 | Runtime metrics | per process | Runtime |
 | Evidence envelope | language-neutral schema | Both (shared contract) |
@@ -192,10 +219,13 @@ after retention starts a new job by design.
   field and not OTLP, so `RUST_LOG` cannot silence it. Job spans are OTLP when
   `OTEL_EXPORTER_OTLP_ENDPOINT` is set; the example collector still needs a
   filelog receiver for evidence.
-- `runtime.job.progress` and `runtime.job.approved` are future events.
+- `runtime.job.progress` is a future event.
 - `expired` is reserved and not emitted.
 - The runtime validates access tokens against a cached JWKS; issuer, audience,
-  leeway, and claim names are configuration. The connector is unconfigured;
-  approvals and the egress proxy are not wired.
+  leeway, and claim names are configuration. The connector is unconfigured and the
+  egress proxy is not wired.
+- Approvals are a foundation: the domain, store, and `0010_approvals` exist, but the
+  `awaiting_approval` state, admission, API, worker checkpoint, dashboard, connector
+  caller, and independent retention/export do not. Write tools stay disabled.
 - Contract tests assert required fields; they are not a full JSON Schema
   validator.

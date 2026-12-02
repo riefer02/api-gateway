@@ -13,9 +13,9 @@ no shared Rust code; the contract is [`schemas/`](../schemas).
 
 ```text
 src/
-├── domain/     # pure: Job, JobState, the one transition table, NewJob
+├── domain/     # pure: Job, JobState, the transition table, action intents and hashes
 ├── contract/   # wire DTOs, evidence envelope, schema conformance tests
-├── store/      # JobStore port + Postgres and in-memory adapters
+├── store/      # JobStore + ApprovalStore ports; Postgres and in-memory adapters
 ├── auth.rs     # TokenValidator port + JwtValidator/StaticValidator
 ├── auth/jwks.rs # JWKS cache, signature/issuer/audience validation
 ├── engine.rs   # Connector port + Unconfigured/Echo adapters
@@ -81,11 +81,27 @@ this database.
 A claim carries a fencing token. A worker that resumes after its lease expired
 gets `LeaseLost` and cannot overwrite the live attempt's terminal state.
 
+## Approval foundation
+
+`domain/approval.rs` and `store/approval.rs` implement immutable action intents,
+payload-bound canonical hashes, approval requests and items, decisions, and
+consumptions, with migration `0010_approvals` and append-only triggers. This is a
+foundation, not a workflow: no admission, API route, worker checkpoint, dashboard, or
+connector calls the store, and the job state machine has no `awaiting_approval` state.
+Write tools stay disabled until that path and the atomic admission unit of work exist.
+Approval rows also cascade from job retention; independent retention or export is
+required before production write tools (ADR 0012).
+
 ## Mock identity provider (development only)
 
 `just mock-idp` starts a loopback-only IdP with a fixed development key. It
 serves discovery, a JWKS, a `password` grant for local users, and the RFC 8693
-token-exchange grant the gateway uses.
+token-exchange grant the gateway uses in development; the runtime validates tokens
+from the same issuer.
+
+It is a **development fixture**, not a model of the gateway's production exchange:
+it performs no client authentication, enforces no scope ceiling or audience grant,
+and accepts the audience and scope the caller asks for. Never deploy it.
 
 ```bash
 just mock-idp
@@ -172,8 +188,10 @@ the database path against a separate `api_runtime` database.
 
 - `engine::UnconfiguredConnector` fails every job rather than pretending to
   execute one. The first real connector is the next slice.
-- Approvals, checkpoints (`progress`), and the egress proxy are not wired yet.
-  Write tools do not ship without a payload-bound approval.
+- Approvals have a domain/store foundation but no admission, API, worker
+  checkpoint, dashboard, or connector caller, and no `awaiting_approval` state
+  (see above). Checkpoints (`progress`) and the egress proxy are also not wired.
+  Write tools do not ship without a payload-bound, wired approval.
 - Cancellation is observed between claims, not by a running connector: a
   `DELETE` on `running` marks the job cancelled and the worker's terminal write
   loses the fence, but the connector runs to completion. A cooperative

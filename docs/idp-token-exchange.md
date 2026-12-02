@@ -32,6 +32,10 @@ Sources:
 
 ## What this means for the contract
 
+None of the admission-time grant below is implemented yet: the runtime API is called
+directly today, and the gateway neither mints nor proxies job tokens. This is the target
+contract referenced by [ADR 0008](adr/0008-agent-runtime-boundary.md).
+
 **v1 should not depend on refresh.** The only portable contract is:
 
 - A short-lived access token, audience-scoped to the connector, with read-only

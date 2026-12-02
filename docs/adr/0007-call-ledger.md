@@ -189,9 +189,10 @@ as units, not as rows.
 - Verification reads the head and the rows from one repeatable-read snapshot, so a
   concurrent writer cannot look like a missing tail. A very large run holds a read
   transaction for the walk; verification is a scheduled or manual task, not hot-path.
-- Approval is deferred. There is no `approval` decision, no approval policy
-  field, and no approval rule value in v1. Adding one is a migration, not a
-  reserved string that no code can emit.
+- Approval is deferred in the gateway ledger. There is no `approval` decision, no
+  approval policy field, and no approval rule value in v1. Adding one is a migration,
+  not a reserved string that no code can emit. (The runtime's action-bound approval
+  foundation is separate and not wired; see ADR 0012.)
 - Anchors are deferred. With whole-run retention there is no pruned prefix to
   anchor.
 

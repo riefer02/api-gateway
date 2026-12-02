@@ -17,7 +17,7 @@ never reads the gateway database. It inherits these risks:
 | Token/key substitution | No forwarded identity is believed; the runtime validates the token itself | `RUNTIME_JWKS_URL` over plaintext HTTP is a deployment error, not blocked outside production |
 | Unbounded work | `RUNTIME_*` queue/worker limits, body ceiling, lease + max attempts | No per-tenant job quota yet; the ingress rate limits are the backstop |
 | Evidence loss | Raw JSON evidence on stdout, `runtime_evidence_emitted_total`, dead-letter-free job log | stdout is at-most-once; a crash between commit and emit loses an event |
-| Approval bypass | Write tools are not shipped | Approvals are not implemented; do not enable write tools without them |
+| Approval bypass | Write tools are not shipped; the runtime approval store rejects updates and binds decisions to the action payload | The foundation has no admission, decision API, worker checkpoint, dashboard, or connector caller. Write tools stay disabled until all of them exist (ADR 0012) |
 
 ## Trust boundaries
 
@@ -49,7 +49,7 @@ never reads the gateway database. It inherits these risks:
 | Token accepted for another service | JWT validation checks signature, issuer, audience, expiry, and algorithm; ID tokens are rejected | An issuer that mints a shared audience defeats this; configure a unique audience per gateway |
 | Token passthrough / confused deputy | The inbound token is never forwarded; RFC 8693 exchange mints a token for the upstream audience; the gateway never issues tokens | Depends on the IdP binding `audience` correctly and on the upstream validating it |
 | Tool-policy bypass | `tools/call` is parsed on enforcing routes; `tools/list` is filtered; malformed bodies are refused rather than passed; a body on a non-POST method is refused rather than forwarded unparsed | An upstream that accepts non-JSON-RPC shapes or a route left in `off` mode bypasses tool policy by design. Methods other than `tools/call` (`resources/read`, `prompts/get`, and similar) are outside the tool allow-list and must be authorized by the runtime. |
-| Prompt injection through tool output | Tool allow-lists, write-tool approval (roadmap), response caps, and audit | The gateway cannot make an unsafe or over-broad tool safe; record-level authz belongs in the data layer |
+| Prompt injection through tool output | Tool allow-lists, write-tool approvals (foundation only), response caps, and audit | The gateway cannot make an unsafe or over-broad tool safe; record-level authz belongs in the data layer |
 | Cross-tenant route access | Optional `routes.tenant_id`; a tenant route is invisible to other tenants and never falls through to a shorter prefix | A shared route with broad scopes is reachable by every tenant by design |
 | Browser origin abuse / DNS rebinding | `Origin` is validated against an exact allow-list when CORS is configured; preflight is answered before auth; upstream CORS headers are stripped | With CORS unset, browser clients are not origin-checked; an MCP deployment should configure the allow-list |
 | Audit tampering or gaps | Control-plane rows are hash-chained and `admin audit verify` walks the chain; clearing a row's marker and hash, editing it, reordering it, or placing a row outside the chain after it started breaks verification. Credential mutations write their audit intent to `audit_outbox` in the same transaction, so a crash cannot leave an active key with no event. Per-call audit is route-gated with status-derived decisions, a bounded queue and explicit drop/write-failure metrics; identifiers only | The chain is unkeyed and starts at the oldest retained row, so a writer who can recompute the suffix, clear a marker *and* rewrite what follows, or remove the oldest rows is not detected; export to an append-only sink for that threat. Data-plane audit still drops under sustained overload by design. |
@@ -85,7 +85,8 @@ never reads the gateway database. It inherits these risks:
 - A durable sink for data-plane audit; the in-process queue still drops under sustained
   overload by design.
 - TLS verification for the Postgres connection, or a deployment check that requires it.
-- Tool-schema pinning and drift alerts; approval workflow for write tools.
+- Tool-schema pinning and drift alerts; the approval admission/API/worker path for
+  write tools (the store foundation landed; see ADR 0012).
 - Opaque-token introspection, with an explicit outage policy.
 - Static upstream credentials, if a customer cannot use token exchange: envelope
   encryption/KMS, rotation, and a documented residual risk.
@@ -98,5 +99,9 @@ never reads the gateway database. It inherits these risks:
   deliberate way to remove a run, so it detects quiet edits and missing rows but not a
   database writer who recomputes the chain. Ship the audit and the ledger to an
   append-only sink if the threat includes database write access.
-- Approval for high-risk tools is deferred. v1 has no approval decision, policy field, or
-  rule value; the workflow and its wire contract have to be designed together.
+- Approval for high-risk tools is not yet enforceable. The runtime has an
+  update-rejecting action-intent/approval store with payload-bound hashes (ADR 0012),
+  but no `awaiting_approval` state, admission, decision API, worker checkpoint,
+  dashboard, or connector caller. The gateway has no approval policy field or decision.
+  Do not enable write tools until that workflow is wired, and give approval records
+  independent retention/export instead of cascading them from job retention.

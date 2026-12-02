@@ -17,7 +17,7 @@ request id → CORS/Origin → metrics → trace → panic guard → deadline �
   ▼
 reject unsafe path → IP limit → authenticate → tenant limit → user limit
   → resolve route → authorize scopes → MCP policy → run sequence/ledger
-  → upstream auth → breakers → bulkhead → proxy → audit at body completion
+  → upstream auth → bulkhead → breakers → proxy → audit at body completion
   │
   ▼
 allowlisted upstream
@@ -35,24 +35,33 @@ the only control that applies pre-auth.
 ## The runtime boundary
 
 The gateway is an ingress control point, not an execution engine. A separate agent
-runtime owns jobs, workers, retries, checkpoints, cancellation, and approvals; the
-gateway admits and grants, proxies the control-plane job API, and records admission
-evidence. It never owns job state, mints an agent run id, or shares a database with the
-runtime. The contract between them is language-neutral: see
-[ADR 0008](adr/0008-agent-runtime-boundary.md) and
-[`schemas/job-api.v1.yaml`](../schemas/job-api.v1.yaml).
+runtime owns jobs, workers, lease-based retries, cancellation, execution evidence, and
+the not-yet-wired checkpoints and approvals. Today the runtime exposes its job API on
+its own listener and callers use it directly; the gateway does not proxy it, never owns
+job state, does not mint an agent run id, and shares no database with the runtime. The
+target boundary in [ADR 0008](adr/0008-agent-runtime-boundary.md) has the gateway admit
+and grant, proxy the control-plane job API, and record admission evidence; the wire
+contract is [`schemas/job-api.v1.yaml`](../schemas/job-api.v1.yaml).
 
 The runtime is the independent `api-runtime` workspace under `runtime/`. It has its
 own `Cargo.lock`, its own database, and its own migrations under
 `runtime/migrations`; the gateway's `migrations/` never contains runtime tables, and
-the gateway gate never builds the runtime. Its seams are `domain` (the pure job model and the one transition table),
-`contract` (wire DTOs and evidence, with schema conformance tests), `store`
-(`JobStore`, with Postgres and in-memory implementations), `auth` (`TokenValidator`),
+the gateway gate never builds the runtime. Its seams are `domain` (the pure job model,
+the one transition table, and the approval action/hash rules), `contract` (wire DTOs and
+evidence, with schema conformance tests), `store` (`JobStore` and `ApprovalStore`, with
+Postgres and in-memory implementations), `auth` (`TokenValidator`),
 `engine` (`Connector`), `worker`, `api`, and `evidence`. See
 [ADR 0010](adr/0010-runtime-substrate.md),
 [ADR 0011](adr/0011-independent-cargo-workspaces.md), and
-[ADR 0012](adr/0012-action-bound-approvals.md) for action-bound approvals. The cross-service
-identity, event, metric, and lifecycle map is [telemetry.md](telemetry.md).
+[ADR 0012](adr/0012-action-bound-approvals.md) for action-bound approvals. The
+cross-service identity, event, metric, and lifecycle map is [telemetry.md](telemetry.md).
+
+Approval state is runtime-local: `domain/approval.rs` owns the action id and canonical
+hashes, and `store/approval.rs` owns `action_intents`, `approval_requests`,
+`approval_request_items`, `approval_decisions`, and `approval_consumptions`. Nothing in
+`api`, `worker`, or `main` calls that store yet, and the job state machine has no
+`awaiting_approval` state, so approvals are a foundation rather than an enforced
+workflow.
 
 ## Module map and dependency direction
 
@@ -143,6 +152,11 @@ tables, and the audit writer remains the only writer to `data_audit_events`.
 | Run tool membership | `ledger` (`run_tools`) | bounded by `max_distinct_tools` or the hard 4096-tool ceiling |
 | Readiness | `state::Readiness` | TTL + grace; OAuth replicas also require a cached JWKS |
 
+Runtime state is separate and never appears in these tables: `runtime/src/store` owns
+`jobs` and the approval records (`action_intents`, `approval_requests`,
+`approval_request_items`, `approval_decisions`, `approval_consumptions`) in the runtime
+database. The gateway has no row and no query for any of them.
+
 Per-replica enforcement is deliberate and measured; see ADR 0005 before making a limit
 shared.
 
@@ -224,6 +238,10 @@ here.
   caller (ADR 0007).
 - **The JWKS and exchange caches are per replica.** An IdP outage is absorbed per replica
   and a cold replica re-fetches on first use.
+- **Approval records cascade with job retention.** `action_intents`, requests, decisions,
+  and consumptions reference `jobs` with `ON DELETE CASCADE`. That is acceptable for the
+  store foundation but not a production audit policy; export approvals or give them
+  independent retention before write tools ship (ADR 0012).
 
 ## Enforcement
 
@@ -253,10 +271,11 @@ make them wrong:
 - 0005 replica-local enforcement
 - 0006 credential store ownership and atomic rotation
 - 0007 synchronous per-run call ledger (supersedes the data-plane paragraph of 0003)
-- 0008 agent runtime boundary (ingress admits and grants; runtime executes and proves)
+- 0008 agent runtime boundary (target: ingress admits and grants; runtime executes and proves)
 - 0009 principal-scoped run identity (a run id is unique per principal, not per tenant)
 - 0010 runtime substrate and repository layout (separate service, Postgres state machine)
 - 0011 independent Cargo workspaces per service (separate lockfiles and gates)
+- 0012 action-bound human approvals (foundation landed; admission and worker path not wired)
 
 Cross-service correlation and the evidence envelope are specified in
 [observability-evidence.md](observability-evidence.md).

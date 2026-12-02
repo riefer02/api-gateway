@@ -24,7 +24,7 @@ api-gateway/
 ├── runtime/                # api-runtime binary, separate deployable
 │   ├── migrations/         # runtime database only
 │   └── src/
-│       ├── api.rs          # job API; the gateway proxies it opaquely
+│       ├── api.rs          # job API; the gateway does not proxy it yet
 │       ├── auth.rs         # TokenValidator trait + honest placeholders
 │       ├── config.rs       # every setting, validated and tested
 │       ├── engine.rs       # Connector trait + executor
@@ -80,9 +80,10 @@ before.
 ### Job API
 
 `POST /jobs`, `GET /jobs/{id}`, `DELETE /jobs/{id}`, and `GET /health`. The
-runtime validates the token itself and scopes every read by `tenant_id`; the
-gateway proxies the routes without interpreting the state machine or the
-payload. The wire contract is
+runtime validates the token itself and scopes every read by `tenant_id`. The API is
+currently exposed on the runtime's own listener and called directly; the gateway does
+not proxy these routes yet, and when it does it will not interpret the state machine or
+the payload. The wire contract is
 [`schemas/job-api.v1.yaml`](../../schemas/job-api.v1.yaml).
 
 ## Consequences
@@ -104,8 +105,9 @@ payload. The wire contract is
 - A generic agent framework, model router, plugin protocol, or multi-agent
   orchestrator.
 - Hand-rolled retries with side effects before idempotency keys exist.
-- Approvals before the first write tool; the schema is designed when the write
-  slice starts.
+- A wired approval workflow before the first write tool. The store foundation and
+  migration landed under ADR 0012; admission, the decision API, and the worker
+  checkpoint did not.
 - A shared database or shared schema with the gateway.
 - Multi-tenant admin.
 
@@ -116,5 +118,6 @@ payload. The wire contract is
   engine behind the same `JobStore`/worker seam.
 - IdP revocation semantics need a step-boundary test; the validator checks the
   token at admission, not every worker call.
-- The first write tool lands; add the approval table and payload-bound
-  approval before the connector can write.
+- The first write tool lands; wire the landed approval store into admission, the
+  decision API, and the worker checkpoint, and give approvals independent retention,
+  before the connector can write.

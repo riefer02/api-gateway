@@ -1,7 +1,9 @@
 # ADR 0012 — Action-bound human approvals
 
-Status: accepted (model) · 2026-12-02 · per-action and manifest are one
-primitive; UI phasing and policy details are open
+Status: accepted · 2026-12-02 · domain/store foundation landed; admission, API,
+worker checkpoint, dashboard, and connector caller are not wired. The next step is a
+transaction-scoped unit of work. Per-action and manifest are one primitive; UI phasing
+and policy details are open.
 
 ## Context
 
@@ -22,9 +24,10 @@ approve the plan once and walk away, while still being protected if the agent
 invents a new action. The model must support both a single action and an
 enumerated plan without becoming two subsystems.
 
-v1 has no approval state. The job state machine in
+v1 has no wired approval state. The job state machine in
 [`runtime/src/domain/job.rs`](../../runtime/src/domain/job.rs) has `queued`,
-`running`, and terminal states only.
+`running`, and terminal states only. The store foundation described below exists but
+nothing pauses a job for a decision yet.
 
 ## Decision
 
@@ -76,7 +79,7 @@ requested_by (sub/iss), tenant_id, customer_id, created_at, expires_at
 `approval_request_items` binds the request to each action:
 
 ```text
-approval_id, action_id, item_index, item_hash
+approval_id, action_id, item_index
 ```
 
 - **single-action approval** is a request with one item;
@@ -91,7 +94,7 @@ and dashboard read the same records.
 
 ```text
 approval_decisions(
-  approval_id, approver_sub, approver_act, decision,
+  id, approval_id, approver_sub, approver_iss, decision,
   reason, decided_at, decision_hash
 )
 
@@ -127,7 +130,8 @@ The database is the system of record. Evidence events are the export:
 
 ```text
 runtime.job.approval_requested
-runtime.job.approval_granted | approval_denied
+runtime.job.approval_granted
+runtime.job.approval_denied
 runtime.job.approval_consumed
 runtime.job.approval_expired        (future expiry sweep)
 runtime.job.approval_revoked        (future revocation event)
