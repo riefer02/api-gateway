@@ -170,8 +170,10 @@ honours `Idempotency-Key`.
 The wire contract is [`schemas/job-api.v1.yaml`](schemas/job-api.v1.yaml). The boundary,
 the substrate, and the workspace split are
 [ADR 0008](docs/adr/0008-agent-runtime-boundary.md),
-[ADR 0010](docs/adr/0010-runtime-substrate.md), and
-[ADR 0011](docs/adr/0011-independent-cargo-workspaces.md). The runtime validates
+[ADR 0010](docs/adr/0010-runtime-substrate.md),
+[ADR 0011](docs/adr/0011-independent-cargo-workspaces.md), and
+[ADR 0012](docs/adr/0012-per-action-approvals.md) (per-action human approvals).
+The runtime validates
 access tokens against a cached JWKS; issuer, JWKS URL, audience, clock skew, and the
 tenant/customer/parent claim names are configuration.
 

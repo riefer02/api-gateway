@@ -135,8 +135,10 @@ principal-scoped so two users in one tenant cannot share a ledger run.
 ## Approvals
 
 The runtime owns approval state and workflow. The gateway enforces the granted
-ceiling at admission. An approval binds to a hash of the exact action payload,
-not to the job. Write tools do not ship without this.
+ceiling at admission. An approval is job-bound and action-bound: it references
+the job and step for traceability and hashes the exact action payload so it
+cannot be edited or replayed. See
+[ADR 0012](0012-per-action-approvals.md). Write tools do not ship without this.
 
 ## Non-goals
 
