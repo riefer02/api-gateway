@@ -5,7 +5,29 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Added
+
+- **The agent runtime boundary is specified as a contract.** ADR 0008 fixes the
+  split: the gateway admits and grants, the runtime executes and proves, and the
+  data layer enforces record authorization. `schemas/job-api.v1.yaml` is the
+  language-neutral job API; it reuses the existing evidence envelope and
+  `outcome` vocabulary. No service code changes.
+- **The runtime is scaffolded as a sibling `api-runtime` crate.** A Postgres
+  state machine with one transition table, a `JobStore` seam (Postgres and
+  in-memory), a `TokenValidator` seam, a `Connector` seam, a worker loop, the
+  job API, and an evidence builder. It has its own database and migrations under
+  `runtime/`; the gateway never shares them. See ADR 0010. Token validation is
+  deliberately `DenyAll` until JWKS lands, so authenticated routes return `503`
+  rather than trusting a header.
+
 ### Changed
+
+- **Call-ledger runs are scoped by principal.** The key is now
+  `(tenant_id, principal, run_id)`, not `(tenant_id, run_id)`, so two users in
+  one tenant can no longer share a run id, its budget, or its chain. The
+  principal is the OAuth subject, or the client id for an API key. `RunKey` is
+  the only run handle. Pre-migration rows are grouped under `legacy`. The
+  admin ledger endpoint and CLI now require a principal. See ADR 0009.
 
 - **The data-audit write and read models share one field definition.** A
   `DataAuditEvent` is the event; `DataAuditEntry` adds the durable row id. Status and

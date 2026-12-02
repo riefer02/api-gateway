@@ -1,0 +1,386 @@
+//! The control-plane job API. The gateway proxies these routes and does not
+//! interpret the state machine; this module owns it.
+
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::{
+    auth::{AuthError, Claims, TokenValidator},
+    job::{Job, NewJob},
+    store::{JobStore, StoreError},
+};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub store: Arc<dyn JobStore>,
+    pub tokens: Arc<dyn TokenValidator>,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/jobs", post(create_job))
+        .route("/jobs/{id}", get(get_job).delete(cancel_job))
+        .with_state(state)
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok" }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateJob {
+    #[serde(rename = "type")]
+    job_type: String,
+    input: serde_json::Value,
+    #[serde(default)]
+    customer_id: Option<String>,
+}
+
+async fn create_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateJob>,
+) -> Result<Response, ApiError> {
+    let claims = authenticate(&state, &headers).await?;
+
+    if body.job_type.trim().is_empty() {
+        return Err(ApiError::bad_request("`type` must not be blank"));
+    }
+
+    let job = state
+        .store
+        .create(NewJob {
+            job_type: body.job_type,
+            input: body.input,
+            tenant_id: claims.tenant_id,
+            customer_id: body.customer_id,
+            subject: Some(claims.subject),
+            actor: claims.actor,
+            parent_request_id: claims.parent_request_id,
+        })
+        .await?;
+
+    let location = format!("/jobs/{}", job.id);
+
+    Ok((
+        StatusCode::ACCEPTED,
+        [(axum::http::header::LOCATION, location)],
+        Json(job),
+    )
+        .into_response())
+}
+
+async fn get_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Job>, ApiError> {
+    let claims = authenticate(&state, &headers).await?;
+    let id = parse_id(&id)?;
+    let job = state
+        .store
+        .get(&claims.tenant_id, id)
+        .await?;
+
+    Ok(Json(job))
+}
+
+async fn cancel_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let claims = authenticate(&state, &headers).await?;
+    let id = parse_id(&id)?;
+    let job = state
+        .store
+        .cancel(&claims.tenant_id, id)
+        .await?;
+
+    Ok((StatusCode::ACCEPTED, Json(job)).into_response())
+}
+
+async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Claims, ApiError> {
+    let value = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiError::unauthorized("missing authorization"))?;
+    let token = value
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| ApiError::unauthorized("expected a bearer token"))?;
+
+    state
+        .tokens
+        .validate(token)
+        .await
+        .map_err(ApiError::from)
+}
+
+fn parse_id(raw: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw).map_err(|_| ApiError::bad_request("job id must be a UUID"))
+}
+
+#[derive(Debug)]
+struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "bad_request", message)
+    }
+
+    fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
+    }
+
+    fn not_found() -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", "job not found")
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "conflict", message)
+    }
+
+    fn unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "job store unavailable",
+        )
+    }
+}
+
+impl From<AuthError> for ApiError {
+    fn from(error: AuthError) -> Self {
+        match error {
+            AuthError::Missing => Self::unauthorized("missing authorization"),
+            AuthError::Invalid => Self::unauthorized("invalid token"),
+            AuthError::Unavailable => Self::unavailable(),
+        }
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::NotFound => Self::not_found(),
+            StoreError::Conflict { from, to } => {
+                Self::conflict(format!("cannot move a job from {from:?} to {to:?}"))
+            }
+            StoreError::Store(_) | StoreError::Json(_) => Self::unavailable(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = Json(serde_json::json!({
+            "code": self.code,
+            "message": self.message,
+        }));
+
+        (self.status, body).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    use crate::{auth::StaticValidator, store::memory::InMemoryJobStore};
+
+    fn claims(tenant: &str, subject: &str) -> Claims {
+        Claims {
+            subject: subject.to_owned(),
+            tenant_id: tenant.to_owned(),
+            customer_id: None,
+            parent_request_id: Some("req-test".to_owned()),
+            actor: None,
+        }
+    }
+
+    fn app() -> Router {
+        let tokens = StaticValidator::new([
+            ("alpha".to_owned(), claims("acme", "user-1")),
+            ("beta".to_owned(), claims("other", "user-2")),
+        ]);
+
+        router(AppState {
+            store: Arc::new(InMemoryJobStore::new()),
+            tokens: Arc::new(tokens),
+        })
+    }
+
+    fn post_job(token: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/jobs")
+            .header("content-type", "application/json");
+
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+
+        builder
+            .body(Body::from(
+                r#"{"type":"report.generate","input":{"secret":"not-a-response"}}"#,
+            ))
+            .expect("request")
+    }
+
+    fn get_job(token: &str, id: &str) -> Request<Body> {
+        Request::builder()
+            .uri(format!("/jobs/{id}"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn health_is_public() {
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn creating_a_job_requires_a_token() {
+        let response = app()
+            .oneshot(post_job(None))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn creating_a_job_returns_202_and_a_location() {
+        let response = app()
+            .oneshot(post_job(Some("alpha")))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let location = response
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .expect("location")
+            .to_str()
+            .expect("ascii location")
+            .to_owned();
+        assert!(location.starts_with("/jobs/"));
+
+        let body = to_bytes(response.into_body(), 16_384)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+
+        assert_eq!(body["type"], "report.generate");
+        assert_eq!(body["state"], "queued");
+        assert_eq!(body["parent_request_id"], "req-test");
+        assert!(
+            body.get("input").is_none(),
+            "job input must not be returned"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_job_is_visible_only_inside_its_tenant() {
+        let app = app();
+        let created = app
+            .clone()
+            .oneshot(post_job(Some("alpha")))
+            .await
+            .expect("response");
+        let body = to_bytes(created.into_body(), 16_384)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let id = body["id"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+
+        let own = app
+            .clone()
+            .oneshot(get_job("alpha", &id))
+            .await
+            .expect("response");
+        assert_eq!(own.status(), StatusCode::OK);
+
+        let other = app
+            .oneshot(get_job("beta", &id))
+            .await
+            .expect("response");
+        assert_eq!(other.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_queued_job_returns_the_terminal_state() {
+        let app = app();
+        let created = app
+            .clone()
+            .oneshot(post_job(Some("alpha")))
+            .await
+            .expect("response");
+        let body = to_bytes(created.into_body(), 16_384)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let id = body["id"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+
+        let cancelled = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/jobs/{id}"))
+                    .header("authorization", "Bearer alpha")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(cancelled.status(), StatusCode::ACCEPTED);
+        let body = to_bytes(cancelled.into_body(), 16_384)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(body["state"], "cancelled");
+    }
+}

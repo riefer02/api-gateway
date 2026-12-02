@@ -2,7 +2,7 @@ use super::{
     AdminError, AdminService, CursorKind, Page, PageRequest, decode_cursor, encode_cursor,
     finish_page, invalid_cursor,
 };
-use crate::ledger::{self, LedgerEntry, LedgerReport, TenantLedgerReport};
+use crate::ledger::{self, LedgerEntry, LedgerReport, RunKey, TenantLedgerReport};
 
 impl AdminService {
     /// One run's ledger, oldest first. The cursor is the last `seq` returned.
@@ -10,6 +10,7 @@ impl AdminService {
         &self,
         page: PageRequest,
         tenant_id: &str,
+        principal: &str,
         run_id: &str,
     ) -> Result<Page<LedgerEntry>, AdminError> {
         let after = match page.cursor() {
@@ -23,7 +24,8 @@ impl AdminService {
             None => None,
         };
 
-        let entries = ledger::list_run(&self.pool, tenant_id, run_id, after, page.limit).await?;
+        let run = RunKey::new(tenant_id, principal, run_id);
+        let entries = ledger::list_run(&self.pool, &run, after, page.limit).await?;
 
         let entries = entries
             .into_iter()
@@ -40,9 +42,11 @@ impl AdminService {
     pub(crate) async fn verify_run_ledger(
         &self,
         tenant_id: &str,
+        principal: &str,
         run_id: &str,
     ) -> Result<LedgerReport, AdminError> {
-        ledger::verify_run(&self.pool, tenant_id, run_id)
+        let run = RunKey::new(tenant_id, principal, run_id);
+        ledger::verify_run(&self.pool, &run)
             .await
             .map_err(AdminError::from)
     }

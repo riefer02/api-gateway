@@ -2142,9 +2142,14 @@ async fn a_sequence_denial_writes_a_ledger_row_and_never_reaches_the_upstream() 
         "the denied call was not forwarded"
     );
 
-    let rows = crate::ledger::list_run(&pool, "tenant-in-memory", &run_id, None, 10)
-        .await
-        .expect("ledger rows");
+    let rows = crate::ledger::list_run(
+        &pool,
+        &crate::ledger::RunKey::new("tenant-in-memory", "client-test", &run_id),
+        None,
+        10,
+    )
+    .await
+    .expect("ledger rows");
 
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].seq, 1);
@@ -2154,9 +2159,12 @@ async fn a_sequence_denial_writes_a_ledger_row_and_never_reaches_the_upstream() 
     assert_eq!(rows[1].decision, "deny");
     assert_eq!(rows[1].rule.as_deref(), Some("max_calls"));
 
-    let report = crate::ledger::verify_run(&pool, "tenant-in-memory", &run_id)
-        .await
-        .expect("verify");
+    let report = crate::ledger::verify_run(
+        &pool,
+        &crate::ledger::RunKey::new("tenant-in-memory", "client-test", &run_id),
+    )
+    .await
+    .expect("verify");
     assert_eq!(report.broken, None);
 
     let events = recorder.events();
@@ -2222,9 +2230,14 @@ async fn an_empty_sequence_object_opts_in_with_defaults() {
 
     assert_eq!(response.status(), StatusCode::OK);
 
-    let rows = crate::ledger::list_run(&pool, "tenant-in-memory", &run_id, None, 10)
-        .await
-        .expect("ledger rows");
+    let rows = crate::ledger::list_run(
+        &pool,
+        &crate::ledger::RunKey::new("tenant-in-memory", "client-test", &run_id),
+        None,
+        10,
+    )
+    .await
+    .expect("ledger rows");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].seq, 1);
     assert_eq!(rows[0].decision, "allow");
@@ -2332,9 +2345,14 @@ async fn a_partially_denied_batch_forwards_only_the_allowed_calls() {
         "the allowed call's integer argument was rewritten: {forwarded_text}"
     );
 
-    let rows = crate::ledger::list_run(&pool, "tenant-in-memory", &run_id, None, 10)
-        .await
-        .expect("ledger rows");
+    let rows = crate::ledger::list_run(
+        &pool,
+        &crate::ledger::RunKey::new("tenant-in-memory", "client-test", &run_id),
+        None,
+        10,
+    )
+    .await
+    .expect("ledger rows");
     assert_eq!(rows.len(), 3);
 
     let events = recorder.events();

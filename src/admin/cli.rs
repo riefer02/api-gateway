@@ -104,6 +104,10 @@ pub(crate) enum LedgerCommand {
         /// Verify only this run; omit to verify every run in the tenant.
         #[arg(long)]
         run: Option<String>,
+        /// Principal that owns the run. Required with `--run`: a run id is
+        /// unique only inside `(tenant, principal)`.
+        #[arg(long, requires = "run")]
+        principal: Option<String>,
     },
 }
 
@@ -662,16 +666,25 @@ async fn run_ledger_command(
     command: LedgerCommand,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     match command {
-        LedgerCommand::Verify { tenant, run } => match run {
+        LedgerCommand::Verify {
+            tenant,
+            run,
+            principal,
+        } => match run {
             Some(run_id) => {
+                let principal = principal.ok_or("--principal is required with --run")?;
                 let report = service
-                    .verify_run_ledger(&tenant, &run_id)
+                    .verify_run_ledger(&tenant, &principal, &run_id)
                     .await?;
 
                 if let Some(broken) = report.broken {
                     return Err(format!(
-                        "ledger chain broken at tenant `{}` run `{}` seq {}: {}",
-                        broken.tenant_id, broken.run_id, broken.seq, broken.reason
+                        "ledger chain broken at tenant `{}` principal `{}` run `{}` seq {}: {}",
+                        broken.run.tenant_id,
+                        broken.run.principal,
+                        broken.run.run_id,
+                        broken.seq,
+                        broken.reason
                     )
                     .into());
                 }
@@ -690,8 +703,12 @@ async fn run_ledger_command(
 
                 if let Some(broken) = report.broken {
                     return Err(format!(
-                        "ledger chain broken at tenant `{}` run `{}` seq {}: {}",
-                        broken.tenant_id, broken.run_id, broken.seq, broken.reason
+                        "ledger chain broken at tenant `{}` principal `{}` run `{}` seq {}: {}",
+                        broken.run.tenant_id,
+                        broken.run.principal,
+                        broken.run.run_id,
+                        broken.seq,
+                        broken.reason
                     )
                     .into());
                 }

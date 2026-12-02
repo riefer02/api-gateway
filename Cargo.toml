@@ -1,3 +1,9 @@
+[workspace]
+members = ["runtime"]
+# Bare `cargo test`, `cargo clippy`, and `cargo build` cover both services.
+default-members = [".", "runtime"]
+resolver = "3"
+
 [package]
 name = "api-gateway"
 version = "0.1.0"

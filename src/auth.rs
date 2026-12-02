@@ -147,6 +147,15 @@ impl Principal {
             .as_ref()
             .map(|subject| format!("{}:{subject}", self.tenant_id))
     }
+
+    /// The principal a run belongs to. OAuth callers are scoped by subject;
+    /// API keys have no subject, so the client id is the principal. This is the
+    /// dimension that keeps a caller-chosen run id private to one identity.
+    pub(crate) fn run_principal(&self) -> &str {
+        self.subject
+            .as_deref()
+            .unwrap_or_else(|| self.client_id.as_str())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

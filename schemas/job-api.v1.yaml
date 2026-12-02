@@ -1,0 +1,283 @@
+openapi: 3.1.0
+info:
+  title: Agent Runtime Job API
+  version: 1.0.0
+  summary: The control-plane contract between the gateway and the agent runtime.
+  description: |
+    The gateway proxies these routes and does not interpret job state. The
+    runtime owns every transition. This document is the language-neutral source
+    of truth for the boundary; see `docs/adr/0008-agent-runtime-boundary.md`.
+
+    Coordinates:
+    - `parent_request_id` is the gateway request that admitted the job.
+    - `job_id` is minted by the runtime and is the durable run identity.
+    - `customer_id` is a data partition, not a gateway tenant.
+
+    States reuse the evidence envelope's `outcome` vocabulary:
+    `queued` (evidence `accepted`), `running` (evidence `started`),
+    `succeeded`, `failed`, `cancelled`, `expired`.
+servers:
+  - url: https://runtime.internal
+    description: Replace with the deployment's runtime origin.
+security:
+  - bearerAuth: []
+paths:
+  /jobs:
+    post:
+      operationId: createJob
+      summary: Admit and start a job.
+      description: |
+        The runtime records the caller's tenant, subject, actor, and the parent
+        gateway request. `Idempotency-Key` makes a retried admission return the
+        same job instead of starting a second one.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateJob"
+      responses:
+        "202":
+          description: Job accepted. Follow `Location`.
+          headers:
+            Location:
+              description: Canonical URL of the created job.
+              schema:
+                type: string
+                format: uri-reference
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: The idempotency key was reused with a different request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /jobs/{jobId}:
+    parameters:
+      - $ref: "#/components/parameters/JobId"
+    get:
+      operationId: getJob
+      summary: Read a job's status, progress, and outcome.
+      responses:
+        "200":
+          description: The current job.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      operationId: cancelJob
+      summary: Request cancellation.
+      description: |
+        Cancellation is cooperative. A terminal job is returned unchanged.
+        The runtime stops at the next checkpoint boundary.
+      responses:
+        "202":
+          description: Cancellation recorded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        A runtime-audience token obtained by the gateway at admission. The
+        runtime validates issuer, audience, expiry, `act`, and the granted
+        ceiling. It never trusts a forwarded identity header.
+  parameters:
+    JobId:
+      name: jobId
+      in: path
+      required: true
+      description: The runtime-minted durable job id.
+      schema:
+        type: string
+        format: uuid
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Client-chosen key scoped to the caller. A replay with the same body
+        returns the original job; a replay with a different body is `409`.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+  responses:
+    BadRequest:
+      description: The request body or headers are invalid.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: Missing or invalid credential.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: The caller may not act on this job or customer.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: No such job for this caller.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    CreateJob:
+      type: object
+      additionalProperties: false
+      required: [type, input]
+      properties:
+        type:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[a-z][a-z0-9_.-]*$"
+          description: The runtime's job type, for example `report.generate`.
+        input:
+          type: object
+          description: Job-specific input. The runtime validates it per type.
+        customer_id:
+          type: [string, "null"]
+          maxLength: 128
+          description: The data partition this job may act on.
+    Job:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - type
+        - state
+        - tenant_id
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The runtime-minted durable job id.
+        type:
+          type: string
+          maxLength: 128
+        state:
+          $ref: "#/components/schemas/JobState"
+        tenant_id:
+          type: string
+          maxLength: 128
+        customer_id:
+          type: [string, "null"]
+          maxLength: 128
+        subject:
+          type: [string, "null"]
+          maxLength: 512
+          description: The user the job acts for.
+        actor:
+          type: [object, "null"]
+          description: The delegation chain, from the token.
+          additionalProperties: false
+          required: [sub]
+          properties:
+            sub:
+              type: string
+              maxLength: 512
+            iss:
+              type: string
+              maxLength: 512
+        parent_request_id:
+          type: [string, "null"]
+          maxLength: 128
+          description: The gateway request that admitted the job.
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        progress:
+          $ref: "#/components/schemas/Progress"
+        outcome:
+          type: [string, "null"]
+          maxLength: 128
+          description: A short terminal summary. Never payload contents.
+        error:
+          oneOf:
+            - $ref: "#/components/schemas/JobError"
+            - type: "null"
+    JobState:
+      type: string
+      description: |
+        `queued` and `running` are non-terminal. `succeeded`, `failed`,
+        `cancelled`, and `expired` are terminal.
+      enum: [queued, running, succeeded, failed, cancelled, expired]
+    Progress:
+      type: object
+      additionalProperties: false
+      properties:
+        steps_completed:
+          type: integer
+          minimum: 0
+        steps_total:
+          type: [integer, "null"]
+          minimum: 0
+        current_step:
+          type: [string, "null"]
+          maxLength: 128
+    JobError:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          maxLength: 128
+        message:
+          type: string
+          maxLength: 1024
+    Error:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          maxLength: 128
+        message:
+          type: string
+          maxLength: 1024
+        request_id:
+          type: [string, "null"]
+          maxLength: 128

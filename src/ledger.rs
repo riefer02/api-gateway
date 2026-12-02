@@ -35,9 +35,9 @@ const MAX_RUN_LOCKS: usize = 4_096;
 static RUN_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-async fn lock_run(tenant_id: &str, run_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+async fn lock_run(run: &RunKey) -> tokio::sync::OwnedMutexGuard<()> {
     // NUL cannot occur in either id, so the concatenation is unambiguous.
-    let key = format!("{tenant_id}\0{run_id}");
+    let key = run.lock_key();
 
     let lock = {
         let mut locks = RUN_LOCKS
@@ -80,12 +80,46 @@ const VERIFY_PAGE: i64 = 512;
 const PRUNE_BATCH: i64 = 100;
 const PRUNE_LOCK: i64 = 0x6c65_6467_6572_7072; // "ledgerpr"
 
+/// The complete identity of one ledger run.
+///
+/// A run id is caller-chosen and unique only inside a `(tenant, principal)`
+/// namespace, so these three fields are the only safe handle. A bare `run_id`
+/// is never enough to address a run, and three loose strings invite the
+/// argument-order mistake this type exists to prevent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RunKey {
+    pub(crate) tenant_id: String,
+    pub(crate) principal: String,
+    pub(crate) run_id: String,
+}
+
+impl RunKey {
+    pub(crate) fn new(
+        tenant_id: impl Into<String>,
+        principal: impl Into<String>,
+        run_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            tenant_id: tenant_id.into(),
+            principal: principal.into(),
+            run_id: run_id.into(),
+        }
+    }
+
+    /// The in-process lock key. `NUL` cannot appear in a run id (the header
+    /// validator forbids it) and is vanishingly unlikely in a subject, so the
+    /// join cannot alias two different runs. The database key remains the
+    /// correctness boundary; this only decides who waits on this replica.
+    fn lock_key(&self) -> String {
+        format!("{}\0{}\0{}", self.tenant_id, self.principal, self.run_id)
+    }
+}
+
 /// What one call needs from the authenticated request. Identifiers only; the
 /// ledger never sees a payload.
 #[derive(Clone, Debug)]
 pub(crate) struct LedgerContext {
-    pub(crate) tenant_id: String,
-    pub(crate) run_id: String,
+    pub(crate) run: RunKey,
     pub(crate) subject: Option<String>,
     pub(crate) assistant: Option<String>,
     pub(crate) auth_method: String,
@@ -149,8 +183,7 @@ struct RunCounts {
 #[derive(Clone, Debug)]
 pub(crate) struct LedgerRow {
     pub(crate) occurred_at: OffsetDateTime,
-    pub(crate) tenant_id: String,
-    pub(crate) run_id: String,
+    pub(crate) run: RunKey,
     pub(crate) seq: i64,
     pub(crate) prev_hash: Vec<u8>,
     pub(crate) chain_hash: Vec<u8>,
@@ -180,8 +213,7 @@ pub(crate) type LedgerEntry = LedgerRow;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LedgerBreak {
-    pub(crate) tenant_id: String,
-    pub(crate) run_id: String,
+    pub(crate) run: RunKey,
     pub(crate) seq: i64,
     pub(crate) reason: String,
 }
@@ -272,7 +304,7 @@ pub(crate) async fn record_calls(
 
     // One writer per run inside this replica. Requests for different runs
     // never wait for each other.
-    let _run = lock_run(&context.tenant_id, &context.run_id).await;
+    let _run = lock_run(&context.run).await;
 
     for attempt in 0..MAX_ATTEMPTS {
         match try_record(pool, policy, context, calls).await {
@@ -307,12 +339,13 @@ async fn try_record(
     // The row exists before the first call so the counters and chain head have
     // one place to live. `ON CONFLICT` makes the creator cheap to retry.
     sqlx::query(
-        "INSERT INTO run_state (tenant_id, run_id, last_seq, last_hash)
-         VALUES ($1, $2, 0, $3)
-         ON CONFLICT (tenant_id, run_id) DO NOTHING",
+        "INSERT INTO run_state (tenant_id, principal, run_id, last_seq, last_hash)
+         VALUES ($1, $2, $3, 0, $4)
+         ON CONFLICT (tenant_id, principal, run_id) DO NOTHING",
     )
-    .bind(&context.tenant_id)
-    .bind(&context.run_id)
+    .bind(&context.run.tenant_id)
+    .bind(&context.run.principal)
+    .bind(&context.run.run_id)
     .bind(GENESIS_HASH.as_slice())
     .execute(&mut *transaction)
     .await?;
@@ -320,10 +353,11 @@ async fn try_record(
     let state = sqlx::query(
         "SELECT last_seq, last_hash, calls, units, distinct_tools, cumulative_cost_micros
          FROM run_state
-         WHERE tenant_id = $1 AND run_id = $2",
+         WHERE tenant_id = $1 AND principal = $2 AND run_id = $3",
     )
-    .bind(&context.tenant_id)
-    .bind(&context.run_id)
+    .bind(&context.run.tenant_id)
+    .bind(&context.run.principal)
+    .bind(&context.run.run_id)
     .fetch_one(&mut *transaction)
     .await?;
 
@@ -337,12 +371,15 @@ async fn try_record(
     let mut cumulative_cost_micros =
         u64::try_from(state.try_get::<i64, _>("cumulative_cost_micros")?).unwrap_or(0);
 
-    let existing_tools: Vec<String> =
-        sqlx::query_scalar("SELECT tool_name FROM run_tools WHERE tenant_id = $1 AND run_id = $2")
-            .bind(&context.tenant_id)
-            .bind(&context.run_id)
-            .fetch_all(&mut *transaction)
-            .await?;
+    let existing_tools: Vec<String> = sqlx::query_scalar(
+        "SELECT tool_name FROM run_tools
+         WHERE tenant_id = $1 AND principal = $2 AND run_id = $3",
+    )
+    .bind(&context.run.tenant_id)
+    .bind(&context.run.principal)
+    .bind(&context.run.run_id)
+    .fetch_all(&mut *transaction)
+    .await?;
 
     let mut tools: HashSet<String> = existing_tools.into_iter().collect();
     let mut new_tools: Vec<(String, i64)> = Vec::new();
@@ -389,8 +426,7 @@ async fn try_record(
 
         let mut row = LedgerRow {
             occurred_at,
-            tenant_id: context.tenant_id.clone(),
-            run_id: context.run_id.clone(),
+            run: context.run.clone(),
             seq,
             prev_hash: previous_hash.to_vec(),
             chain_hash: GENESIS_HASH.to_vec(),
@@ -441,12 +477,13 @@ async fn try_record(
 
     let updated = sqlx::query(
         "UPDATE run_state
-         SET last_seq = $3, last_hash = $4, calls = $5, units = $6,
-             distinct_tools = $7, cumulative_cost_micros = $8, updated_at = now()
-         WHERE tenant_id = $1 AND run_id = $2 AND last_seq = $9",
+         SET last_seq = $4, last_hash = $5, calls = $6, units = $7,
+             distinct_tools = $8, cumulative_cost_micros = $9, updated_at = now()
+         WHERE tenant_id = $1 AND principal = $2 AND run_id = $3 AND last_seq = $10",
     )
-    .bind(&context.tenant_id)
-    .bind(&context.run_id)
+    .bind(&context.run.tenant_id)
+    .bind(&context.run.principal)
+    .bind(&context.run.run_id)
     .bind(seq)
     .bind(previous_hash.as_slice())
     .bind(i64::try_from(counts.calls).unwrap_or(i64::MAX))
@@ -466,12 +503,13 @@ async fn try_record(
 
     for (tool_name, first_seq) in &new_tools {
         sqlx::query(
-            "INSERT INTO run_tools (tenant_id, run_id, tool_name, first_seq)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (tenant_id, run_id, tool_name) DO NOTHING",
+            "INSERT INTO run_tools (tenant_id, principal, run_id, tool_name, first_seq)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (tenant_id, principal, run_id, tool_name) DO NOTHING",
         )
-        .bind(&context.tenant_id)
-        .bind(&context.run_id)
+        .bind(&context.run.tenant_id)
+        .bind(&context.run.principal)
+        .bind(&context.run.run_id)
         .bind(tool_name)
         .bind(first_seq)
         .execute(&mut *transaction)
@@ -489,7 +527,7 @@ async fn insert_rows(
 ) -> Result<(), sqlx::Error> {
     let mut query = QueryBuilder::new(
         "INSERT INTO call_ledger
-         (occurred_at, tenant_id, run_id, seq, prev_hash, chain_hash, subject,
+         (occurred_at, tenant_id, principal, run_id, seq, prev_hash, chain_hash, subject,
           assistant, auth_method, mcp_method, route_id, tool_name, decision, rule,
           units, unit_kind, cumulative_units, cost_micros, cumulative_cost_micros,
           request_bytes, response_bytes, request_id, token_id, detail)
@@ -498,8 +536,9 @@ async fn insert_rows(
 
     query.push_values(rows, |mut row, entry| {
         row.push_bind(entry.occurred_at)
-            .push_bind(&entry.tenant_id)
-            .push_bind(&entry.run_id)
+            .push_bind(&entry.run.tenant_id)
+            .push_bind(&entry.run.principal)
+            .push_bind(&entry.run.run_id)
             .push_bind(entry.seq)
             .push_bind(entry.prev_hash.as_slice())
             .push_bind(entry.chain_hash.as_slice())
@@ -540,8 +579,8 @@ fn hash_row(row: &LedgerRow) -> [u8; 32] {
     use sha2::Digest as _;
 
     let material = serde_json::json!({
-        "tenant_id": row.tenant_id,
-        "run_id": row.run_id,
+        "tenant_id": row.run.tenant_id,
+        "run_id": row.run.run_id,
         "seq": row.seq,
         "occurred_at": row.occurred_at.unix_timestamp_nanos().to_string(),
         "subject": row.subject,
@@ -590,8 +629,7 @@ fn truncate_to_micros(at: OffsetDateTime) -> OffsetDateTime {
 /// into two column lists or two mappings.
 async fn select_rows<'e, E>(
     executor: E,
-    tenant_id: &str,
-    run_id: &str,
+    run: &RunKey,
     after_seq: Option<i64>,
     limit: i64,
 ) -> Result<Vec<LedgerRow>, LedgerError>
@@ -599,18 +637,19 @@ where
     E: sqlx::Executor<'e, Database = Postgres>,
 {
     let rows = sqlx::query(
-        "SELECT occurred_at, tenant_id, run_id, seq, prev_hash, chain_hash, subject,
+        "SELECT occurred_at, tenant_id, principal, run_id, seq, prev_hash, chain_hash, subject,
                 assistant, auth_method, mcp_method, route_id, tool_name, decision, rule,
                 units, unit_kind, cumulative_units, cost_micros, cumulative_cost_micros,
                 request_bytes, response_bytes, request_id, token_id, detail
          FROM call_ledger
-         WHERE tenant_id = $1 AND run_id = $2
-           AND ($3::bigint IS NULL OR seq > $3)
+         WHERE tenant_id = $1 AND principal = $2 AND run_id = $3
+           AND ($4::bigint IS NULL OR seq > $4)
          ORDER BY seq ASC
-         LIMIT $4",
+         LIMIT $5",
     )
-    .bind(tenant_id)
-    .bind(run_id)
+    .bind(&run.tenant_id)
+    .bind(&run.principal)
+    .bind(&run.run_id)
     .bind(after_seq)
     .bind(limit)
     .fetch_all(executor)
@@ -626,46 +665,37 @@ where
 /// caller can decide whether another page exists.
 pub(crate) async fn list_run(
     pool: &PgPool,
-    tenant_id: &str,
-    run_id: &str,
+    run: &RunKey,
     after_seq: Option<i64>,
     limit: u32,
 ) -> Result<Vec<LedgerEntry>, LedgerError> {
-    let rows = select_rows(
-        pool,
-        tenant_id,
-        run_id,
-        after_seq,
-        i64::from(limit.saturating_add(1)),
-    )
-    .await?;
+    let rows = select_rows(pool, run, after_seq, i64::from(limit.saturating_add(1))).await?;
 
-    if rows.is_empty() && !run_exists(pool, tenant_id, run_id).await? {
-        return Err(LedgerError::NotFound(run_id.to_owned()));
+    if rows.is_empty() && !run_exists(pool, run).await? {
+        return Err(LedgerError::NotFound(run.run_id.clone()));
     }
 
     Ok(rows)
 }
 
-async fn run_exists(pool: &PgPool, tenant_id: &str, run_id: &str) -> Result<bool, LedgerError> {
-    let exists: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM run_state WHERE tenant_id = $1 AND run_id = $2")
-            .bind(tenant_id)
-            .bind(run_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(LedgerError::Store)?;
+async fn run_exists(pool: &PgPool, run: &RunKey) -> Result<bool, LedgerError> {
+    let exists: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM run_state
+         WHERE tenant_id = $1 AND principal = $2 AND run_id = $3",
+    )
+    .bind(&run.tenant_id)
+    .bind(&run.principal)
+    .bind(&run.run_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(LedgerError::Store)?;
 
     Ok(exists.is_some())
 }
 
 /// Walks one run from `seq = 1`. A retained chain is complete because
 /// retention deletes whole runs, so the first row must link to genesis.
-pub(crate) async fn verify_run(
-    pool: &PgPool,
-    tenant_id: &str,
-    run_id: &str,
-) -> Result<LedgerReport, LedgerError> {
+pub(crate) async fn verify_run(pool: &PgPool, run: &RunKey) -> Result<LedgerReport, LedgerError> {
     // The head and the rows must come from one snapshot. A writer committing
     // between the two reads would otherwise look like a missing tail.
     let mut transaction = pool
@@ -678,7 +708,7 @@ pub(crate) async fn verify_run(
         .await
         .map_err(LedgerError::Store)?;
 
-    let report = verify_run_in(&mut transaction, tenant_id, run_id).await?;
+    let report = verify_run_in(&mut transaction, run).await?;
 
     transaction
         .rollback()
@@ -690,20 +720,20 @@ pub(crate) async fn verify_run(
 
 async fn verify_run_in(
     transaction: &mut sqlx::Transaction<'_, Postgres>,
-    tenant_id: &str,
-    run_id: &str,
+    run: &RunKey,
 ) -> Result<LedgerReport, LedgerError> {
     let head = sqlx::query(
         "SELECT last_seq, last_hash, calls, units, distinct_tools, cumulative_cost_micros
          FROM run_state
-         WHERE tenant_id = $1 AND run_id = $2",
+         WHERE tenant_id = $1 AND principal = $2 AND run_id = $3",
     )
-    .bind(tenant_id)
-    .bind(run_id)
+    .bind(&run.tenant_id)
+    .bind(&run.principal)
+    .bind(&run.run_id)
     .fetch_optional(&mut **transaction)
     .await
     .map_err(LedgerError::Store)?
-    .ok_or_else(|| LedgerError::NotFound(run_id.to_owned()))?;
+    .ok_or_else(|| LedgerError::NotFound(run.run_id.clone()))?;
 
     let head_seq: i64 = head
         .try_get("last_seq")
@@ -728,11 +758,12 @@ async fn verify_run_in(
 
     let stored_tools: Vec<(String, i64)> = sqlx::query_as(
         "SELECT tool_name, first_seq FROM run_tools
-         WHERE tenant_id = $1 AND run_id = $2
+         WHERE tenant_id = $1 AND principal = $2 AND run_id = $3
          ORDER BY tool_name",
     )
-    .bind(tenant_id)
-    .bind(run_id)
+    .bind(&run.tenant_id)
+    .bind(&run.principal)
+    .bind(&run.run_id)
     .fetch_all(&mut **transaction)
     .await
     .map_err(LedgerError::Store)?;
@@ -753,14 +784,7 @@ async fn verify_run_in(
     let mut last_cumulative_cost = 0_i64;
 
     loop {
-        let rows = select_rows(
-            &mut **transaction,
-            tenant_id,
-            run_id,
-            Some(cursor),
-            VERIFY_PAGE,
-        )
-        .await?;
+        let rows = select_rows(&mut **transaction, run, Some(cursor), VERIFY_PAGE).await?;
 
         if rows.is_empty() {
             break;
@@ -769,8 +793,7 @@ async fn verify_run_in(
         for entry in rows {
             if entry.seq != expected_seq {
                 return Ok(broken_at(
-                    tenant_id,
-                    run_id,
+                    run,
                     expected_seq,
                     format!("seq gap: expected {expected_seq}, found {}", entry.seq),
                     report,
@@ -779,8 +802,7 @@ async fn verify_run_in(
 
             if entry.prev_hash.as_slice() != expected_hash {
                 return Ok(broken_at(
-                    tenant_id,
-                    run_id,
+                    run,
                     entry.seq,
                     "prev_hash does not match the preceding row".to_owned(),
                     report,
@@ -790,8 +812,7 @@ async fn verify_run_in(
             let recomputed = hash_row(&entry);
             if recomputed.as_slice() != entry.chain_hash.as_slice() {
                 return Ok(broken_at(
-                    tenant_id,
-                    run_id,
+                    run,
                     entry.seq,
                     "chain_hash does not match the row's contents".to_owned(),
                     report,
@@ -822,8 +843,7 @@ async fn verify_run_in(
 
     if report.verified == 0 && head_seq > 0 {
         return Ok(broken_at(
-            tenant_id,
-            run_id,
+            run,
             1,
             format!("run_state records seq {head_seq} but the ledger has no rows"),
             report,
@@ -832,8 +852,7 @@ async fn verify_run_in(
 
     if report.last_seq.unwrap_or(0) != head_seq {
         return Ok(broken_at(
-            tenant_id,
-            run_id,
+            run,
             expected_seq,
             format!(
                 "the chain ends at seq {} but run_state records {head_seq}",
@@ -845,8 +864,7 @@ async fn verify_run_in(
 
     if expected_hash != head_hash {
         return Ok(broken_at(
-            tenant_id,
-            run_id,
+            run,
             head_seq,
             "the chain head does not match run_state".to_owned(),
             report,
@@ -865,8 +883,7 @@ async fn verify_run_in(
 
     if !counters_match {
         return Ok(broken_at(
-            tenant_id,
-            run_id,
+            run,
             head_seq,
             "run_state counters do not match the ledger".to_owned(),
             report,
@@ -880,8 +897,7 @@ async fn verify_run_in(
 
     if !tools_match {
         return Ok(broken_at(
-            tenant_id,
-            run_id,
+            run,
             head_seq,
             "run_tools membership does not match the ledger".to_owned(),
             report,
@@ -891,23 +907,16 @@ async fn verify_run_in(
     Ok(report)
 }
 
-fn broken_at(
-    tenant_id: &str,
-    run_id: &str,
-    seq: i64,
-    reason: String,
-    report: LedgerReport,
-) -> LedgerReport {
+fn broken_at(run: &RunKey, seq: i64, reason: String, report: LedgerReport) -> LedgerReport {
     metrics::counter!(
         crate::metric_names::LEDGER_CHAIN_BREAKS_TOTAL,
-        "tenant" => tenant_id.to_owned(),
+        "tenant" => run.tenant_id.clone(),
     )
     .increment(1);
 
     LedgerReport {
         broken: Some(LedgerBreak {
-            tenant_id: tenant_id.to_owned(),
-            run_id: run_id.to_owned(),
+            run: run.clone(),
             seq,
             reason,
         }),
@@ -920,12 +929,17 @@ fn entry_from_row(row: sqlx::postgres::PgRow) -> Result<LedgerEntry, LedgerError
         occurred_at: row
             .try_get("occurred_at")
             .map_err(LedgerError::Store)?,
-        tenant_id: row
-            .try_get("tenant_id")
-            .map_err(LedgerError::Store)?,
-        run_id: row
-            .try_get("run_id")
-            .map_err(LedgerError::Store)?,
+        run: RunKey {
+            tenant_id: row
+                .try_get("tenant_id")
+                .map_err(LedgerError::Store)?,
+            principal: row
+                .try_get("principal")
+                .map_err(LedgerError::Store)?,
+            run_id: row
+                .try_get("run_id")
+                .map_err(LedgerError::Store)?,
+        },
         seq: row
             .try_get("seq")
             .map_err(LedgerError::Store)?,
@@ -1005,18 +1019,27 @@ pub(crate) async fn verify_tenant(
         skipped: 0,
         broken: None,
     };
-    let mut after: Option<String> = None;
+    let mut after: Option<(String, String)> = None;
 
     loop {
-        let runs: Vec<String> = sqlx::query_scalar(
-            "SELECT run_id FROM run_state
+        let runs: Vec<(String, String)> = sqlx::query_as(
+            "SELECT principal, run_id FROM run_state
              WHERE tenant_id = $1
-               AND ($2::text IS NULL OR run_id > $2)
-             ORDER BY run_id
-             LIMIT $3",
+               AND ($2::text IS NULL OR principal > $2 OR (principal = $2 AND run_id > $3))
+             ORDER BY principal, run_id
+             LIMIT $4",
         )
         .bind(tenant_id)
-        .bind(after.as_deref())
+        .bind(
+            after
+                .as_ref()
+                .map(|(principal, _)| principal.as_str()),
+        )
+        .bind(
+            after
+                .as_ref()
+                .map(|(_, run_id)| run_id.as_str()),
+        )
         .bind(RUN_PAGE)
         .fetch_all(pool)
         .await
@@ -1030,8 +1053,9 @@ pub(crate) async fn verify_tenant(
         let page_len = runs.len();
         after = runs.last().cloned();
 
-        for run_id in runs {
-            match verify_run(pool, tenant_id, &run_id).await {
+        for (principal, run_id) in runs {
+            let run = RunKey::new(tenant_id.to_owned(), principal, run_id);
+            match verify_run(pool, &run).await {
                 Ok(run) => {
                     report.verified += run.verified;
 
@@ -1085,7 +1109,7 @@ pub(crate) async fn prune_runs(
             .await?;
 
         let runs = sqlx::query(
-            "SELECT tenant_id, run_id
+            "SELECT tenant_id, principal, run_id
              FROM run_state
              WHERE updated_at < $1
              ORDER BY updated_at
@@ -1106,6 +1130,10 @@ pub(crate) async fn prune_runs(
             .iter()
             .map(|row| row.try_get("tenant_id"))
             .collect::<Result<_, _>>()?;
+        let principals: Vec<String> = runs
+            .iter()
+            .map(|row| row.try_get("principal"))
+            .collect::<Result<_, _>>()?;
         let run_ids: Vec<String> = runs
             .iter()
             .map(|row| row.try_get("run_id"))
@@ -1114,22 +1142,24 @@ pub(crate) async fn prune_runs(
 
         sqlx::query(
             "DELETE FROM call_ledger
-             WHERE (tenant_id, run_id) IN (
-                 SELECT * FROM unnest($1::text[], $2::text[])
+             WHERE (tenant_id, principal, run_id) IN (
+                 SELECT * FROM unnest($1::text[], $2::text[], $3::text[])
              )",
         )
         .bind(&tenant_ids)
+        .bind(&principals)
         .bind(&run_ids)
         .execute(&mut *transaction)
         .await?;
 
         sqlx::query(
             "DELETE FROM run_state
-             WHERE (tenant_id, run_id) IN (
-                 SELECT * FROM unnest($1::text[], $2::text[])
+             WHERE (tenant_id, principal, run_id) IN (
+                 SELECT * FROM unnest($1::text[], $2::text[], $3::text[])
              )",
         )
         .bind(&tenant_ids)
+        .bind(&principals)
         .bind(&run_ids)
         .execute(&mut *transaction)
         .await?;
@@ -1193,6 +1223,24 @@ pub(crate) async fn delete_run_for_test(pool: &PgPool, tenant_id: &str, run_id: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(tenant: &str, run: &str) -> RunKey {
+        RunKey::new(tenant, "user-1", run)
+    }
+
+    async fn verify(pool: &PgPool, tenant: &str, run: &str) -> Result<LedgerReport, LedgerError> {
+        verify_run(pool, &key(tenant, run)).await
+    }
+
+    async fn page(
+        pool: &PgPool,
+        tenant: &str,
+        run: &str,
+        after: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<LedgerEntry>, LedgerError> {
+        list_run(pool, &key(tenant, run), after, limit).await
+    }
 
     fn policy() -> SequencePolicy {
         SequencePolicy::default()
@@ -1305,8 +1353,7 @@ mod tests {
     fn the_hash_covers_identity_tool_and_detail() {
         let row = LedgerRow {
             occurred_at: OffsetDateTime::UNIX_EPOCH,
-            tenant_id: "acme".to_owned(),
-            run_id: "run-1".to_owned(),
+            run: RunKey::new("acme", "user-1", "run-1"),
             seq: 1,
             prev_hash: GENESIS_HASH.to_vec(),
             chain_hash: GENESIS_HASH.to_vec(),
@@ -1355,8 +1402,7 @@ mod tests {
 
     fn context(tenant: &str, run: &str) -> LedgerContext {
         LedgerContext {
-            tenant_id: tenant.to_owned(),
-            run_id: run.to_owned(),
+            run: RunKey::new(tenant, "user-1", run),
             subject: Some("user-1".to_owned()),
             assistant: Some("client-1".to_owned()),
             auth_method: "oauth".to_owned(),
@@ -1365,6 +1411,15 @@ mod tests {
             token_id: Some("jti-1".to_owned()),
             detail: serde_json::json!({"claims": {"project_id": "p"}}),
             request_bytes: Some(42),
+        }
+    }
+
+    /// A context for a different principal than the default `user-1`.
+    fn context_for(tenant: &str, principal: &str, run: &str) -> LedgerContext {
+        LedgerContext {
+            run: RunKey::new(tenant, principal, run),
+            subject: Some(principal.to_owned()),
+            ..context(tenant, run)
         }
     }
 
@@ -1386,6 +1441,60 @@ mod tests {
             .execute(pool)
             .await
             .ok();
+    }
+
+    /// The bug this type exists to prevent: a run id is caller-chosen, so two
+    /// principals in one tenant must never share a chain or a budget.
+    #[tokio::test]
+    async fn two_principals_cannot_share_a_run() {
+        let Some(pool) = crate::testing::pg_pool().await else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+
+        let tenant = crate::testing::unique("shared-run");
+        let run_id = crate::testing::unique("run");
+        let policy = policy();
+
+        let alice = context_for(&tenant, "alice", &run_id);
+        let bob = context_for(&tenant, "bob", &run_id);
+
+        record_calls(&pool, &policy, &alice, &[call("search")])
+            .await
+            .expect("alice row");
+        record_calls(&pool, &policy, &bob, &[call("search")])
+            .await
+            .expect("bob row");
+
+        let alice_run = RunKey::new(tenant.as_str(), "alice", run_id.as_str());
+        let bob_run = RunKey::new(tenant.as_str(), "bob", run_id.as_str());
+
+        let alice_rows = list_run(&pool, &alice_run, None, 10)
+            .await
+            .expect("alice page");
+        let bob_rows = list_run(&pool, &bob_run, None, 10)
+            .await
+            .expect("bob page");
+
+        assert_eq!(alice_rows.len(), 1);
+        assert_eq!(bob_rows.len(), 1);
+        assert_eq!(alice_rows[0].seq, 1, "each principal starts its own chain");
+        assert_eq!(bob_rows[0].seq, 1);
+        assert_eq!(alice_rows[0].run.principal, "alice");
+        assert_eq!(bob_rows[0].run.principal, "bob");
+
+        let alice_report = verify_run(&pool, &alice_run)
+            .await
+            .expect("alice verify");
+        let bob_report = verify_run(&pool, &bob_run)
+            .await
+            .expect("bob verify");
+        assert_eq!(alice_report.verified, 1);
+        assert_eq!(bob_report.verified, 1);
+        assert_eq!(alice_report.broken, None);
+        assert_eq!(bob_report.broken, None);
+
+        cleanup(&pool, &tenant).await;
     }
 
     #[tokio::test]
@@ -1415,7 +1524,7 @@ mod tests {
         }
 
         for run_id in [&run_a, &run_b] {
-            let report = verify_run(&pool, &tenant, run_id)
+            let report = verify(&pool, &tenant, run_id)
                 .await
                 .expect("verify");
             assert_eq!(report.verified, 8);
@@ -1462,7 +1571,7 @@ mod tests {
             result.expect("a same-run writer must not exhaust the retry budget");
         }
 
-        let report = verify_run(&pool, &tenant, &run_id)
+        let report = verify(&pool, &tenant, &run_id)
             .await
             .expect("verify");
         assert_eq!(report.verified, 24);
@@ -1502,7 +1611,7 @@ mod tests {
         .await
         .expect("tamper");
 
-        let report = verify_run(&pool, &tenant, &run_id)
+        let report = verify(&pool, &tenant, &run_id)
             .await
             .expect("verify");
         let broken = report.broken.expect("break");
@@ -1539,7 +1648,7 @@ mod tests {
             .await
             .expect("delete");
 
-        let report = verify_run(&pool, &tenant, &run_id)
+        let report = verify(&pool, &tenant, &run_id)
             .await
             .expect("verify");
         let broken = report.broken.expect("break");
@@ -1554,7 +1663,7 @@ mod tests {
             .execute(&pool)
             .await
             .expect("delete tail");
-        let report = verify_run(&pool, &tenant, &run_id)
+        let report = verify(&pool, &tenant, &run_id)
             .await
             .expect("verify");
         let broken = report.broken.expect("break");
@@ -1595,7 +1704,7 @@ mod tests {
         .await
         .expect("tamper counters");
 
-        let report = verify_run(&pool, &tenant, &run_id)
+        let report = verify(&pool, &tenant, &run_id)
             .await
             .expect("verify");
         let broken = report.broken.expect("break");
@@ -1634,7 +1743,7 @@ mod tests {
         .await
         .expect("tamper membership");
 
-        let report = verify_run(&pool, &tenant, &run_id)
+        let report = verify(&pool, &tenant, &run_id)
             .await
             .expect("verify");
         let broken = report.broken.expect("break");
@@ -1684,7 +1793,7 @@ mod tests {
         assert_eq!(row.1.as_deref(), Some("max_calls"));
         assert_eq!(row.2, 0, "a denial consumes no unit");
 
-        let report = verify_run(&pool, &tenant, &run_id)
+        let report = verify(&pool, &tenant, &run_id)
             .await
             .expect("verify");
         assert_eq!(report.verified, 2);
@@ -1734,7 +1843,7 @@ mod tests {
         assert_eq!(decisions[1], LedgerDecision::Allow);
         assert_eq!(decisions[2], LedgerDecision::Deny(SequenceRule::MaxCalls));
 
-        let rows = list_run(&pool, &tenant, &run_id, None, 10)
+        let rows = page(&pool, &tenant, &run_id, None, 10)
             .await
             .expect("rows");
 
@@ -1775,7 +1884,7 @@ mod tests {
 
         assert_eq!(tools, vec!["read".to_owned(), "search".to_owned()]);
         assert_eq!(
-            verify_run(&pool, &tenant, &run_id)
+            verify(&pool, &tenant, &run_id)
                 .await
                 .expect("verify")
                 .broken,
@@ -1819,7 +1928,7 @@ mod tests {
         assert_eq!(decisions[1], LedgerDecision::Deny(SequenceRule::DenyAfter));
         assert_eq!(decisions[2], LedgerDecision::Allow);
 
-        let rows = list_run(&pool, &tenant, &run_id, None, 10)
+        let rows = page(&pool, &tenant, &run_id, None, 10)
             .await
             .expect("rows");
         assert_eq!(rows[1].rule.as_deref(), Some("deny_after"));
@@ -1868,7 +1977,7 @@ mod tests {
                 .all(|decision| decision.is_allowed())
         );
 
-        let report = verify_run(&pool, &tenant, &run_id)
+        let report = verify(&pool, &tenant, &run_id)
             .await
             .expect("verify");
         assert_eq!(report.verified, 64);
@@ -1943,11 +2052,11 @@ mod tests {
         assert_eq!(removed, 1);
 
         assert!(matches!(
-            verify_run(&pool, &tenant, &old_run).await,
+            verify(&pool, &tenant, &old_run).await,
             Err(LedgerError::NotFound(_))
         ));
 
-        let report = verify_run(&pool, &tenant, &live_run)
+        let report = verify(&pool, &tenant, &live_run)
             .await
             .expect("verify live");
         assert_eq!(report.verified, 2);
@@ -1975,10 +2084,10 @@ mod tests {
             .await
             .expect("tenant b");
 
-        let a = list_run(&pool, &tenant_a, &run_id, None, 100)
+        let a = page(&pool, &tenant_a, &run_id, None, 100)
             .await
             .expect("list a");
-        let b = list_run(&pool, &tenant_b, &run_id, None, 100)
+        let b = page(&pool, &tenant_b, &run_id, None, 100)
             .await
             .expect("list b");
 

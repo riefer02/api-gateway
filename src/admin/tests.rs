@@ -21,8 +21,7 @@ async fn the_ledger_listing_and_verification_are_tenant_scoped_and_paginated() {
     let tenant = unique("ledger-admin");
     let run_id = unique("run");
     let context = crate::ledger::LedgerContext {
-        tenant_id: tenant.clone(),
-        run_id: run_id.clone(),
+        run: crate::ledger::RunKey::new(tenant.clone(), "user-1", run_id.clone()),
         subject: Some("user-1".to_owned()),
         assistant: Some("client-1".to_owned()),
         auth_method: "oauth".to_owned(),
@@ -53,6 +52,7 @@ async fn the_ledger_listing_and_verification_are_tenant_scoped_and_paginated() {
         .list_run_ledger(
             PageRequest::new(Some(2), None).expect("page"),
             &tenant,
+            "user-1",
             &run_id,
         )
         .await
@@ -64,6 +64,7 @@ async fn the_ledger_listing_and_verification_are_tenant_scoped_and_paginated() {
         .list_run_ledger(
             PageRequest::new(Some(2), Some(cursor)).expect("page"),
             &tenant,
+            "user-1",
             &run_id,
         )
         .await
@@ -73,7 +74,7 @@ async fn the_ledger_listing_and_verification_are_tenant_scoped_and_paginated() {
     assert!(second.next_cursor.is_none());
 
     let report = service
-        .verify_run_ledger(&tenant, &run_id)
+        .verify_run_ledger(&tenant, "user-1", &run_id)
         .await
         .expect("verify");
     assert_eq!(report.verified, 3);
@@ -83,6 +84,7 @@ async fn the_ledger_listing_and_verification_are_tenant_scoped_and_paginated() {
         .list_run_ledger(
             PageRequest::new(Some(10), None).expect("page"),
             &unique("other-tenant"),
+            "user-1",
             &run_id,
         )
         .await;

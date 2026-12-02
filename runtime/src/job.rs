@@ -1,0 +1,209 @@
+//! The job model and its state machine.
+//!
+//! The transition table is the only place that decides which states may follow
+//! which. Stores call it rather than encoding transitions in SQL, so a second
+//! store cannot invent a different state machine.
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+/// The states in `schemas/job-api.v1.yaml`. `Queued` and `Running` are
+/// non-terminal; the rest are terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Expired,
+}
+
+impl JobState {
+    /// The exact string the database stores. Spelled out rather than derived
+    /// so a serde change cannot silently alter the persisted vocabulary.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            "expired" => Some(Self::Expired),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Cancelled | Self::Expired
+        )
+    }
+
+    /// The complete transition table. Cancellation and expiry may happen while
+    /// queued or running; completion and failure only from running. A terminal
+    /// state never moves.
+    pub fn can_transition(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Queued, Self::Running)
+                | (Self::Queued, Self::Cancelled)
+                | (Self::Queued, Self::Expired)
+                | (Self::Running, Self::Succeeded)
+                | (Self::Running, Self::Failed)
+                | (Self::Running, Self::Cancelled)
+                | (Self::Running, Self::Expired)
+        )
+    }
+}
+
+/// The delegation chain from the token. Identifiers only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Actor {
+    pub sub: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iss: Option<String>,
+}
+
+/// A cursor a connector can checkpoint and resume from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+    #[serde(default)]
+    pub steps_completed: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps_total: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_step: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobError {
+    pub code: String,
+    pub message: String,
+}
+
+/// One durable job. `input` is job-specific and never serialized into a
+/// response or an evidence event; everything else is identifiers or state.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub id: Uuid,
+    #[serde(rename = "type")]
+    pub job_type: String,
+    pub state: JobState,
+    pub tenant_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<Actor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_request_id: Option<String>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+    #[serde(default)]
+    pub progress: Progress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<JobError>,
+    #[serde(skip_serializing)]
+    pub input: serde_json::Value,
+}
+
+/// The fields a caller supplies to start a job. The runtime, not the caller,
+/// mints the id and owns the timestamps and state.
+#[derive(Clone, Debug)]
+pub struct NewJob {
+    pub job_type: String,
+    pub input: serde_json::Value,
+    pub tenant_id: String,
+    pub customer_id: Option<String>,
+    pub subject: Option<String>,
+    pub actor: Option<Actor>,
+    pub parent_request_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_state_vocabulary_round_trips_through_storage() {
+        for state in [
+            JobState::Queued,
+            JobState::Running,
+            JobState::Succeeded,
+            JobState::Failed,
+            JobState::Cancelled,
+            JobState::Expired,
+        ] {
+            assert_eq!(JobState::parse(state.as_str()), Some(state));
+        }
+        assert_eq!(JobState::parse("done"), None);
+    }
+
+    #[test]
+    fn only_the_declared_transitions_are_allowed() {
+        let all = [
+            JobState::Queued,
+            JobState::Running,
+            JobState::Succeeded,
+            JobState::Failed,
+            JobState::Cancelled,
+            JobState::Expired,
+        ];
+
+        for from in all {
+            for to in all {
+                let allowed = matches!(
+                    (from, to),
+                    (JobState::Queued, JobState::Running)
+                        | (JobState::Queued, JobState::Cancelled)
+                        | (JobState::Queued, JobState::Expired)
+                        | (JobState::Running, JobState::Succeeded)
+                        | (JobState::Running, JobState::Failed)
+                        | (JobState::Running, JobState::Cancelled)
+                        | (JobState::Running, JobState::Expired)
+                );
+                assert_eq!(from.can_transition(to), allowed, "{from:?} -> {to:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_states_never_move() {
+        for state in [
+            JobState::Succeeded,
+            JobState::Failed,
+            JobState::Cancelled,
+            JobState::Expired,
+        ] {
+            assert!(state.is_terminal());
+            for next in [
+                JobState::Queued,
+                JobState::Running,
+                JobState::Succeeded,
+                JobState::Failed,
+                JobState::Cancelled,
+                JobState::Expired,
+            ] {
+                assert!(!state.can_transition(next), "{state:?} moved to {next:?}");
+            }
+        }
+    }
+}

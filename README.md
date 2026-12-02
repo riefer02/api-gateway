@@ -150,6 +150,21 @@ exception is a route that opts into a `sequence` policy and receives `X-Run-Id`;
 its per-run ledger synchronously, before dispatch, and fails closed if that write cannot
 commit.
 
+### Agent runtime
+
+`runtime/` is a separate service (`api-runtime`), not a module of the gateway. The
+gateway admits a job and grants its token; the runtime owns the job state machine,
+workers, retries, checkpoints, cancellation, approvals, and execution evidence. It has
+its own database and migrations, and the gateway proxies its job API without
+interpreting job state. Workers call internal systems directly with job-scoped
+delegated tokens; the gateway is not in their data path, and external calls go through
+a separate egress proxy.
+
+The wire contract is [`schemas/job-api.v1.yaml`](schemas/job-api.v1.yaml). The boundary
+and the substrate are [ADR 0008](docs/adr/0008-agent-runtime-boundary.md) and
+[ADR 0010](docs/adr/0010-runtime-substrate.md). Token validation is deliberately
+`DenyAll` in the scaffold until JWKS validation lands.
+
 ## Routing model
 
 - **Matching**: longest path prefix on a segment boundary (`/api` matches `/api/people`,

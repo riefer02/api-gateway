@@ -1,0 +1,106 @@
+# ADR 0010 — Runtime execution substrate and repository layout
+
+Status: accepted · 2026-12-02 · implements the boundary in
+[ADR 0008](0008-agent-runtime-boundary.md)
+
+## Context
+
+ADR 0008 fixed the boundary: the gateway admits and grants, the runtime
+executes and proves, the data layer enforces record authorization. The next
+decision is where the runtime lives and what it runs on. The wrong default is a
+generic agent framework; the right default is the smallest durable substrate
+that can prove the slice.
+
+## Decision
+
+### Layout
+
+The runtime is a sibling Rust crate in the same repository:
+
+```text
+api-gateway/
+├── src/                    # api-gateway binary, unchanged
+├── runtime/                # api-runtime binary, separate deployable
+│   ├── migrations/         # runtime database only
+│   └── src/
+│       ├── api.rs          # job API; the gateway proxies it opaquely
+│       ├── auth.rs         # TokenValidator trait + honest placeholders
+│       ├── config.rs       # every setting, validated and tested
+│       ├── engine.rs       # Connector trait + executor
+│       ├── evidence.rs     # the runtime half of the shared envelope
+│       ├── job.rs          # Job, NewJob, and the one transition table
+│       ├── store/          # JobStore trait, Postgres and in-memory
+│       └── worker.rs       # claim, execute, transition
+├── schemas/                # language-neutral contract, shared
+└── migrations/             # api-gateway database only
+```
+
+One Cargo workspace, two binaries, two databases. `default-members` includes
+both, so a bare `cargo test` or `cargo clippy` covers both services. The
+gateway's `src/` does not move: the change is additive.
+
+### Durable execution
+
+The first slice uses a Postgres-backed state machine, not Temporal or Restate.
+
+- `jobs` is the durable state; `SELECT … FOR UPDATE SKIP LOCKED` is the claim.
+- `JobState::can_transition` is the only transition table. Every store calls it
+  rather than encoding transitions in SQL, so a second store cannot invent a
+  different state machine.
+- Transitions use compare-and-swap (`AND state = $current`) so a concurrent
+  writer loses rather than overwrites.
+
+This is the smallest substrate that survives a process restart and is testable
+without a new operational dependency. Graduate to a workflow engine when the
+slice needs multi-step timers, high fan-out, or cross-service workflows — not
+before.
+
+### Seams, not stubs that lie
+
+- `JobStore` has a Postgres implementation and an in-memory implementation;
+  API and worker tests use the in-memory one. Production does not.
+- `TokenValidator` has a `DenyAll` production placeholder that returns `503`
+  and a `StaticValidator` for tests. The runtime refuses requests until JWKS
+  validation lands; it never trusts a forwarded header.
+- `Connector` has an `UnconfiguredConnector` that fails loudly and an
+  `EchoConnector` for tests. A connector that silently "succeeds" is worse than
+  a red job.
+
+### Job API
+
+`POST /jobs`, `GET /jobs/{id}`, `DELETE /jobs/{id}`, and `GET /health`. The
+runtime validates the token itself and scopes every read by `tenant_id`; the
+gateway proxies the routes without interpreting the state machine or the
+payload. The wire contract is
+[`schemas/job-api.v1.yaml`](../../schemas/job-api.v1.yaml).
+
+## Consequences
+
+- The first slice is one crate, one table, one worker, one connector, and one
+  evidence builder. There is no framework to outgrow.
+- A job survives a process restart because its state is a row, not a stack.
+- The runtime tests do not need the gateway's database. The Postgres store test
+  is gated on `RUNTIME_DATABASE_URL`, so the gateway gate never applies runtime
+  migrations to the gateway database.
+- Token validation is deliberately unfinished. A deployed runtime returns
+  `503` until JWKS validation is wired; that is the honest state, recorded here
+  rather than hidden behind a permissive validator.
+
+## Non-goals
+
+- A generic agent framework, model router, plugin protocol, or multi-agent
+  orchestrator.
+- Hand-rolled retries with side effects before idempotency keys exist.
+- Approvals before the first write tool; the schema is designed when the write
+  slice starts.
+- A shared database or shared schema with the gateway.
+- Multi-tenant admin.
+
+## Revisit when
+
+- The worker needs concurrency beyond one job per process, or timers and
+  fan-out that a row state machine makes awkward; then introduce a workflow
+  engine behind the same `JobStore`/worker seam.
+- JWKS validation lands; replace `DenyAll` and add revocation-at-step tests.
+- The first write tool lands; add the approval table and payload-bound
+  approval before the connector can write.

@@ -32,6 +32,23 @@ before route resolution so an unauthenticated caller cannot probe which prefixes
 and the IP limiter runs before the correlation-id parse so a malformed header cannot skip
 the only control that applies pre-auth.
 
+## The runtime boundary
+
+The gateway is an ingress control point, not an execution engine. A separate agent
+runtime owns jobs, workers, retries, checkpoints, cancellation, and approvals; the
+gateway admits and grants, proxies the control-plane job API, and records admission
+evidence. It never owns job state, mints an agent run id, or shares a database with the
+runtime. The contract between them is language-neutral: see
+[ADR 0008](adr/0008-agent-runtime-boundary.md) and
+[`schemas/job-api.v1.yaml`](../schemas/job-api.v1.yaml).
+
+The runtime is the sibling `api-runtime` crate in this workspace. It has its own
+database and its own migrations under `runtime/migrations`; the gateway's
+`migrations/` never contains runtime tables. Its seams are `job` (the one transition
+table), `store` (`JobStore`, with Postgres and in-memory implementations), `auth`
+(`TokenValidator`), `engine` (`Connector`), `worker`, `api`, and `evidence`. See
+[ADR 0010](adr/0010-runtime-substrate.md).
+
 ## Module map and dependency direction
 
 Solid arrows are compile-time dependencies; there are no cycles in production code.
@@ -231,6 +248,9 @@ make them wrong:
 - 0005 replica-local enforcement
 - 0006 credential store ownership and atomic rotation
 - 0007 synchronous per-run call ledger (supersedes the data-plane paragraph of 0003)
+- 0008 agent runtime boundary (ingress admits and grants; runtime executes and proves)
+- 0009 principal-scoped run identity (a run id is unique per principal, not per tenant)
+- 0010 runtime substrate and repository layout (sibling crate, Postgres state machine)
 
 Cross-service correlation and the evidence envelope are specified in
 [observability-evidence.md](observability-evidence.md).

@@ -1239,6 +1239,8 @@ async fn list_data_audit(
 struct RunLedgerQuery {
     /// Required: a run id is only unique inside a tenant.
     tenant: String,
+    /// Required: a run id is unique only inside `(tenant, principal)`.
+    principal: String,
     limit: Option<u32>,
     cursor: Option<String>,
 }
@@ -1247,6 +1249,7 @@ struct RunLedgerQuery {
 struct LedgerView {
     occurred_at: String,
     tenant_id: String,
+    principal: String,
     run_id: String,
     seq: i64,
     prev_hash: String,
@@ -1275,8 +1278,9 @@ impl From<crate::ledger::LedgerEntry> for LedgerView {
     fn from(entry: crate::ledger::LedgerEntry) -> Self {
         Self {
             occurred_at: entry.occurred_at.to_string(),
-            tenant_id: entry.tenant_id,
-            run_id: entry.run_id,
+            tenant_id: entry.run.tenant_id,
+            principal: entry.run.principal,
+            run_id: entry.run.run_id,
             seq: entry.seq,
             prev_hash: hex::encode(entry.prev_hash),
             chain_hash: hex::encode(entry.chain_hash),
@@ -1318,10 +1322,14 @@ async fn list_run_ledger(
         return Err(AppError::bad_request("tenant must not be blank"));
     }
 
+    if query.principal.trim().is_empty() {
+        return Err(AppError::bad_request("principal must not be blank"));
+    }
+
     let page = PageRequest::new(query.limit, query.cursor)?;
     let entries = state
         .service
-        .list_run_ledger(page, &query.tenant, &run_id)
+        .list_run_ledger(page, &query.tenant, &query.principal, &run_id)
         .await?;
 
     Ok(Json(ListResponse {
@@ -1467,10 +1475,23 @@ mod scope_tests {
             .unwrap();
         assert_eq!(blank_tenant.status(), StatusCode::BAD_REQUEST);
 
+        let blank_principal = auditor
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/runs/run-1/ledger?tenant=acme&principal=")
+                    .header("authorization", "Bearer auditor-token-0123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blank_principal.status(), StatusCode::BAD_REQUEST);
+
         let forbidden = scoped_router(&[("operator", "operator-token-0123", &["keys:write"])])
             .oneshot(
                 Request::builder()
-                    .uri("/v1/runs/run-1/ledger?tenant=acme")
+                    .uri("/v1/runs/run-1/ledger?tenant=acme&principal=user-1")
                     .header("authorization", "Bearer operator-token-0123")
                     .body(Body::empty())
                     .unwrap(),
@@ -1482,7 +1503,7 @@ mod scope_tests {
         let reaches_service = auditor
             .oneshot(
                 Request::builder()
-                    .uri("/v1/runs/run-1/ledger?tenant=acme")
+                    .uri("/v1/runs/run-1/ledger?tenant=acme&principal=user-1")
                     .header("authorization", "Bearer auditor-token-0123")
                     .body(Body::empty())
                     .unwrap(),
@@ -1506,8 +1527,7 @@ mod scope_tests {
         let tenant = crate::testing::unique("ledger-http");
         let run_id = crate::testing::unique("run");
         let context = crate::ledger::LedgerContext {
-            tenant_id: tenant.clone(),
-            run_id: run_id.clone(),
+            run: crate::ledger::RunKey::new(tenant.clone(), "user-1", run_id.clone()),
             subject: Some("user-1".to_owned()),
             assistant: Some("client-1".to_owned()),
             auth_method: "oauth".to_owned(),
@@ -1539,7 +1559,7 @@ mod scope_tests {
             &[("auditor", "auditor-token-0123", &["audit:read"])],
         );
 
-        let uri = format!("/v1/runs/{run_id}/ledger?tenant={tenant}&limit=1");
+        let uri = format!("/v1/runs/{run_id}/ledger?tenant={tenant}&principal=user-1&limit=1");
         let first = app
             .clone()
             .oneshot(
@@ -1565,6 +1585,7 @@ mod scope_tests {
             1
         );
         assert_eq!(first_body["items"][0]["seq"], 1);
+        assert_eq!(first_body["items"][0]["principal"], "user-1");
         assert_eq!(
             first_body["items"][0]["prev_hash"]
                 .as_str()

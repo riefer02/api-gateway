@@ -14,7 +14,7 @@ use crate::{
     audit::AuditDraft,
     auth,
     error::AppError,
-    ledger::{self, LedgerCall, LedgerContext, LedgerDecision},
+    ledger::{self, LedgerCall, LedgerContext, LedgerDecision, RunKey},
     limits::{Decision, RateLimiter},
     mcp::{self, BatchDenials, ToolFilter},
     net::{ClientIp, TrustedProxies},
@@ -493,8 +493,11 @@ async fn apply_tool_policy(
                         })
                         .collect();
                     let context = LedgerContext {
-                        tenant_id: identity.tenant_id.as_str().to_owned(),
-                        run_id: run_id.to_owned(),
+                        run: RunKey::new(
+                            identity.tenant_id.as_str(),
+                            identity.run_principal(),
+                            run_id,
+                        ),
                         subject: identity.subject.clone(),
                         assistant: Some(identity.client_id.as_str().to_owned()),
                         auth_method: identity.auth_method.as_str().to_owned(),
