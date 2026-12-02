@@ -63,6 +63,17 @@ this database.
 A claim carries a fencing token. A worker that resumes after its lease expired
 gets `LeaseLost` and cannot overwrite the live attempt's terminal state.
 
+## Container
+
+```bash
+docker build -f runtime/Dockerfile runtime -t api-runtime:dev
+docker run --rm api-runtime:dev --version
+docker run --rm --env-file .env api-runtime:dev
+```
+
+The image is a distroless build of the runtime binary; the gateway image is a
+separate build because the lockfiles and sources are separate.
+
 ## Test
 
 ```bash
