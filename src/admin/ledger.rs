@@ -9,9 +9,7 @@ impl AdminService {
     pub(crate) async fn list_run_ledger(
         &self,
         page: PageRequest,
-        tenant_id: &str,
-        principal: &str,
-        run_id: &str,
+        run: &RunKey,
     ) -> Result<Page<LedgerEntry>, AdminError> {
         let after = match page.cursor() {
             Some(cursor) => {
@@ -24,8 +22,7 @@ impl AdminService {
             None => None,
         };
 
-        let run = RunKey::new(tenant_id, principal, run_id);
-        let entries = ledger::list_run(&self.pool, &run, after, page.limit).await?;
+        let entries = ledger::list_run(&self.pool, run, after, page.limit).await?;
 
         let entries = entries
             .into_iter()
@@ -39,14 +36,8 @@ impl AdminService {
         Ok(finish_page(entries, page.limit))
     }
 
-    pub(crate) async fn verify_run_ledger(
-        &self,
-        tenant_id: &str,
-        principal: &str,
-        run_id: &str,
-    ) -> Result<LedgerReport, AdminError> {
-        let run = RunKey::new(tenant_id, principal, run_id);
-        ledger::verify_run(&self.pool, &run)
+    pub(crate) async fn verify_run_ledger(&self, run: &RunKey) -> Result<LedgerReport, AdminError> {
+        ledger::verify_run(&self.pool, run)
             .await
             .map_err(AdminError::from)
     }

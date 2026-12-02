@@ -1331,9 +1331,10 @@ async fn list_run_ledger(
     }
 
     let page = PageRequest::new(query.limit, query.cursor)?;
+    let run = crate::ledger::RunKey::new(&query.tenant, &query.principal, &run_id);
     let entries = state
         .service
-        .list_run_ledger(page, &query.tenant, &query.principal, &run_id)
+        .list_run_ledger(page, &run)
         .await?;
 
     Ok(Json(ListResponse {

@@ -48,25 +48,17 @@ async fn the_ledger_listing_and_verification_are_tenant_scoped_and_paginated() {
     .await
     .expect("ledger rows");
 
+    let run = crate::ledger::RunKey::new(&tenant, "user-1", &run_id);
+
     let first = service
-        .list_run_ledger(
-            PageRequest::new(Some(2), None).expect("page"),
-            &tenant,
-            "user-1",
-            &run_id,
-        )
+        .list_run_ledger(PageRequest::new(Some(2), None).expect("page"), &run)
         .await
         .expect("first page");
     assert_eq!(first.items.len(), 2);
     let cursor = first.next_cursor.expect("next cursor");
 
     let second = service
-        .list_run_ledger(
-            PageRequest::new(Some(2), Some(cursor)).expect("page"),
-            &tenant,
-            "user-1",
-            &run_id,
-        )
+        .list_run_ledger(PageRequest::new(Some(2), Some(cursor)).expect("page"), &run)
         .await
         .expect("second page");
     assert_eq!(second.items.len(), 1);
@@ -74,7 +66,7 @@ async fn the_ledger_listing_and_verification_are_tenant_scoped_and_paginated() {
     assert!(second.next_cursor.is_none());
 
     let report = service
-        .verify_run_ledger(&tenant, "user-1", &run_id)
+        .verify_run_ledger(&run)
         .await
         .expect("verify");
     assert_eq!(report.verified, 3);
@@ -83,9 +75,7 @@ async fn the_ledger_listing_and_verification_are_tenant_scoped_and_paginated() {
     let other_tenant = service
         .list_run_ledger(
             PageRequest::new(Some(10), None).expect("page"),
-            &unique("other-tenant"),
-            "user-1",
-            &run_id,
+            &crate::ledger::RunKey::new(unique("other-tenant"), "user-1", &run_id),
         )
         .await;
     assert!(
@@ -96,9 +86,7 @@ async fn the_ledger_listing_and_verification_are_tenant_scoped_and_paginated() {
     let other_principal = service
         .list_run_ledger(
             PageRequest::new(Some(10), None).expect("page"),
-            &tenant,
-            "oauth:other",
-            &run_id,
+            &crate::ledger::RunKey::new(&tenant, "oauth:other", &run_id),
         )
         .await;
     assert!(

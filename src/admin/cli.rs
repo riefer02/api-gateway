@@ -676,9 +676,8 @@ async fn run_ledger_command(
                 if principal.trim().is_empty() {
                     return Err("--principal must not be blank".into());
                 }
-                let report = service
-                    .verify_run_ledger(&tenant, &principal, &run_id)
-                    .await?;
+                let run = crate::ledger::RunKey::new(&tenant, &principal, &run_id);
+                let report = service.verify_run_ledger(&run).await?;
 
                 if let Some(broken) = report.broken {
                     return Err(format!(
