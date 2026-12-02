@@ -62,6 +62,14 @@ impl RecordingSink {
             .collect()
     }
 
+    pub fn last(&self) -> Option<serde_json::Value> {
+        self.events
+            .lock()
+            .expect("events")
+            .last()
+            .cloned()
+    }
+
     pub fn outcomes(&self) -> Vec<String> {
         self.events
             .lock()

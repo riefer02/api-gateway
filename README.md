@@ -160,8 +160,9 @@ cancellation, approvals, and execution evidence. It has its own database and
 migrations, and the gateway proxies its job API without interpreting job state.
 Workers call internal systems directly with job-scoped delegated tokens; the gateway
 is not in their data path, and external calls go through a separate egress proxy.
-The runtime claims jobs under a lease, requeues abandoned leases, enforces a per-job
-timeout, emits execution evidence, and honours `Idempotency-Key`.
+The runtime claims jobs under a fencing lease, requeues abandoned leases, runs a
+bounded worker pool, enforces a per-job timeout, emits execution evidence with W3C
+trace context, and honours `Idempotency-Key`.
 
 The wire contract is [`schemas/job-api.v1.yaml`](schemas/job-api.v1.yaml). The boundary,
 the substrate, and the workspace split are
@@ -590,7 +591,7 @@ many replicas as you like behind one load balancer, all pointing at the same Pos
 | JWKS cache | per replica | each replica fetches and refreshes the issuer's keys independently |
 | Token-exchange cache | per replica | short-lived tokens; a miss exchanges again |
 | Data audit | per replica queue, shared table | batched inserts; a full queue drops with a metric |
-| Call ledger | shared table, per run | synchronous write for opted-in routes; one row per tool call; whole-run retention; fail closed |
+| Call ledger | shared table, per `(tenant, principal, run)` | synchronous write for opted-in routes; one row per tool call; whole-run retention; fail closed |
 | Upstream connections | per replica | one pooled client per upstream config; idle sockets bounded by `UPSTREAM_POOL_MAX_IDLE_PER_HOST` |
 | Migrations | global | sqlx takes an advisory lock, so concurrent starters serialise |
 

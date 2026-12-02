@@ -104,6 +104,10 @@ pub struct JobEvidence {
     pub actor: Option<Actor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span_id: Option<String>,
     pub event_type: String,
     pub job_id: String,
     pub outcome: String,
@@ -127,6 +131,8 @@ impl JobEvidence {
             subject: job.subject.clone(),
             actor: job.actor.clone(),
             request_id: job.parent_request_id.clone(),
+            trace_id: job.parent_trace_id.clone(),
+            span_id: job.parent_span_id.clone(),
             event_type: event_type.to_owned(),
             job_id: job.id.to_string(),
             outcome: outcome.to_owned(),
@@ -154,6 +160,8 @@ mod tests {
                 iss: None,
             }),
             parent_request_id: Some("req-1".to_owned()),
+            parent_trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".to_owned()),
+            parent_span_id: Some("00f067aa0ba902b7".to_owned()),
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
             progress: Progress::default(),
@@ -211,6 +219,8 @@ mod tests {
         assert_eq!(value["job_id"], Uuid::nil().to_string());
         assert_eq!(value["request_id"], "req-1");
         assert_eq!(value["outcome"], "succeeded");
+        assert_eq!(value["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(value["span_id"], "00f067aa0ba902b7");
         assert!(
             Uuid::parse_str(
                 value["event_id"]

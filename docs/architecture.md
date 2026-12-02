@@ -253,7 +253,7 @@ make them wrong:
 - 0007 synchronous per-run call ledger (supersedes the data-plane paragraph of 0003)
 - 0008 agent runtime boundary (ingress admits and grants; runtime executes and proves)
 - 0009 principal-scoped run identity (a run id is unique per principal, not per tenant)
-- 0010 runtime substrate and repository layout (sibling service, Postgres state machine)
+- 0010 runtime substrate and repository layout (separate service, Postgres state machine)
 - 0011 independent Cargo workspaces per service (separate lockfiles and gates)
 
 Cross-service correlation and the evidence envelope are specified in

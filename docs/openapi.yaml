@@ -490,11 +490,12 @@ paths:
       tags: [audit]
       summary: Read one run's call ledger
       description: |
-        Requires `audit:read`. `tenant` is required because a run id is only
-        unique inside a tenant. A run that exists for another tenant is `404`,
-        never `403`, so the endpoint does not confirm existence across tenants.
-        The admin scope is global; `tenant` scopes the query, not the credential.
-        Rows are ordered by `seq` ascending; the cursor is the last `seq`.
+        Requires `audit:read`. `tenant` and `principal` are required because a
+        run id is unique only inside `(tenant, principal)`. A run that exists for
+        another tenant or principal is `404`, never `403`, so the endpoint does
+        not confirm existence across namespaces. The admin scope is global;
+        `tenant` scopes the query, not the credential. Rows are ordered by `seq`
+        ascending; the cursor is the last `seq`.
       parameters:
         - name: run_id
           in: path
@@ -506,6 +507,16 @@ paths:
           required: true
           schema:
             type: string
+        - name: principal
+          in: query
+          required: true
+          description: |
+            The namespaced principal that owns the run: `oauth:<sub>` or
+            `key:<client_id>`. Pre-migration rows use `legacy`.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 512
         - $ref: "#/components/parameters/Limit"
         - $ref: "#/components/parameters/Cursor"
       responses:
@@ -935,6 +946,7 @@ components:
       required:
         - occurred_at
         - tenant_id
+        - principal
         - run_id
         - seq
         - prev_hash
@@ -955,12 +967,15 @@ components:
           format: date-time
         tenant_id:
           type: string
+        principal:
+          type: string
+          description: The namespaced principal that owns the run.
         run_id:
           type: string
         seq:
           type: integer
           minimum: 1
-          description: Gap-free inside `(tenant_id, run_id)`.
+          description: Gap-free inside `(tenant_id, principal, run_id)`.
         prev_hash:
           type: string
           description: Hex-encoded SHA-256 predecessor; 32 zero bytes for seq 1.

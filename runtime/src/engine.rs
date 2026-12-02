@@ -77,6 +77,8 @@ mod tests {
             subject: None,
             actor: None,
             parent_request_id: None,
+            parent_trace_id: None,
+            parent_span_id: None,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
             progress: crate::domain::Progress::default(),

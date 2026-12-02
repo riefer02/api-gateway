@@ -10,8 +10,8 @@ use super::{Claim, JobStore, StoreError};
 use crate::domain::{Actor, Job, JobError, JobState, NewJob, Progress, Transition};
 
 const COLUMNS: &str = "id, tenant_id, job_type, state, customer_id, subject, actor, \
-     parent_request_id, input, outcome, error_code, error_message, progress, \
-     created_at, updated_at, attempts, lease_id";
+     parent_request_id, parent_trace_id, parent_span_id, input, outcome, error_code, \
+     error_message, progress, created_at, updated_at, attempts, lease_id";
 
 #[derive(Clone)]
 pub struct PgJobStore {
@@ -54,8 +54,9 @@ impl JobStore for PgJobStore {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO jobs
              (id, tenant_id, job_type, state, customer_id, subject, actor,
-              parent_request_id, input, idempotency_key, request_hash)
-             VALUES ($1, $2, $3, 'queued', $4, $5, $6, $7, $8, $9, $10)
+              parent_request_id, parent_trace_id, parent_span_id, input,
+              idempotency_key, request_hash)
+             VALUES ($1, $2, $3, 'queued', $4, $5, $6, $7, $8, $9, $10, $11, $12)
              ON CONFLICT (tenant_id, subject, idempotency_key)
                  WHERE idempotency_key IS NOT NULL
                  DO NOTHING
@@ -68,6 +69,8 @@ impl JobStore for PgJobStore {
         .bind(&new.subject)
         .bind(actor)
         .bind(&new.parent_request_id)
+        .bind(&new.parent_trace_id)
+        .bind(&new.parent_span_id)
         .bind(Json(&new.input))
         .bind(idempotency_key)
         .bind(request_hash.clone())
@@ -364,6 +367,8 @@ fn row_to_job(row: &PgRow) -> Result<Job, sqlx::Error> {
         subject: row.try_get("subject")?,
         actor,
         parent_request_id: row.try_get("parent_request_id")?,
+        parent_trace_id: row.try_get("parent_trace_id")?,
+        parent_span_id: row.try_get("parent_span_id")?,
         created_at: row.try_get::<OffsetDateTime, _>("created_at")?,
         updated_at: row.try_get::<OffsetDateTime, _>("updated_at")?,
         progress,
@@ -427,6 +432,8 @@ mod tests {
                 iss: None,
             }),
             parent_request_id: Some("req-1".to_owned()),
+            parent_trace_id: None,
+            parent_span_id: None,
             idempotency: None,
         }
     }

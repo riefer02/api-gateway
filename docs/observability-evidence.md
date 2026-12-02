@@ -133,13 +133,18 @@ Event vocabulary (minimum):
 
 ```text
 gateway.admission          allow|deny, route, method, tool, rule
-runtime.job.accepted       job_id, parent_request_id
-runtime.job.started
-runtime.job.progress       heartbeat/checkpoint, not per-token model output
-runtime.tool.call          tool, decision, outcome
-runtime.job.approved       approval identity and decision
-runtime.job.terminal       succeeded|failed|cancelled|expired
+runtime.job.accepted       job_id, parent_request_id, trace_id, span_id
+runtime.job.started        job_id, trace_id, span_id
+runtime.job.succeeded      job_id, outcome
+runtime.job.failed         job_id, error code
+runtime.job.cancelled      job_id
+runtime.tool.call          tool, decision, outcome          (future)
+runtime.job.approved       approval identity and decision   (future)
 ```
+
+`progress` and a generic `terminal` event are not emitted in v1; the runtime
+emits the specific terminal event. A future heartbeat event must not replace the
+terminal event.
 
 A denial, timeout, cancellation, retry, and a missing heartbeat are events. "No event"
 must never be the only evidence that something did not happen.

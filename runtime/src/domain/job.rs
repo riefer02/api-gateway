@@ -115,6 +115,12 @@ pub struct Job {
     pub actor: Option<Actor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_request_id: Option<String>,
+    /// W3C trace context from the admission request. Internal.
+    #[serde(skip)]
+    pub parent_trace_id: Option<String>,
+    /// W3C span context from the admission request. Internal.
+    #[serde(skip)]
+    pub parent_span_id: Option<String>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
     #[serde(default)]
@@ -153,6 +159,8 @@ pub struct NewJob {
     pub subject: Option<String>,
     pub actor: Option<Actor>,
     pub parent_request_id: Option<String>,
+    pub parent_trace_id: Option<String>,
+    pub parent_span_id: Option<String>,
     pub idempotency: Option<Idempotency>,
 }
 
@@ -169,6 +177,8 @@ impl std::fmt::Debug for Job {
             .field("subject", &self.subject)
             .field("actor", &self.actor)
             .field("parent_request_id", &self.parent_request_id)
+            .field("parent_trace_id", &self.parent_trace_id)
+            .field("parent_span_id", &self.parent_span_id)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .field("progress", &self.progress)
@@ -190,6 +200,8 @@ impl std::fmt::Debug for NewJob {
             .field("subject", &self.subject)
             .field("actor", &self.actor)
             .field("parent_request_id", &self.parent_request_id)
+            .field("parent_trace_id", &self.parent_trace_id)
+            .field("parent_span_id", &self.parent_span_id)
             .field("idempotency", &self.idempotency)
             .field("input", &"<redacted>")
             .finish()

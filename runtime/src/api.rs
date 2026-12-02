@@ -72,6 +72,7 @@ async fn create_job(
     };
 
     let idempotency = idempotency(&headers, &body)?;
+    let (parent_trace_id, parent_span_id) = trace_context(&headers);
 
     let job = state
         .store
@@ -83,6 +84,8 @@ async fn create_job(
             subject: Some(claims.subject),
             actor: claims.actor,
             parent_request_id: claims.parent_request_id,
+            parent_trace_id,
+            parent_span_id,
             idempotency,
         })
         .await?;
@@ -195,6 +198,42 @@ fn validate(body: &CreateJob) -> Result<(), ApiError> {
     }
 
     Ok(())
+}
+
+/// Parse the W3C `traceparent` header. Invalid context is ignored rather than
+/// rejecting an otherwise valid admission.
+fn trace_context(headers: &HeaderMap) -> (Option<String>, Option<String>) {
+    let Some(value) = headers
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+    else {
+        return (None, None);
+    };
+
+    let mut parts = value.split('-');
+    let (Some("00"), Some(trace_id), Some(span_id), Some(_flags)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return (None, None);
+    };
+
+    let valid = trace_id.len() == 32
+        && span_id.len() == 16
+        && trace_id
+            .chars()
+            .all(|c| c.is_ascii_hexdigit())
+        && span_id
+            .chars()
+            .all(|c| c.is_ascii_hexdigit());
+
+    if valid {
+        (
+            Some(trace_id.to_ascii_lowercase()),
+            Some(span_id.to_ascii_lowercase()),
+        )
+    } else {
+        (None, None)
+    }
 }
 
 fn idempotency(headers: &HeaderMap, body: &CreateJob) -> Result<Option<Idempotency>, ApiError> {
@@ -429,6 +468,32 @@ mod tests {
             .expect("response");
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn admission_persists_w3c_trace_context() {
+        let (app, evidence) = app_with_sink();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/jobs")
+                    .header("authorization", "Bearer alpha")
+                    .header("content-type", "application/json")
+                    .header(
+                        "traceparent",
+                        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                    )
+                    .body(Body::from(IDEMPOTENT_BODY))
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        let event = evidence.last().expect("accepted event");
+        assert_eq!(event["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(event["span_id"], "00f067aa0ba902b7");
     }
 
     #[tokio::test]

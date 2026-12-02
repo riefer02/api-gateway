@@ -50,10 +50,18 @@ this database.
 | `RUNTIME_BIND` | `127.0.0.1:8081` | HTTP listener |
 | `RUNTIME_AUDIENCE` | required | Reserved for the JWKS validator |
 | `RUNTIME_WORKER_ID` | `runtime-<pid>` | Lease owner shown in the database |
-| `RUNTIME_WORKER_IDLE_MS` | `1000` | Idle sleep between queue sweeps |
+| `RUNTIME_WORKER_CONCURRENCY` | `4` | Jobs executed concurrently per process |
+| `RUNTIME_DB_MAX_CONNECTIONS` | `10` | Pool size; must exceed the worker concurrency |
+| `RUNTIME_WORKER_IDLE_MS` | `1000` | Idle sleep between queue polls; jittered |
 | `RUNTIME_JOB_TIMEOUT_MS` | `300000` | Per-job execution timeout; must be below the lease |
 | `RUNTIME_JOB_LEASE_MS` | `600000` | Claim lease; expired leases return to the queue |
+| `RUNTIME_MAX_ATTEMPTS` | `3` | A poison job fails after this many claims |
+| `RUNTIME_JOB_RETENTION_DAYS` | `30` | Terminal jobs older than this are deleted; `0` keeps them |
+| `RUNTIME_MAX_BODY_BYTES` | `1048576` | Admission body ceiling |
 | `APP_ENV` | `development` | Evidence `environment` |
+
+A claim carries a fencing token. A worker that resumes after its lease expired
+gets `LeaseLost` and cannot overwrite the live attempt's terminal state.
 
 ## Test
 

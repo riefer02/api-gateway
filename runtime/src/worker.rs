@@ -315,6 +315,8 @@ mod tests {
             subject: Some("user-1".to_owned()),
             actor: None,
             parent_request_id: Some("req-1".to_owned()),
+            parent_trace_id: None,
+            parent_span_id: None,
             idempotency: None,
         }
     }

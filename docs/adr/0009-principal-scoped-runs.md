@@ -22,9 +22,10 @@ A run is identified by **`(tenant_id, principal, run_id)`**.
   for an OAuth caller, `key:<client_id>` for an API key.
   `Principal::run_principal` is the one place that decides. The namespace keeps
   the two auth methods from sharing a run, and no real principal can collide
-  with the pre-migration `legacy` sentinel. The column accepts the same
-  512-byte range as the subject claim plus its prefix; a 128-byte cap would
-  turn a long subject into a fail-closed denial.
+  with the pre-migration `legacy` sentinel. The column accepts up to 512 bytes
+  via `octet_length`; the OAuth subject is bounded at 256 bytes, so the
+  namespaced value fits with room to spare. A 128-byte cap would turn a long
+  subject into a fail-closed denial.
 - The ledger, `run_state`, and `run_tools` are keyed by the three-part key. The
   unique index on `call_ledger` becomes `(tenant_id, principal, run_id, seq)`.
 - `RunKey` is the only handle. No production function takes a bare `run_id`

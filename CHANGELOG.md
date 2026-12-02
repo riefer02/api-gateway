@@ -50,10 +50,10 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
-- **The call ledger accepts 512-byte principals.** OAuth subjects are bounded at
-  512 bytes, but the principal column was capped at 128, so a long subject made
-  every ledger write fail closed. The principal range now matches the subject
-  claim, with a regression test.
+- **The call ledger accepts principals up to 512 bytes.** OAuth subjects are
+  bounded at 256 bytes and API-key client ids at 128, so the old 128-byte cap
+  truncated the namespaced principal. The column now uses `octet_length`
+  (bytes), with room for the `oauth:`/`key:` prefix, and a regression test.
 
 - **The runtime Postgres store test claims a job before succeeding.** It had
   transitioned `queued -> succeeded`, which the state machine correctly rejects;

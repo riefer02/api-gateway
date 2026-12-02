@@ -16,7 +16,7 @@ that can prove the slice.
 
 ### Layout
 
-The runtime is a sibling Rust crate in the same repository:
+The runtime is an independent Rust workspace in the same repository:
 
 ```text
 api-gateway/
@@ -57,6 +57,9 @@ The first slice uses a Postgres-backed state machine, not Temporal or Restate.
   key and canonical request hash returns the original job; a different request
   is `409`. The key is scoped to `(tenant, subject)`, not the tenant alone, so
   two users cannot collide. A partial unique index makes the check race-free.
+- Admission persists the W3C `traceparent` as `parent_trace_id`/`parent_span_id`;
+  evidence emits `trace_id`/`span_id`, so a runtime job joins the gateway span
+  that admitted it.
 
 This is the smallest substrate that survives a process restart and is testable
 without a new operational dependency. Graduate to a workflow engine when the

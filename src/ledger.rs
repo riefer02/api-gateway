@@ -1443,8 +1443,8 @@ mod tests {
             .ok();
     }
 
-    /// OAuth subjects are bounded at 512 bytes; the principal column must
-    /// accept the same range or a long subject denies every tool call.
+    /// OAuth subjects are bounded at 256 bytes; the principal column must
+    /// accept the namespaced value or a long subject denies every tool call.
     #[tokio::test]
     async fn a_principal_longer_than_the_old_limit_is_recorded() {
         let Some(pool) = crate::testing::pg_pool().await else {
