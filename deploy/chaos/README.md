@@ -17,7 +17,7 @@ Ports:
 | runtime | 8081 | job/approval API and `/dashboard` |
 | mock IdP | 8099 | password tokens and RFC 8693 exchange |
 | fault upstream | 18080 | connector target and `/__chaos` control |
-| Postgres | 15432 | shared dev database from `.env`/root compose |
+| Postgres | 15433 | isolated chaos database and volume |
 
 The upstream is controlled at runtime:
 
@@ -34,6 +34,8 @@ The smoke script asserts pagination, idempotency headers, transient retry
 budget, permanent 4xx failure, oversized response rejection, self-approval
 rejection, checkpoint resume across a runtime restart, and revocation.
 
-This stack is development-only: the mock IdP is fixed-key, the connector uses
+The stack runs under the `api-gateway-chaos` Compose project with its own
+Postgres volume and host port, so `chaos-down` cannot wipe the normal dev
+database. It is development-only: the mock IdP is fixed-key, the connector uses
 its explicitly acknowledged static read-only token, and `UPSTREAM_EGRESS` is
 opened for the loopback upstream.

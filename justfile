@@ -146,10 +146,10 @@ smoke-runtime-proxy:
 
 # Local multi-service chaos stack: gateway, runtime, mock IdP, fault upstream.
 chaos-up:
-    docker compose -f compose.yml -f deploy/chaos/compose.yml up -d --build db runtime-db-init mock-idp chaos-upstream runtime gateway
+    DB_HOST_PORT=15433 docker compose -p api-gateway-chaos -f compose.yml -f deploy/chaos/compose.yml up -d --build db runtime-db-init mock-idp chaos-upstream runtime gateway
 
 chaos-down:
-    docker compose -f compose.yml -f deploy/chaos/compose.yml down -v
+    DB_HOST_PORT=15433 docker compose -p api-gateway-chaos -f compose.yml -f deploy/chaos/compose.yml down -v
 
 chaos-smoke:
     ./scripts/chaos_smoke.py

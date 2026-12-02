@@ -24,32 +24,20 @@ ROOT = Path(__file__).resolve().parent.parent
 COMPOSE = [
     "docker",
     "compose",
+    "-p",
+    "api-gateway-chaos",
     "-f",
     "compose.yml",
     "-f",
     "deploy/chaos/compose.yml",
 ]
+# Isolate the chaos Postgres volume and host port from the normal dev stack.
+os.environ["DB_HOST_PORT"] = "15433"
 RUNTIME = "http://127.0.0.1:8081"
 GATEWAY = "http://127.0.0.1:8080"
 IDP = "http://127.0.0.1:8099"
 UPSTREAM = "http://127.0.0.1:18080"
 
-# The host admin CLI constructs the same Config as the gateway container, so it
-# needs the OAuth block to validate an upstream audience.
-os.environ.update(
-    {
-        "OAUTH_ISSUER": "http://mock-idp:8099",
-        "OAUTH_AUDIENCE": "http://gateway:8080/mcp",
-        "OAUTH_JWKS_URI": "http://mock-idp:8099/jwks",
-        "OAUTH_RESOURCE": "http://gateway:8080/mcp",
-        "OAUTH_AUTHORIZATION_SERVERS": "http://mock-idp:8099",
-        "OAUTH_SCOPES_SUPPORTED": "runtime:jobs data:read",
-        "OAUTH_TOKEN_ENDPOINT": "http://mock-idp:8099/token",
-        "OAUTH_CLIENT_ID": "mock-client",
-        "OAUTH_CLIENT_SECRET": "mock-secret",
-        "OAUTH_DEFAULT_TENANT": "acme",
-    }
-)
 
 
 def run(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -287,11 +275,11 @@ def main() -> int:
         assert "requester" in str(value), value
 
     def gateway_proxy() -> None:
-        run(
-            "cargo",
-            "run",
-            "--quiet",
-            "--",
+        compose(
+            "exec",
+            "-T",
+            "gateway",
+            "/usr/local/bin/api-gateway",
             "admin",
             "upstream",
             "put",
@@ -301,11 +289,11 @@ def main() -> int:
             "--audience",
             "runtime",
         )
-        run(
-            "cargo",
-            "run",
-            "--quiet",
-            "--",
+        compose(
+            "exec",
+            "-T",
+            "gateway",
+            "/usr/local/bin/api-gateway",
             "admin",
             "route",
             "put",
