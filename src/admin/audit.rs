@@ -171,10 +171,10 @@ pub(crate) async fn run_outbox(pool: PgPool) {
     loop {
         match drain_outbox(&pool).await {
             Ok(0) => {
-                update_pending_gauge(&pool).await;
+                update_outbox_gauges(&pool).await;
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
-            Ok(_) => update_pending_gauge(&pool).await,
+            Ok(_) => update_outbox_gauges(&pool).await,
             Err(error) => {
                 metrics::counter!(crate::metric_names::ADMIN_AUDIT_WRITE_FAILURES_TOTAL)
                     .increment(1);
@@ -185,14 +185,24 @@ pub(crate) async fn run_outbox(pool: PgPool) {
     }
 }
 
-async fn update_pending_gauge(pool: &PgPool) {
-    match sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_outbox WHERE attempts < $1")
-        .bind(MAX_OUTBOX_ATTEMPTS)
-        .fetch_one(pool)
-        .await
-    {
-        Ok(pending) => {
-            metrics::gauge!(crate::metric_names::AUDIT_OUTBOX_PENDING).set(pending as f64)
+async fn update_outbox_gauges(pool: &PgPool) {
+    let counts = sqlx::query(
+        "SELECT count(*) FILTER (WHERE attempts < $1) AS pending,
+                count(*) FILTER (WHERE attempts >= $1) AS dead
+         FROM audit_outbox",
+    )
+    .bind(MAX_OUTBOX_ATTEMPTS)
+    .fetch_one(pool)
+    .await;
+
+    match counts {
+        Ok(row) => {
+            let pending: i64 = row.try_get("pending").unwrap_or(0);
+            let dead: i64 = row.try_get("dead").unwrap_or(0);
+            metrics::gauge!(crate::metric_names::AUDIT_OUTBOX_PENDING).set(pending as f64);
+            // A dead row is permanent until an operator acts; the transition
+            // counter alone resets on restart and hides it.
+            metrics::gauge!(crate::metric_names::AUDIT_OUTBOX_DEAD_LETTERED).set(dead as f64);
         }
         Err(error) => tracing::debug!(%error, "could not read the audit outbox depth"),
     }

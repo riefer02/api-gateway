@@ -1,12 +1,13 @@
 use std::{
     future::Future,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
 
 use axum::{
-    body::{Body, Bytes},
+    body::{Body, Bytes, HttpBody as _},
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
@@ -84,7 +85,7 @@ const GATEWAY_OWNED_RESPONSE: &[&str] = &["server", "set-cookie", "x-run-id"];
 pub(crate) async fn forward(
     request: axum::extract::Request,
     route: &CompiledRoute,
-    breakers: &BreakerRegistry,
+    breakers: &Arc<BreakerRegistry>,
     retry: &RetryPolicy,
     options: ForwardOptions,
 ) -> Result<Response, AppError> {
@@ -101,12 +102,13 @@ pub(crate) async fn forward(
 
     let (parts, body) = request.into_parts();
 
-    let has_body = parts
-        .headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .is_some_and(|length| length > 0);
+    // Decide from the body, not a header an earlier stage may or may not have
+    // set. An unknown size is treated as a body: replaying a write with an
+    // empty body is worse than skipping a retry.
+    let has_body = body
+        .size_hint()
+        .exact()
+        .is_none_or(|length| length > 0);
 
     let replayable = crate::retry::is_replayable(
         &parts.method,
@@ -127,7 +129,7 @@ pub(crate) async fn forward(
         options.upstream_authorization.as_ref(),
         force_json,
     ));
-    let mut breaker = BreakerGuard::new(breakers, upstream_id);
+    let mut breaker = BreakerGuard::new(Arc::clone(breakers), upstream_id);
 
     retry.deposit(upstream_id);
 
@@ -177,11 +179,12 @@ pub(crate) async fn forward(
                     .increment(1);
                 }
 
-                // A 5xx means the upstream is unhealthy; a 4xx is a valid answer.
+                // A 5xx means the upstream is unhealthy; a 4xx is a valid
+                // answer. Success is not recorded here: the body can still
+                // stall or break after its headers, and the breaker belongs to
+                // the whole exchange, not the status line.
                 if status.is_server_error() {
                     breaker.record_failure();
-                } else {
-                    breaker.record_success();
                 }
 
                 metrics::counter!(
@@ -191,7 +194,17 @@ pub(crate) async fn forward(
                 )
                 .increment(1);
 
-                return into_gateway_response(response, options).await;
+                let response = match into_gateway_response(response, options).await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        // Response-too-large and unparseable policy responses
+                        // are upstream failures, not caller failures.
+                        breaker.record_failure();
+                        return Err(error);
+                    }
+                };
+
+                return Ok(guard_breaker(response, breaker));
             }
             Ok(Err(error)) => {
                 let transient = error.is_timeout() || error.is_connect();
@@ -228,6 +241,57 @@ pub(crate) async fn forward(
 
                 return Err(AppError::UpstreamTimeout);
             }
+        }
+    }
+}
+
+/// Ties the breaker outcome to the response body's lifetime. A body that ends
+/// cleanly records success; an error or an idle timeout records failure. The
+/// guard's `Drop` still covers a caller that disconnects, so a half-open probe
+/// cannot stick.
+fn guard_breaker(response: Response, mut breaker: BreakerGuard) -> Response {
+    if !breaker.armed() {
+        return response;
+    }
+
+    let (parts, body) = response.into_parts();
+
+    if body.is_end_stream() || body.size_hint().exact().is_some() {
+        breaker.record_success();
+        return Response::from_parts(parts, body);
+    }
+
+    let stream = body.into_data_stream();
+
+    Response::from_parts(
+        parts,
+        Body::from_stream(BreakerStream {
+            inner: Box::pin(stream),
+            breaker,
+        }),
+    )
+}
+
+struct BreakerStream {
+    inner: Pin<Box<axum::body::BodyDataStream>>,
+    breaker: BreakerGuard,
+}
+
+impl Stream for BreakerStream {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.inner.as_mut().poll_next(context) {
+            Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(chunk))),
+            Poll::Ready(Some(Err(error))) => {
+                self.breaker.record_failure();
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                self.breaker.record_success();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -434,9 +498,10 @@ async fn into_gateway_response(
         return Ok(local_batch_failure(status, headers, denials));
     }
 
-    if needs_buffering {
-        // Policy mode requires a JSON response it can parse. Streaming a
-        // tools list unfiltered would disclose tools outside policy.
+    if needs_buffering && status.is_success() {
+        // A successful policy response must be JSON we can parse. Streaming a
+        // tools list unfiltered would disclose tools outside policy. A non-2xx
+        // has no catalogue to leak, so pass it through with its real status.
         return Err(AppError::BadGateway);
     }
 
@@ -700,6 +765,60 @@ mod tests {
 
     use crate::testing;
     use futures_util::StreamExt as _;
+
+    #[tokio::test]
+    async fn a_body_error_opens_the_breaker() {
+        let mut config = crate::testing::config();
+        config.limits.circuit_failure_threshold = 1;
+        let registry = Arc::new(crate::limits::BreakerRegistry::new(&config.limits));
+        let guard = BreakerGuard::new(Arc::clone(&registry), "upstream");
+        let body = Body::from_stream(futures_util::stream::iter(vec![
+            Ok::<_, std::io::Error>(Bytes::from_static(b"partial")),
+            Err(std::io::Error::other("body broke")),
+        ]));
+
+        let response = guard_breaker((StatusCode::OK, body).into_response(), guard);
+
+        assert!(
+            to_bytes(response.into_body(), 1024)
+                .await
+                .is_err()
+        );
+        assert!(
+            registry.check("upstream").is_err(),
+            "a response that breaks after its headers must open the circuit"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clean_body_closes_the_breaker() {
+        let mut config = crate::testing::config();
+        config.limits.circuit_failure_threshold = 1;
+        let registry = Arc::new(crate::limits::BreakerRegistry::new(&config.limits));
+        registry.record_failure("upstream");
+        assert!(registry.check("upstream").is_err());
+
+        // Move past the cooldown by rebuilding the state with a zero cooldown.
+        let mut config = crate::testing::config();
+        config.limits.circuit_failure_threshold = 1;
+        config.limits.circuit_cooldown = Duration::ZERO;
+        let registry = Arc::new(crate::limits::BreakerRegistry::new(&config.limits));
+        registry.record_failure("upstream");
+        let guard = BreakerGuard::new(Arc::clone(&registry), "upstream");
+        let body = Body::from_stream(futures_util::stream::iter(vec![
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"complete")),
+        ]));
+
+        let response = guard_breaker((StatusCode::OK, body).into_response(), guard);
+        to_bytes(response.into_body(), 1024)
+            .await
+            .expect("clean body");
+
+        assert!(
+            registry.check("upstream").is_ok(),
+            "a clean body must close a half-open circuit"
+        );
+    }
 
     #[tokio::test]
     async fn proxies_status_headers_and_body() {

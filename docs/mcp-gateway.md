@@ -224,8 +224,9 @@ CREATE TABLE call_ledger (
 `seq` is gap-free inside a run. `chain_hash = sha256(prev_hash ||
 canonical_encoding(row))`, and the first row links to a 32-byte zero genesis.
 Retention deletes whole runs, so a retained chain always starts at `seq = 1`.
-The audit's `run_id` column and the ledger's `run_id` are the same caller value,
-namespaced by the authenticated tenant and principal.
+The audit's `run_id` column is the same caller value, scoped to the tenant. The
+ledger's `run_id` is namespaced by `(tenant, principal)`; use the ledger's
+`principal` when resolving a run from an audit row.
 
 A sequence policy is optional and independent of the tool allow-list:
 

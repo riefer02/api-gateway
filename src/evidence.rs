@@ -102,9 +102,44 @@ impl<'a> EvidenceView<'a> {
             event_type: GATEWAY_EVENT_TYPE,
             decision: &entry.event.decision,
             rule: entry.event.sequence_rule.as_deref(),
-            detail: without_promoted_fields(&entry.event.detail),
+            detail: admission_detail(&entry.event),
         }
     }
+}
+
+/// The admission vocabulary in `docs/observability-evidence.md` names route,
+/// method, and tool. They are typed columns on the audit row, so the exporter
+/// projects them into `detail` instead of losing them.
+fn admission_detail(event: &crate::audit::DataAuditEvent) -> Value {
+    let mut detail = without_promoted_fields(&event.detail);
+
+    if !detail.is_object() {
+        detail = Value::Object(serde_json::Map::new());
+    }
+
+    if let Some(object) = detail.as_object_mut() {
+        if let Some(route) = &event.route_id {
+            object.insert("route_id".to_owned(), Value::String(route.clone()));
+        }
+        if let Some(method) = &event.mcp_method {
+            object.insert("mcp_method".to_owned(), Value::String(method.clone()));
+        }
+        if let Some(tool) = &event.tool_name {
+            object.insert("tool_name".to_owned(), Value::String(tool.clone()));
+        }
+        object.insert(
+            "auth_method".to_owned(),
+            Value::String(event.auth_method.clone()),
+        );
+        if let Some(status) = event.status {
+            object.insert("status".to_owned(), Value::from(status));
+        }
+        if let Some(latency) = event.latency_ms {
+            object.insert("latency_ms".to_owned(), Value::from(latency));
+        }
+    }
+
+    detail
 }
 
 /// The envelope names producer metadata and `job_id` at the top level; do not
@@ -171,6 +206,12 @@ mod tests {
         assert_eq!(value["rule"], "max_calls");
         assert_eq!(value["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
         assert_eq!(value["event_type"], "gateway.admission");
+        assert_eq!(value["detail"]["route_id"], "mcp");
+        assert_eq!(value["detail"]["mcp_method"], "tools/call");
+        assert_eq!(value["detail"]["tool_name"], "search");
+        assert_eq!(value["detail"]["status"], 200);
+        assert_eq!(value["detail"]["latency_ms"], 3);
+        assert_eq!(value["detail"]["auth_method"], "oauth");
         assert_eq!(value["environment"], "development");
         assert_eq!(value["service"]["name"], env!("CARGO_PKG_NAME"));
         assert!(

@@ -14,7 +14,7 @@ use crate::{
     audit::AuditDraft,
     auth,
     error::AppError,
-    ledger::{self, LedgerCall, LedgerContext, LedgerDecision, RunKey},
+    ledger::{self, LedgerCall, LedgerContext, LedgerDecision, LedgerError, RunKey},
     limits::{Decision, RateLimiter},
     mcp::{self, BatchDenials, ToolFilter},
     net::{ClientIp, TrustedProxies},
@@ -512,6 +512,15 @@ async fn apply_tool_policy(
                         Ok(decisions) => decisions,
                         Err(error) => {
                             tracing::warn!(%error, "call ledger write failed; denying request");
+                            metrics::counter!(
+                                crate::metric_names::LEDGER_WRITE_FAILURES_TOTAL,
+                                "reason" => match error {
+                                    LedgerError::Store(_) => "store",
+                                    LedgerError::Contention => "contention",
+                                    LedgerError::NotFound(_) => "not_found",
+                                },
+                            )
+                            .increment(1);
                             return Ok(ledger_unavailable_outcome(
                                 identity,
                                 audit,
@@ -533,6 +542,11 @@ async fn apply_tool_policy(
                     got = decisions.len(),
                     "ledger returned the wrong number of decisions; denying"
                 );
+                metrics::counter!(
+                    crate::metric_names::LEDGER_WRITE_FAILURES_TOTAL,
+                    "reason" => "invariant",
+                )
+                .increment(1);
                 return Ok(ledger_unavailable_outcome(
                     identity,
                     audit,

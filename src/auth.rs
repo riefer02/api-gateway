@@ -153,9 +153,14 @@ impl Principal {
     /// OAuth subject and a client id from sharing a run, and no real principal
     /// can collide with the pre-migration `legacy` sentinel.
     pub(crate) fn run_principal(&self) -> String {
-        match &self.subject {
-            Some(subject) => format!("oauth:{subject}"),
-            None => format!("key:{}", self.client_id.as_str()),
+        // Key off the auth method, not the presence of a subject. Only the
+        // method determines the namespace; a future auth method that fills
+        // `subject` for attribution must not silently join the OAuth space.
+        match (self.auth_method, &self.subject) {
+            (AuthMethod::OAuth, Some(subject)) => format!("oauth:{subject}"),
+            // API keys have no subject. OAuth always has one; authentication
+            // rejects a token without `sub`.
+            _ => format!("key:{}", self.client_id.as_str()),
         }
     }
 }
@@ -664,5 +669,30 @@ mod tests {
 
         principal.subject = None;
         assert!(principal.user_key().is_none());
+    }
+
+    #[test]
+    fn the_run_principal_namespace_follows_the_auth_method() {
+        let mut principal = Principal {
+            tenant_id: TenantId("acme".to_owned()),
+            client_id: ClientId("client".to_owned()),
+            key_id: None,
+            subject: Some("user-1".to_owned()),
+            auth_method: AuthMethod::OAuth,
+            scopes: HashSet::new(),
+            roles: HashSet::new(),
+            token_id: None,
+            subject_token: None,
+            asserted: BTreeMap::new(),
+        };
+        assert_eq!(principal.run_principal(), "oauth:user-1");
+
+        // An API key that carries a subject for attribution must still be
+        // namespaced by its client id, or it would join the OAuth run space.
+        principal.auth_method = AuthMethod::ApiKey;
+        assert_eq!(principal.run_principal(), "key:client");
+
+        principal.subject = None;
+        assert_eq!(principal.run_principal(), "key:client");
     }
 }

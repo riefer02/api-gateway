@@ -38,6 +38,11 @@ pub(crate) async fn run(args: ServeArgs) -> Result<(), BoxError> {
     outcome
 }
 
+/// The part of the shutdown budget that is still available.
+fn remaining(deadline: std::time::Instant) -> std::time::Duration {
+    deadline.saturating_duration_since(std::time::Instant::now())
+}
+
 async fn serve(config: &Config) -> Result<(), BoxError> {
     let pool = db::connect(&config.database).await?;
     db::migrate(&pool).await?;
@@ -245,13 +250,19 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
     .await;
     refresh_task.abort();
 
-    // Stop accepting control-plane writes before stopping their audit writer.
-    stop_admin(admin_server).await;
+    // One budget for the whole shutdown: HTTP drain, admin, outbox, and the
+    // audit writer each consume from the same deadline. Independent timeouts
+    // add up, and an orchestrator that SIGKILLs mid-drain loses the queue and
+    // the outbox this order exists to protect.
+    let deadline = match &outcome {
+        Ok(stopped_at) => *stopped_at + config.server.shutdown_drain,
+        Err(_) => std::time::Instant::now() + config.server.shutdown_drain,
+    };
 
-    let outbox_drain = config
-        .server
-        .shutdown_drain
-        .min(std::time::Duration::from_secs(10));
+    // Stop accepting control-plane writes before stopping their audit writer.
+    stop_admin(admin_server, remaining(deadline)).await;
+
+    let outbox_drain = remaining(deadline).min(std::time::Duration::from_secs(10));
 
     let audit_outbox = tokio::time::timeout(outbox_drain, async {
         loop {
@@ -283,10 +294,7 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
         // Let the audit writer drain the queue before exit. The app (and the
         // sink's last sender) is dropped when `run_server` returns. Use most of
         // the process drain budget; a stalled database is reported explicitly.
-        let audit_drain = config
-            .server
-            .shutdown_drain
-            .min(std::time::Duration::from_secs(20));
+        let audit_drain = remaining(deadline).min(std::time::Duration::from_secs(20));
 
         if tokio::time::timeout(audit_drain, task)
             .await
@@ -303,7 +311,7 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
         task.abort();
     }
 
-    outcome
+    outcome.map(|_| ())
 }
 
 /// One structured line that answers "what did this process just come up as?",
@@ -371,34 +379,39 @@ async fn start_admin(
     tracing::info!(bind = %config.admin.bind, "admin API listening");
 
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let header_read_timeout = config.server.header_read_timeout;
 
-    let task = tokio::spawn(run_server(
-        listener,
-        app,
-        config.server.header_read_timeout,
-        // The control plane is an internal listener; keep its footprint small.
-        64,
-        std::time::Duration::from_secs(5),
-        async move {
-            let _ = shutdown_rx.await;
-        },
-    ));
+    let task = tokio::spawn(async move {
+        run_server(
+            listener,
+            app,
+            header_read_timeout,
+            // The control plane is an internal listener; keep its footprint small.
+            64,
+            std::time::Duration::from_secs(5),
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+        .map(|_| ())
+    });
 
     Ok(Some(AdminServer { task, shutdown }))
 }
 
-async fn stop_admin(server: Option<AdminServer>) {
+async fn stop_admin(server: Option<AdminServer>, budget: std::time::Duration) {
     let Some(server) = server else {
         return;
     };
 
     let _ = server.shutdown.send(());
 
-    match tokio::time::timeout(std::time::Duration::from_secs(5), server.task).await {
+    match tokio::time::timeout(budget, server.task).await {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(error))) => tracing::warn!(%error, "admin API stopped with an error"),
         Ok(Err(join_error)) => tracing::warn!(%join_error, "admin API task failed"),
-        Err(_) => tracing::warn!("admin API did not drain within 5s"),
+        Err(_) => tracing::warn!("admin API did not drain within the shutdown budget"),
     }
 }
 
@@ -443,8 +456,8 @@ async fn seed_development_key(
 }
 
 /// Serves one listener with a bounded connection count, a header-read timeout,
-/// and graceful drain. Returns when `shutdown` resolves and every connection
-/// has finished or the drain budget expires.
+/// and graceful drain. Returns the instant `shutdown` resolved, after every
+/// connection has finished or the drain budget expires.
 async fn run_server(
     listener: tokio::net::TcpListener,
     app: axum::Router,
@@ -452,7 +465,7 @@ async fn run_server(
     max_connections: usize,
     drain: std::time::Duration,
     shutdown: impl std::future::Future<Output = ()>,
-) -> Result<(), BoxError> {
+) -> Result<std::time::Instant, BoxError> {
     use hyper_util::{
         rt::{TokioExecutor, TokioIo, TokioTimer},
         server::conn::auto,
@@ -539,6 +552,7 @@ async fn run_server(
         }
     }
 
+    let stopped_at = std::time::Instant::now();
     tracing::info!("shutdown requested; draining in-flight connections");
     let _ = stop_tx.send(());
 
@@ -566,7 +580,7 @@ async fn run_server(
         tracing::warn!("drain timed out; exiting with connections still open");
     }
 
-    Ok(())
+    Ok(stopped_at)
 }
 
 async fn wait_for_shutdown_signal() {
@@ -618,6 +632,16 @@ mod tests {
         config.routing.refresh_interval = std::time::Duration::from_secs(2);
 
         assert_eq!(stale_after(&config), std::time::Duration::from_secs(32));
+    }
+
+    #[test]
+    fn the_shutdown_budget_is_shared_and_never_negative() {
+        let now = std::time::Instant::now();
+
+        assert_eq!(remaining(now), std::time::Duration::ZERO);
+        assert!(
+            remaining(now + std::time::Duration::from_secs(5)) <= std::time::Duration::from_secs(5)
+        );
     }
 
     #[test]

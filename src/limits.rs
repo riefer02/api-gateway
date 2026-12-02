@@ -10,12 +10,12 @@ use crate::config::{LimitsConfig, RateLimitBackend};
 /// and delete them indefinitely; these maps must not grow with that history.
 pub(crate) const MAX_TRACKED_UPSTREAMS: usize = 4_096;
 
-/// Drops the whole registry when it reaches its cap and the key is new.
+/// Drops the whole bulkhead registry when it reaches its cap and the key is
+/// new. Resetting a permit count is safe: in-flight permits keep their own
+/// handles, and forgetting an idle upstream only re-admits capacity.
 ///
-/// Resetting loses state, which is the safe direction: it forgets an outage
-/// (or a permit count) rather than remembering an upstream that no longer
-/// exists. Both registries reach this state the same way, so they share the
-/// rule instead of restating it.
+/// A breaker must not use this rule: clearing it would re-admit full load to
+/// every dead upstream at once.
 fn evict_if_full<V>(map: &mut std::collections::HashMap<String, V>, key: &str, registry: &str) {
     if map.len() >= MAX_TRACKED_UPSTREAMS && !map.contains_key(key) {
         map.clear();
@@ -261,6 +261,7 @@ pub(crate) struct BreakerRegistry {
 
 struct Breaker {
     state: State,
+    last_used: Instant,
 }
 
 enum State {
@@ -272,6 +273,24 @@ enum State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BreakerRejection {
     pub(crate) retry_after: Duration,
+}
+
+/// Evicts the least recently used breaker, never the whole map. Clearing the
+/// registry would forget every open circuit and re-admit load to dead upstreams.
+fn evict_breaker_if_full(breakers: &mut HashMap<String, Breaker>, key: &str) {
+    if breakers.len() < MAX_TRACKED_UPSTREAMS || breakers.contains_key(key) {
+        return;
+    }
+
+    if let Some(oldest) = breakers
+        .iter()
+        .min_by_key(|(_, breaker)| breaker.last_used)
+        .map(|(key, _)| key.clone())
+    {
+        breakers.remove(&oldest);
+    }
+
+    tracing::warn!("breaker registry reached its cap; evicted the least recently used upstream");
 }
 
 impl BreakerRegistry {
@@ -287,13 +306,15 @@ impl BreakerRegistry {
     pub(crate) fn check(&self, upstream: &str) -> Result<(), BreakerRejection> {
         let mut breakers = self.lock();
 
-        evict_if_full(&mut breakers, upstream, "breaker");
+        evict_breaker_if_full(&mut breakers, upstream);
 
         let breaker = breakers
             .entry(upstream.to_owned())
             .or_insert_with(|| Breaker {
                 state: State::Closed { failures: 0 },
+                last_used: Instant::now(),
             });
+        breaker.last_used = Instant::now();
 
         match &mut breaker.state {
             State::Closed { .. } => Ok(()),
@@ -330,6 +351,7 @@ impl BreakerRegistry {
 
         if let Some(breaker) = breakers.get_mut(upstream) {
             breaker.state = State::Closed { failures: 0 };
+            breaker.last_used = Instant::now();
             return;
         }
 
@@ -337,6 +359,7 @@ impl BreakerRegistry {
             upstream.to_owned(),
             Breaker {
                 state: State::Closed { failures: 0 },
+                last_used: Instant::now(),
             },
         );
     }
@@ -361,13 +384,15 @@ impl BreakerRegistry {
     pub(crate) fn record_failure(&self, upstream: &str) {
         let mut breakers = self.lock();
 
-        evict_if_full(&mut breakers, upstream, "breaker");
+        evict_breaker_if_full(&mut breakers, upstream);
 
         let breaker = breakers
             .entry(upstream.to_owned())
             .or_insert(Breaker {
                 state: State::Closed { failures: 0 },
+                last_used: Instant::now(),
             });
+        breaker.last_used = Instant::now();
 
         breaker.state = match breaker.state {
             State::Closed { failures } if failures + 1 >= self.failure_threshold => State::Open {
@@ -393,41 +418,47 @@ impl BreakerRegistry {
 /// the breaker if the request is cancelled before it can report. Without this,
 /// a probe killed by a deadline or a client disconnect would leave the circuit
 /// half-open forever.
-pub(crate) struct BreakerGuard<'a> {
-    registry: &'a BreakerRegistry,
-    upstream: &'a str,
+pub(crate) struct BreakerGuard {
+    registry: Arc<BreakerRegistry>,
+    upstream: String,
     armed: bool,
 }
 
-impl<'a> BreakerGuard<'a> {
-    pub(crate) fn new(registry: &'a BreakerRegistry, upstream: &'a str) -> Self {
+impl BreakerGuard {
+    pub(crate) fn new(registry: Arc<BreakerRegistry>, upstream: impl Into<String>) -> Self {
         Self {
             registry,
-            upstream,
+            upstream: upstream.into(),
             armed: true,
         }
     }
 
     pub(crate) fn record_success(&mut self) {
         self.registry
-            .record_success(self.upstream);
+            .record_success(&self.upstream);
         self.armed = false;
     }
 
     pub(crate) fn record_failure(&mut self) {
         self.registry
-            .record_failure(self.upstream);
+            .record_failure(&self.upstream);
         self.armed = false;
+    }
+
+    /// True until this request reports an outcome. The response body owns the
+    /// guard while it streams so a broken body still reaches the breaker.
+    pub(crate) fn armed(&self) -> bool {
+        self.armed
     }
 }
 
-impl Drop for BreakerGuard<'_> {
+impl Drop for BreakerGuard {
     fn drop(&mut self) {
         if self.armed {
             // The request ended without an outcome: release a half-open probe
             // without charging a healthy upstream for a caller that walked away.
             self.registry
-                .record_abandoned(self.upstream);
+                .record_abandoned(&self.upstream);
         }
     }
 }
@@ -623,6 +654,28 @@ mod tests {
 
         registry.record_success("upstream");
         assert!(registry.check("upstream").is_ok(), "circuit closed again");
+    }
+
+    #[test]
+    fn a_full_breaker_registry_evicts_lru_instead_of_clearing() {
+        let registry = BreakerRegistry::new(&limits());
+
+        registry.record_failure("recent");
+        registry.record_failure("recent");
+
+        for index in 0..MAX_TRACKED_UPSTREAMS - 2 {
+            let _ = registry.check(&format!("upstream-{index}"));
+        }
+
+        // Touch the open circuit so it is not the least recently used, then
+        // add the entry that reaches the cap.
+        registry.record_failure("recent");
+        let _ = registry.check("one-more");
+
+        assert!(
+            registry.check("recent").is_err(),
+            "a live circuit must survive a full registry"
+        );
     }
 
     #[test]

@@ -95,8 +95,15 @@ where
         }
 
         // Hard cap: a hostile client must not grow the map between sweeps.
+        // Re-inserting an existing key must not evict a different live entry,
+        // and evicting the soonest-to-expire entry avoids churn.
         if shard.entries.len() >= self.max_entries_per_shard
-            && let Some(oldest) = shard.entries.keys().next().cloned()
+            && !shard.entries.contains_key(&key)
+            && let Some(oldest) = shard
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(key, _)| key.clone())
         {
             shard.entries.remove(&oldest);
         }

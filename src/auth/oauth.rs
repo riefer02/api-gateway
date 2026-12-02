@@ -361,36 +361,36 @@ fn parse_algorithm(raw: &str) -> Result<Algorithm, String> {
 }
 
 fn validate_claim_lengths(claims: &Claims) -> Result<(), OAuthError> {
-    let too_long = |value: &str, max: usize| value.len() > max;
+    // Control characters are not valid identifiers. Postgres `text` cannot
+    // store NUL, and one such claim would fail the whole batched audit insert
+    // for every tenant in the batch.
+    let valid =
+        |value: &str, max: usize| value.len() <= max && !value.chars().any(char::is_control);
+    let clean = |value: &str, max: usize| !value.is_empty() && valid(value, max);
     let roles = claims.roles();
     let scopes = claims.scopes();
 
-    if claims.sub.is_empty()
-        || too_long(&claims.sub, MAX_SUBJECT_LEN)
+    if !clean(&claims.sub, MAX_SUBJECT_LEN)
         || claims
             .email
             .as_deref()
-            .is_some_and(|email| too_long(email, MAX_EMAIL_LEN))
+            .is_some_and(|value| !valid(value, MAX_EMAIL_LEN))
         || claims
             .azp
             .as_deref()
-            .is_some_and(|client| too_long(client, MAX_CLIENT_LEN))
+            .is_some_and(|value| !valid(value, MAX_CLIENT_LEN))
         || claims
             .client_id
             .as_deref()
-            .is_some_and(|client| too_long(client, MAX_CLIENT_LEN))
+            .is_some_and(|value| !valid(value, MAX_CLIENT_LEN))
         || claims
             .jti
             .as_deref()
-            .is_some_and(|id| too_long(id, MAX_TOKEN_ID_LEN))
+            .is_some_and(|value| !valid(value, MAX_TOKEN_ID_LEN))
         || claims
             .tenant
             .as_deref()
-            .is_some_and(|tenant| too_long(tenant.trim(), MAX_TENANT_LEN))
-        || claims
-            .tenant
-            .as_deref()
-            .is_some_and(|tenant| tenant.chars().any(char::is_control))
+            .is_some_and(|value| !valid(value.trim(), MAX_TENANT_LEN))
     {
         return Err(OAuthError::Invalid);
     }
@@ -976,6 +976,25 @@ IBtZQ7lereVwJCPn4Be5FQ==
             .expect("valid token");
 
         assert_eq!(identity.tenant_id, "acme");
+    }
+
+    #[tokio::test]
+    async fn a_control_character_in_an_identifying_claim_is_rejected() {
+        let server = issuer(200).await;
+        let oauth = oauth(&server).await;
+
+        for claim in ["sub", "azp", "client_id", "jti"] {
+            let mut claims = valid_claims();
+            claims[claim] = json!("bad\u{0}value");
+
+            assert!(
+                oauth
+                    .authenticate(&token(claims))
+                    .await
+                    .is_err(),
+                "`{claim}` must not carry a NUL"
+            );
+        }
     }
 
     #[tokio::test]

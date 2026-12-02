@@ -478,10 +478,10 @@ pub struct LimitsConfig {
     pub backend: RateLimitBackend,
 }
 
-/// The largest batch the data-audit insert accepts. Each event binds 14
+/// The largest batch the data-audit insert accepts. Each event binds 18
 /// parameters and PostgreSQL's wire protocol caps a statement at 65,535, so
-/// keep the product comfortably below `65_535 / 14`.
-pub const MAX_DATA_AUDIT_BATCH_SIZE: usize = 4_000;
+/// keep the product below `65_535 / 18` (3,640).
+pub const MAX_DATA_AUDIT_BATCH_SIZE: usize = 3_600;
 
 /// OAuth 2.1 resource-server settings. The gateway validates tokens; it never
 /// issues them. All fields are required when `OAUTH_ISSUER` is set.

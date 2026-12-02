@@ -30,6 +30,7 @@ pub(crate) const MCP_SCHEMA_SKIPPED_TOTAL: &str = "gateway_mcp_schema_skipped_to
 pub(crate) const MCP_TOOL_CALLS_TOTAL: &str = "gateway_mcp_tool_calls_total";
 
 pub(crate) const LEDGER_CHAIN_BREAKS_TOTAL: &str = "gateway_ledger_chain_breaks_total";
+pub(crate) const LEDGER_WRITE_FAILURES_TOTAL: &str = "gateway_ledger_write_failures_total";
 pub(crate) const RUN_UNITS_TOTAL: &str = "gateway_run_units_total";
 pub(crate) const RUN_CALLS_TOTAL: &str = "gateway_run_calls_total";
 pub(crate) const SEQUENCE_DENIALS_TOTAL: &str = "gateway_sequence_denials_total";
@@ -46,6 +47,7 @@ pub(crate) const ADMIN_AUDIT_WRITE_FAILURES_TOTAL: &str =
 pub(crate) const AUDIT_OUTBOX_PENDING: &str = "gateway_audit_outbox_pending";
 pub(crate) const AUDIT_OUTBOX_DEAD_LETTERED_TOTAL: &str =
     "gateway_audit_outbox_dead_lettered_total";
+pub(crate) const AUDIT_OUTBOX_DEAD_LETTERED: &str = "gateway_audit_outbox_dead_lettered";
 
 /// Every name above. The alert-rule test walks this; it is not used at runtime.
 #[cfg(test)]
@@ -70,6 +72,7 @@ pub(crate) const ALL: &[&str] = &[
     MCP_SCHEMA_SKIPPED_TOTAL,
     MCP_TOOL_CALLS_TOTAL,
     LEDGER_CHAIN_BREAKS_TOTAL,
+    LEDGER_WRITE_FAILURES_TOTAL,
     RUN_UNITS_TOTAL,
     RUN_CALLS_TOTAL,
     SEQUENCE_DENIALS_TOTAL,
@@ -81,6 +84,7 @@ pub(crate) const ALL: &[&str] = &[
     ADMIN_AUDIT_WRITE_FAILURES_TOTAL,
     AUDIT_OUTBOX_PENDING,
     AUDIT_OUTBOX_DEAD_LETTERED_TOTAL,
+    AUDIT_OUTBOX_DEAD_LETTERED,
 ];
 
 #[cfg(test)]

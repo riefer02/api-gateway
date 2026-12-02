@@ -159,13 +159,22 @@ groups:
           description: "Credential mutations are committed but their chained audit rows are lagging. Check Postgres and the outbox drain errors."
 
       - alert: AdminAuditOutboxDeadLettered
-        expr: increase(gateway_audit_outbox_dead_lettered_total[10m]) > 0
+        expr: gateway_audit_outbox_dead_lettered > 0
         for: 1m
         labels:
           severity: critical
         annotations:
           summary: "An audit outbox row could not be chained"
           description: "Inspect audit_outbox where attempts >= 5 and last_error is set. The credential mutation is committed; the event is not in the chain."
+
+      - alert: LedgerWriteFailures
+        expr: increase(gateway_ledger_write_failures_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The run ledger cannot record calls"
+          description: "Fail-closed sequence routes are denying tool calls because the ledger write failed. The denial is a JSON-RPC 200, so check this counter, not the HTTP error rate."
 
       - alert: DataAuditDropped
         expr: increase(gateway_data_audit_dropped_total[10m]) > 0
