@@ -45,9 +45,10 @@ runtime. The contract between them is language-neutral: see
 The runtime is the independent `api-runtime` workspace under `runtime/`. It has its
 own `Cargo.lock`, its own database, and its own migrations under
 `runtime/migrations`; the gateway's `migrations/` never contains runtime tables, and
-the gateway gate never builds the runtime. Its seams are `job` (the one transition
-table), `store` (`JobStore`, with Postgres and in-memory implementations), `auth`
-(`TokenValidator`), `engine` (`Connector`), `worker`, `api`, and `evidence`. See
+the gateway gate never builds the runtime. Its seams are `domain` (the pure job model and the one transition table),
+`contract` (wire DTOs and evidence, with schema conformance tests), `store`
+(`JobStore`, with Postgres and in-memory implementations), `auth` (`TokenValidator`),
+`engine` (`Connector`), `worker`, `api`, and `evidence`. See
 [ADR 0010](adr/0010-runtime-substrate.md) and
 [ADR 0011](adr/0011-independent-cargo-workspaces.md).
 

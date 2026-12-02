@@ -1,0 +1,75 @@
+# api-runtime
+
+The durable agent runtime. It is a separate service from `api-gateway`: its own
+Cargo workspace, its own `Cargo.lock`, its own database, its own gate. There is
+no shared Rust code; the contract is [`schemas/`](../schemas).
+
+- Boundary: [`docs/adr/0008-agent-runtime-boundary.md`](../docs/adr/0008-agent-runtime-boundary.md)
+- Substrate: [`docs/adr/0010-runtime-substrate.md`](../docs/adr/0010-runtime-substrate.md)
+- Workspaces: [`docs/adr/0011-independent-cargo-workspaces.md`](../docs/adr/0011-independent-cargo-workspaces.md)
+- Job API: [`schemas/job-api.v1.yaml`](../schemas/job-api.v1.yaml)
+
+## Module map
+
+```text
+src/
+├── domain/     # pure: Job, JobState, the one transition table, NewJob
+├── contract/   # wire DTOs, evidence envelope, schema conformance tests
+├── store/      # JobStore port + Postgres and in-memory adapters
+├── auth.rs     # TokenValidator port + DenyAll/StaticValidator
+├── engine.rs   # Connector port + Unconfigured/Echo adapters
+├── evidence.rs # EvidenceSink port + tracing adapter
+├── worker.rs   # claim, execute, transition, emit
+├── api.rs      # HTTP adapter; uses contract, not domain rows
+├── config.rs   # every setting, validated and tested
+└── main.rs     # composition only
+```
+
+`domain` does no I/O and does not know about HTTP or SQL. `contract` is the
+runtime's projection of `schemas/`; a test checks the evidence envelope's
+required fields against the checked-in JSON Schema. Adapters depend inward.
+
+## Run locally
+
+```bash
+just db-up            # gateway Postgres from compose.yml
+just db-up-runtime    # creates the separate api_runtime database
+export DATABASE_URL=postgres://api_gateway:...@127.0.0.1:5432/api_runtime
+export RUNTIME_AUDIENCE=runtime
+cd runtime && cargo run
+```
+
+Migrations under `runtime/migrations` apply on boot. The gateway never reads
+this database.
+
+## Configuration
+
+| Variable | Default | Notes |
+|---|---|---|
+| `DATABASE_URL` | required | The runtime database; must be `postgres://` or `postgresql://` |
+| `RUNTIME_BIND` | `127.0.0.1:8081` | HTTP listener |
+| `RUNTIME_AUDIENCE` | required | Reserved for the JWKS validator |
+| `RUNTIME_WORKER_ID` | `runtime-<pid>` | Lease owner shown in the database |
+| `RUNTIME_WORKER_IDLE_MS` | `1000` | Idle sleep between queue sweeps |
+| `RUNTIME_JOB_TIMEOUT_MS` | `300000` | Per-job execution timeout; must be below the lease |
+| `RUNTIME_JOB_LEASE_MS` | `600000` | Claim lease; expired leases return to the queue |
+| `APP_ENV` | `development` | Evidence `environment` |
+
+## Test
+
+```bash
+just check-runtime     # fmt, clippy, tests, dependency policy
+just test-db-runtime   # the same tests with RUNTIME_DATABASE_URL required
+```
+
+The Postgres store tests are skipped by the fast gate; `test-db-runtime` proves
+the database path against a separate `api_runtime` database.
+
+## Deliberately stubbed
+
+- `auth::DenyAll` rejects every token until JWKS validation is configured. The
+  service returns `503`, not a fabricated identity.
+- `engine::UnconfiguredConnector` fails every job rather than pretending to
+  execute one. The first real connector is the next slice.
+- Approvals and the egress proxy are not wired yet. Write tools do not ship
+  without a payload-bound approval.
