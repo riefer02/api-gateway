@@ -387,6 +387,12 @@ fn connector_settings_are_validated() {
     pairs.push(("RUNTIME_CONNECTOR_BASE_URL", "https://api.example.com"));
     pairs.push(("RUNTIME_CONNECTOR_TOKEN", "read-only-token"));
     pairs.push(("RUNTIME_CONNECTOR_ALLOW_STATIC_TOKEN", "true"));
+    assert_eq!(
+        Config::from_source(source(&pairs)).unwrap_err(),
+        ConfigError::Invalid("RUNTIME_CONNECTOR_TENANT / RUNTIME_CONNECTOR_CUSTOMER")
+    );
+    pairs.push(("RUNTIME_CONNECTOR_TENANT", "tenant-a"));
+    pairs.push(("RUNTIME_CONNECTOR_CUSTOMER", "customer-a"));
     assert!(Config::from_source(source(&pairs)).is_ok());
 }
 
@@ -450,4 +456,24 @@ fn the_database_url_never_appears_in_debug_output() {
     let rendered = format!("{config:?}");
     assert!(rendered.contains("<redacted>"));
     assert!(!rendered.contains("user:pass"));
+}
+
+#[test]
+fn queue_capacity_must_be_positive() {
+    let mut pairs = base();
+    pairs.push(("RUNTIME_TENANT_JOB_LIMIT", "0"));
+    assert_eq!(
+        Config::from_source(source(&pairs)).unwrap_err(),
+        ConfigError::Invalid("RUNTIME_TENANT_JOB_LIMIT")
+    );
+}
+
+#[test]
+fn jwks_maximum_age_cannot_precede_the_refresh_age() {
+    let mut pairs = base();
+    pairs.push(("RUNTIME_JWKS_MAX_AGE_SECS", "299"));
+    assert_eq!(
+        Config::from_source(source(&pairs)).unwrap_err(),
+        ConfigError::Invalid("RUNTIME_JWKS_MAX_AGE_SECS")
+    );
 }

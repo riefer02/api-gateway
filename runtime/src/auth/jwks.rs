@@ -46,7 +46,7 @@ pub trait JwksProvider: Send + Sync {
     /// an unknown `kid` before rejecting the token.
     async fn keys(&self, refresh: bool) -> Result<JwkSet, AuthError>;
 
-    /// Whether a key set has ever loaded. Readiness uses this so a replica that
+    /// Whether a usable key set is cached. Readiness uses this so a replica that
     /// cannot validate any token stays out of rotation.
     fn has_keys(&self) -> bool;
 }
@@ -55,6 +55,7 @@ pub struct HttpJwks {
     url: String,
     client: reqwest::Client,
     ttl: Duration,
+    max_age: Duration,
     cache: Arc<Mutex<Cache>>,
     refreshing: Arc<AtomicBool>,
 }
@@ -68,7 +69,16 @@ struct Cache {
 
 impl HttpJwks {
     pub fn new(url: String, ttl: Duration) -> Result<Self, reqwest::Error> {
+        Self::with_max_age(url, ttl, ttl.max(Duration::from_secs(3600)))
+    }
+
+    pub fn with_max_age(
+        url: String,
+        ttl: Duration,
+        max_age: Duration,
+    ) -> Result<Self, reqwest::Error> {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()?;
 
@@ -76,18 +86,20 @@ impl HttpJwks {
             url,
             client,
             ttl,
+            max_age,
             cache: Arc::new(Mutex::new(Cache::default())),
             refreshing: Arc::new(AtomicBool::new(false)),
         })
     }
 
-    async fn cached(&self, max_age: Option<Duration>) -> Option<JwkSet> {
+    async fn cached(&self, max_age: Duration) -> Option<JwkSet> {
         let cache = self.cache.lock().await;
 
-        cache.set.clone().filter(|_| {
-            cache
-                .fetched
-                .is_some_and(|fetched| max_age.is_none_or(|max| fetched.elapsed() < max))
+        cache.set.clone().filter(|set| {
+            !set.keys.is_empty()
+                && cache
+                    .fetched
+                    .is_some_and(|fetched| fetched.elapsed() < max_age)
         })
     }
 
@@ -145,9 +157,17 @@ impl HttpJwks {
 }
 
 impl HttpJwks {
+    pub async fn refresh_if_stale(&self) {
+        if self.keys(false).await.is_err() {
+            tracing::warn!("JWKS is unavailable; will retry");
+        }
+        self.has_keys();
+    }
+
     /// Loads the key set until the issuer answers. Readiness requires a loaded
     /// set, so a replica cannot rely on inbound traffic to warm it.
-    pub async fn warm_until_loaded(self: Arc<Self>, retry: Duration) {
+    #[cfg(test)]
+    async fn warm_until_loaded(self: Arc<Self>, retry: Duration) {
         loop {
             match self.keys(false).await {
                 Ok(_) => {
@@ -188,36 +208,46 @@ impl JwksProvider for HttpJwks {
     fn has_keys(&self) -> bool {
         self.cache
             .try_lock()
-            .map(|cache| cache.set.is_some())
-            .unwrap_or(true)
+            .map(|cache| {
+                if let Some(fetched) = cache.fetched {
+                    metrics::gauge!(crate::metric_names::JWKS_AGE_SECONDS)
+                        .set(fetched.elapsed().as_secs_f64());
+                }
+                cache
+                    .set
+                    .as_ref()
+                    .is_some_and(|set| !set.keys.is_empty())
+                    && cache
+                        .fetched
+                        .is_some_and(|at| at.elapsed() < self.max_age)
+            })
+            .unwrap_or(false)
     }
 
     async fn keys(&self, refresh: bool) -> Result<JwkSet, AuthError> {
         if !refresh {
-            if let Some(set) = self.cached(Some(self.ttl)).await {
+            if let Some(set) = self.cached(self.ttl).await {
                 return Ok(set);
             }
 
-            // A stale set is still usable. Serving it and refreshing behind the
-            // request keeps a slow issuer from becoming a runtime outage; token
-            // expiry bounds how long a revoked key can be used.
-            if let Some(set) = self.cached(None).await {
+            // Serve stale keys during a brief outage while refreshing asynchronously.
+            if let Some(set) = self.cached(self.max_age).await {
                 self.refresh_in_background().await;
                 return Ok(set);
             }
-        } else {
-            // A forced refresh is triggered by an unverified `kid`, so an
-            // anonymous caller can reach it. Allow one fetch per cooldown
-            // window; inside it, answer from the cached set (an unknown key
-            // still fails validation).
+        }
+
+        {
+            // Unknown keys and an expired cache both share the fetch cooldown.
             let mut cache = self.cache.lock().await;
             if cache
                 .last_attempt
                 .is_some_and(|at| at.elapsed() < REFRESH_COOLDOWN)
             {
-                return cache
-                    .set
-                    .clone()
+                drop(cache);
+                return self
+                    .cached(self.max_age)
+                    .await
                     .ok_or(AuthError::Unavailable);
             }
             cache.last_attempt = Some(Instant::now());
@@ -231,7 +261,7 @@ impl JwksProvider for HttpJwks {
             Err(error) => {
                 // An unknown `kid` forces a refresh; if the issuer is down, the
                 // validator still rejects the token because the key is absent.
-                if let Some(set) = self.cached(None).await {
+                if let Some(set) = self.cached(self.max_age).await {
                     tracing::warn!("JWKS refresh failed; serving the cached key set");
                     Ok(set)
                 } else {
@@ -704,6 +734,29 @@ mod tests {
         });
 
         (format!("http://{address}/jwks"), server)
+    }
+
+    #[tokio::test]
+    async fn too_old_keys_fail_even_during_a_refresh_cooldown() {
+        let provider = HttpJwks::with_max_age(
+            "http://127.0.0.1:1/jwks".to_owned(),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .expect("provider");
+        {
+            let mut cache = provider.cache.lock().await;
+            cache.set = Some(jwks());
+            cache.fetched = Some(Instant::now() - Duration::from_secs(11));
+            cache.last_attempt = Some(Instant::now());
+        }
+        assert!(!provider.has_keys());
+        for force in [false, true] {
+            assert!(matches!(
+                provider.keys(force).await,
+                Err(AuthError::Unavailable)
+            ));
+        }
     }
 
     #[tokio::test]

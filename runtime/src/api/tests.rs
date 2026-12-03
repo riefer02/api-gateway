@@ -66,6 +66,10 @@ fn test_tokens() -> Arc<dyn TokenValidator> {
     Arc::new(StaticValidator::new([
         ("alpha".to_owned(), claims("acme", "user-1")),
         ("beta".to_owned(), claims("other", "user-2")),
+        (
+            "delta-other".to_owned(),
+            claims_with_customer("acme", "user-4", "customer-2"),
+        ),
         ("gamma".to_owned(), claims("acme", "user-3")),
         (
             "delta".to_owned(),
@@ -116,6 +120,7 @@ fn state_with_policy(
     let state = AppState {
         store: Arc::new(InMemoryJobStore::new()),
         approvals: Arc::new(crate::store::InMemoryApprovalStore::new()),
+        approval_feed: None,
         admission: None,
         policy,
         tokens,
@@ -1082,4 +1087,31 @@ async fn cancelling_a_queued_job_returns_the_terminal_state() {
         .expect("body");
     let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
     assert_eq!(body["state"], "cancelled");
+}
+
+#[tokio::test]
+async fn job_replay_and_owner_access_require_the_effective_customer() {
+    let app = app();
+    let first = app
+        .clone()
+        .oneshot(post_with("delta", Some("k1"), IDEMPOTENT_BODY))
+        .await
+        .expect("create");
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let body = to_bytes(first.into_body(), 16_384)
+        .await
+        .expect("body");
+    let job: serde_json::Value = serde_json::from_slice(&body).expect("job");
+    let id = job["id"].as_str().expect("id");
+    let conflict = app
+        .clone()
+        .oneshot(post_with("delta-other", Some("k1"), IDEMPOTENT_BODY))
+        .await
+        .expect("replay");
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let read = app
+        .oneshot(get_job("delta-other", id))
+        .await
+        .expect("read");
+    assert_eq!(read.status(), StatusCode::NOT_FOUND);
 }

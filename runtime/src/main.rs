@@ -58,9 +58,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     store::postgres::PgJobStore::migrate(&pool).await?;
 
-    let jobs_concrete = Arc::new(store::postgres::PgJobStore::new(pool.clone()));
+    let jobs_concrete = Arc::new(store::postgres::PgJobStore::with_tenant_job_limit(
+        pool.clone(),
+        config.tenant_job_limit,
+    ));
     let jobs: Arc<dyn store::JobStore> = jobs_concrete;
-    let approvals_concrete = Arc::new(store::PgApprovalStore::new(pool));
+    let approval_feed = Arc::new(store::approval_feed::PgApprovalFeed::new(pool.clone()));
+    let approvals_concrete = Arc::new(store::PgApprovalStore::with_tenant_job_limit(
+        pool,
+        config.tenant_job_limit,
+    ));
     let approvals: Arc<dyn store::ApprovalStore> = approvals_concrete.clone();
     let policy = api::ApprovalPolicy::from_config(&config);
     // Always available: old approvals must remain decidable/revocable even if
@@ -72,16 +79,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let jwks = Arc::new(
-        auth::HttpJwks::new(config.jwks_url.clone(), config.jwks_ttl)
-            .map_err(|error| format!("could not build the JWKS client: {}", error.without_url()))?,
+        auth::HttpJwks::with_max_age(
+            config.jwks_url.clone(),
+            config.jwks_ttl,
+            config.jwks_max_age,
+        )
+        .map_err(|error| format!("could not build the JWKS client: {}", error.without_url()))?,
     );
 
     // Readiness requires a loaded key set, so the process must fetch it without
     // waiting for the traffic that readiness is holding back.
-    tokio::spawn(
-        jwks.clone()
-            .warm_until_loaded(std::time::Duration::from_secs(5)),
-    );
+    let jwks_refresh = Arc::clone(&jwks);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            jwks_refresh.refresh_if_stale().await;
+        }
+    });
     let tokens: Arc<dyn auth::TokenValidator> = Arc::new(auth::JwtValidator::new(
         auth::JwtConfig {
             issuer: config.issuer.clone(),
@@ -103,9 +119,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let connector: Arc<dyn engine::Connector> = match config.connector.clone() {
         Some(connector_config) => {
-            let provider: Arc<dyn credentials::CredentialProvider> = Arc::new(
-                credentials::StaticTokenProvider::new(connector_config.token.clone()),
-            );
+            let token = connector_config.token.clone();
+            let provider: Arc<dyn credentials::CredentialProvider> =
+                Arc::new(match config.connector_partition.clone() {
+                    Some((tenant, customer)) => {
+                        credentials::StaticTokenProvider::for_partition(token, tenant, customer)
+                    }
+                    None => credentials::StaticTokenProvider::new(token),
+                });
             Arc::new(
                 connector::ReadOnlyHttpConnector::new(connector_config, provider)
                     .map_err(|error| format!("could not build the connector: {error}"))?,
@@ -183,6 +204,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         store: jobs,
         approvals,
         admission,
+        approval_feed: Some(approval_feed),
         policy,
         tokens,
         evidence: Arc::clone(&evidence),

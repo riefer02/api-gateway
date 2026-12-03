@@ -152,7 +152,7 @@ pub trait ApprovalStore: Send + Sync {
         id: Uuid,
         action: &ActionIntent,
         attempt: u32,
-        succeeded: bool,
+        kind: ApprovalEventKind,
         error_code: Option<String>,
         now: OffsetDateTime,
     ) -> Result<ApprovalEvent, ApprovalStoreError>;
@@ -564,7 +564,7 @@ async fn outcome_event(
                 error_code, attempt, happened_at, event_hash
          FROM approval_events
          WHERE approval_id = $1 AND action_id = $2 AND attempt = $3
-           AND kind IN ('outcome_succeeded', 'outcome_failed')
+           AND kind IN ('outcome_succeeded', 'outcome_failed', 'outcome_unknown')
          LIMIT 1",
     )
     .bind(approval_id)
@@ -794,11 +794,19 @@ async fn insert_event(
 #[derive(Clone)]
 pub struct PgApprovalStore {
     pool: PgPool,
+    tenant_job_limit: u32,
 }
 
 impl PgApprovalStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self::with_tenant_job_limit(pool, crate::config::DEFAULT_TENANT_JOB_LIMIT)
+    }
+
+    pub fn with_tenant_job_limit(pool: PgPool, tenant_job_limit: u32) -> Self {
+        Self {
+            pool,
+            tenant_job_limit,
+        }
     }
 }
 
@@ -1441,10 +1449,13 @@ impl ApprovalStore for PgApprovalStore {
         id: Uuid,
         action: &ActionIntent,
         attempt: u32,
-        succeeded: bool,
+        kind: ApprovalEventKind,
         error_code: Option<String>,
         now: OffsetDateTime,
     ) -> Result<ApprovalEvent, ApprovalStoreError> {
+        if !kind.is_outcome() {
+            return Err(ApprovalError::Invalid("action result is not an outcome").into());
+        }
         let attempt =
             i32::try_from(attempt).map_err(|_| ApprovalError::Invalid("attempt is too large"))?;
         let mut transaction = self.pool.begin().await?;
@@ -1470,11 +1481,6 @@ impl ApprovalStore for PgApprovalStore {
             return Err(ApprovalError::Invalid("outcome without consumption").into());
         }
 
-        let kind = if succeeded {
-            ApprovalEventKind::OutcomeSucceeded
-        } else {
-            ApprovalEventKind::OutcomeFailed
-        };
         let event = ApprovalEvent::new(
             id,
             Some(action.id.clone()),
@@ -1507,8 +1513,13 @@ impl AdmissionStore for PgApprovalStore {
         }
 
         let mut transaction = self.pool.begin().await?;
-        let outcome =
-            PgJobStore::create_in(&mut transaction, &new, JobState::AwaitingApproval).await?;
+        let outcome = PgJobStore::create_in(
+            &mut transaction,
+            &new,
+            JobState::AwaitingApproval,
+            self.tenant_job_limit,
+        )
+        .await?;
         let job = outcome.job;
 
         // An idempotent replay already has its job and (if it was gated) its
@@ -2215,10 +2226,13 @@ impl ApprovalStore for InMemoryApprovalStore {
         id: Uuid,
         action: &ActionIntent,
         attempt: u32,
-        succeeded: bool,
+        kind: ApprovalEventKind,
         error_code: Option<String>,
         now: OffsetDateTime,
     ) -> Result<ApprovalEvent, ApprovalStoreError> {
+        if !kind.is_outcome() {
+            return Err(ApprovalError::Invalid("action result is not an outcome").into());
+        }
         let mut approvals = self.approvals.lock().await;
         let record = approvals
             .get_mut(&id)
@@ -2250,11 +2264,7 @@ impl ApprovalStore for InMemoryApprovalStore {
         let event = ApprovalEvent::new(
             id,
             Some(action.id.clone()),
-            if succeeded {
-                ApprovalEventKind::OutcomeSucceeded
-            } else {
-                ApprovalEventKind::OutcomeFailed
-            },
+            kind,
             None,
             None,
             error_code,

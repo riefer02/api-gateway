@@ -47,8 +47,8 @@ authentication separate from user→upstream authorization.
 4. **Step boundaries revalidate.** The provider checks expiry and revocation before a
    connector call. A write connector does not run on an expired or revoked grant.
 5. **Static service tokens are development-only.** The reference connector may use
-   `RUNTIME_CONNECTOR_TOKEN` in development or with an explicit production override.
-   A write connector must not use that path.
+   `RUNTIME_CONNECTOR_TOKEN` in development or with an explicit production override
+   and a fixed tenant/customer partition. A write connector must use delegated access.
 6. **Credential material is redacted.** `Debug`, evidence, metrics labels, and errors
    carry identifiers and status only. A connector error must strip request URLs and
    tokens before logging.
@@ -69,7 +69,8 @@ authentication separate from user→upstream authorization.
 - The reference connector asks the provider once per `run` and checks credential expiry
   before sending. It never stores a global token on the connector.
 - The static provider is development/reference only. The production guard in
-  `runtime/src/config.rs` refuses a static token unless explicitly acknowledged.
+  `runtime/src/config.rs` requires a fixed tenant/customer for the reference
+  connector and refuses a static token unless explicitly acknowledged.
 - Tests cover per-job provider calls, expired/revoked/unavailable credentials, and
   redaction.
 

@@ -12,7 +12,8 @@ use crate::domain::{ActionIntent, Job, Progress, RiskClass};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectorError {
-    /// A permanent connector or input failure. The job fails.
+    /// Invalid input or a definitive dispatch failure. Approved connectors
+    /// must use `Transient` when the downstream result is ambiguous.
     #[error("{0}")]
     Failed(String),
     /// A temporary upstream or transport failure. The worker requeues with
@@ -33,9 +34,8 @@ pub struct PlannedAction {
     pub risk_classes: Vec<RiskClass>,
 }
 
-/// A connector either finishes the job or parks it for approval. On resume the
-/// connector receives the approved actions; returning `NeedsApproval` again is
-/// a contract violation and fails the job.
+/// A read or planning step completes, checkpoints, or parks for approval.
+/// Approved dispatch completes one immutable action at a time.
 #[derive(Debug)]
 pub enum ConnectorOutcome {
     Completed(String),
@@ -50,14 +50,28 @@ pub enum ConnectorOutcome {
 
 #[async_trait]
 pub trait Connector: Send + Sync {
-    /// Executes the job's steps. `approved` is empty on the first run and holds
-    /// the consumed actions after an approval. The connector owns record-level
-    /// authorization; it never filters rows on the runtime's behalf.
-    async fn run(
+    /// Read or plan without approval. Side effects belong in `run_approved`.
+    async fn run(&self, job: &Job) -> Result<ConnectorOutcome, ConnectorError>;
+
+    /// Dispatch one exact approved action. `action.id` is the stable
+    /// downstream idempotency key across workers and attempts. Implementations
+    /// must authorize the action at the downstream boundary and return
+    /// `Completed` only after receiving confirmation for this action.
+    async fn run_approved(
         &self,
-        job: &Job,
-        approved: &[ActionIntent],
-    ) -> Result<ConnectorOutcome, ConnectorError>;
+        _job: &Job,
+        _action: &ActionIntent,
+    ) -> Result<ConnectorOutcome, ConnectorError> {
+        Err(ConnectorError::Failed(
+            "connector cannot dispatch approved actions".to_owned(),
+        ))
+    }
+
+    /// Opt in only when repeating an unconfirmed action is safe, including
+    /// retries after a lost connection or process crash.
+    fn approved_replay_safe(&self) -> bool {
+        false
+    }
 }
 
 /// Fails every job until a real connector is configured. A silent stub that
@@ -66,11 +80,7 @@ pub struct UnconfiguredConnector;
 
 #[async_trait]
 impl Connector for UnconfiguredConnector {
-    async fn run(
-        &self,
-        _job: &Job,
-        _approved: &[ActionIntent],
-    ) -> Result<ConnectorOutcome, ConnectorError> {
+    async fn run(&self, _job: &Job) -> Result<ConnectorOutcome, ConnectorError> {
         Err(ConnectorError::Failed(
             "no connector is configured for this runtime".to_owned(),
         ))
@@ -82,15 +92,19 @@ pub struct EchoConnector;
 
 #[async_trait]
 impl Connector for EchoConnector {
-    async fn run(
-        &self,
-        job: &Job,
-        _approved: &[ActionIntent],
-    ) -> Result<ConnectorOutcome, ConnectorError> {
+    async fn run(&self, job: &Job) -> Result<ConnectorOutcome, ConnectorError> {
         Ok(ConnectorOutcome::Completed(format!(
             "{}:{}",
             job.job_type, job.id
         )))
+    }
+
+    async fn run_approved(
+        &self,
+        job: &Job,
+        _action: &ActionIntent,
+    ) -> Result<ConnectorOutcome, ConnectorError> {
+        self.run(job).await
     }
 }
 
@@ -106,9 +120,24 @@ impl Engine {
     pub async fn execute(
         &self,
         job: &Job,
-        approved: &[ActionIntent],
+        action: Option<&ActionIntent>,
     ) -> Result<ConnectorOutcome, ConnectorError> {
-        self.connector.run(job, approved).await
+        match action {
+            Some(action) => {
+                // Also freeze the arguments for adapters using the job-shaped
+                // context to resolve their downstream request.
+                let mut approved_job = job.clone();
+                approved_job.input = action.arguments.clone();
+                self.connector
+                    .run_approved(&approved_job, action)
+                    .await
+            }
+            None => self.connector.run(job).await,
+        }
+    }
+
+    pub fn approved_replay_safe(&self) -> bool {
+        self.connector.approved_replay_safe()
     }
 }
 
@@ -148,7 +177,7 @@ mod tests {
     async fn the_echo_connector_returns_a_stable_outcome() {
         let engine = Engine::new(Arc::new(EchoConnector));
         match engine
-            .execute(&job(), &[])
+            .execute(&job(), None)
             .await
             .expect("outcome")
         {
@@ -169,7 +198,7 @@ mod tests {
         let engine = Engine::new(Arc::new(UnconfiguredConnector));
         assert!(
             engine
-                .execute(&job(), &[])
+                .execute(&job(), None)
                 .await
                 .is_err()
         );

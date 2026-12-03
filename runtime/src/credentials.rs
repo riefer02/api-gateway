@@ -77,11 +77,22 @@ pub trait CredentialProvider: Send + Sync {
 #[derive(Clone)]
 pub struct StaticTokenProvider {
     token: Option<SecretString>,
+    partition: Option<(String, String)>,
 }
 
 impl StaticTokenProvider {
     pub fn new(token: Option<SecretString>) -> Self {
-        Self { token }
+        Self {
+            token,
+            partition: None,
+        }
+    }
+
+    pub fn for_partition(token: Option<SecretString>, tenant: String, customer: String) -> Self {
+        Self {
+            token,
+            partition: Some((tenant, customer)),
+        }
     }
 }
 
@@ -89,9 +100,20 @@ impl StaticTokenProvider {
 impl CredentialProvider for StaticTokenProvider {
     async fn credential_for(
         &self,
-        _job: &Job,
+        job: &Job,
         _now: OffsetDateTime,
     ) -> Result<Option<ConnectorCredential>, CredentialError> {
+        if self
+            .partition
+            .as_ref()
+            .is_some_and(|(tenant, customer)| {
+                job.tenant_id != *tenant || job.customer_id.as_deref() != Some(customer.as_str())
+            })
+        {
+            return Err(CredentialError::Invalid(
+                "job is outside the connector data partition",
+            ));
+        }
         Ok(self
             .token
             .as_ref()
@@ -151,6 +173,38 @@ mod tests {
         );
         assert!(
             !ConnectorCredential::new("token", Some(now + Duration::seconds(1))).is_expired(now)
+        );
+    }
+
+    #[tokio::test]
+    async fn partitioned_credentials_require_the_job_tenant_and_customer() {
+        let provider = StaticTokenProvider::for_partition(
+            Some(SecretString::new("read-only")),
+            "acme".to_owned(),
+            "customer-a".to_owned(),
+        );
+        let mut job = job();
+        let now = OffsetDateTime::now_utc();
+        assert!(
+            provider
+                .credential_for(&job, now)
+                .await
+                .is_err()
+        );
+        job.customer_id = Some("customer-a".to_owned());
+        assert!(
+            provider
+                .credential_for(&job, now)
+                .await
+                .expect("credential")
+                .is_some()
+        );
+        job.tenant_id = "other".to_owned();
+        assert!(
+            provider
+                .credential_for(&job, now)
+                .await
+                .is_err()
         );
     }
 

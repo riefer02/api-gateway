@@ -230,7 +230,7 @@ async fn an_outcome_is_recorded_once_per_consumed_attempt() {
                 created.request.id,
                 &action,
                 1,
-                true,
+                ApprovalEventKind::OutcomeSucceeded,
                 None,
                 OffsetDateTime::now_utc(),
             )
@@ -268,7 +268,7 @@ async fn an_outcome_is_recorded_once_per_consumed_attempt() {
             created.request.id,
             &action,
             1,
-            true,
+            ApprovalEventKind::OutcomeSucceeded,
             None,
             OffsetDateTime::now_utc(),
         )
@@ -280,7 +280,7 @@ async fn an_outcome_is_recorded_once_per_consumed_attempt() {
             created.request.id,
             &action,
             1,
-            false,
+            ApprovalEventKind::OutcomeFailed,
             Some("late".to_owned()),
             OffsetDateTime::now_utc(),
         )

@@ -72,6 +72,12 @@ paths:
                 $ref: "#/components/schemas/Error"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          description: The tenant has reached its active-job limit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /approvals/{approvalId}/items/{actionId}/decision:
@@ -159,7 +165,7 @@ paths:
     get:
       operationId: getJob
       summary: Read a job's status, progress, and outcome.
-      description: Jobs are visible to every caller in the same tenant.
+      description: Jobs are visible to tenant approvers and to the requester with the original customer grant.
       responses:
         "200":
           description: The current job.
@@ -181,6 +187,7 @@ paths:
       operationId: cancelJob
       summary: Request cancellation.
       description: |
+        The requester needs the original customer grant, and tenant approvers may cancel.
         Cancellation is idempotent: a terminal job is returned unchanged and
         does not emit a second event. It marks the job cancelled; a connector
         already running is not interrupted in v1, and its terminal write loses
@@ -220,6 +227,64 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/ApprovalRecord"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /approvals/events:
+    get:
+      operationId: exportApprovalEvents
+      summary: Export immutable approval lifecycle events.
+      description: |
+        Requires the tenant approver role. Save the last cursor after committing
+        a page to the destination and use it to resume. An empty page can be
+        retried with the same cursor. Events follow approval retention.
+      parameters:
+        - name: after
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        "200":
+          description: Approval lifecycle events in cursor order.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [cursor, event_id, approval_id, job_id, kind, occurred_at, detail]
+                  properties:
+                    cursor:
+                      type: string
+                    event_id:
+                      type: string
+                      description: Stable identifier for archive deduplication.
+                    approval_id:
+                      type: string
+                      format: uuid
+                    job_id:
+                      type: string
+                      format: uuid
+                    kind:
+                      type: string
+                    occurred_at:
+                      type: string
+                      format: date-time
+                    detail:
+                      type: object
+                      additionalProperties: true
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -759,7 +824,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [expired, revoked, outcome_succeeded, outcome_failed]
+          enum: [expired, revoked, outcome_succeeded, outcome_failed, outcome_unknown]
         actor:
           oneOf:
             - $ref: "#/components/schemas/Actor"

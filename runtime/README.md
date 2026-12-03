@@ -62,7 +62,8 @@ this database.
 | `RUNTIME_ISSUER` | required | Expected `iss` |
 | `RUNTIME_JWKS_URL` | required | `https://` or `http://` JWKS endpoint |
 | `RUNTIME_CLOCK_SKEW_SECS` | `30` | Validation leeway; maximum 300 |
-| `RUNTIME_JWKS_TTL_SECS` | `300` | Cached key lifetime; unknown `kid` forces one refresh |
+| `RUNTIME_JWKS_TTL_SECS` | `300` | Key age at which background refresh begins |
+| `RUNTIME_JWKS_MAX_AGE_SECS` | `3600` | Maximum usable age of cached signing keys |
 | `RUNTIME_TENANT_CLAIM` | `tenant` | Claim mapped to the job tenant |
 | `RUNTIME_CUSTOMER_CLAIM` | `customer_id` | Claim mapped to the data partition |
 | `RUNTIME_PARENT_REQUEST_CLAIM` | `parent_request_id` | Claim mapped to the gateway request |
@@ -78,12 +79,14 @@ this database.
 | `RUNTIME_CONNECTOR_BASE_URL` | unset | Reference connector origin; unset means `UnconfiguredConnector` |
 | `RUNTIME_CONNECTOR_COLLECTION_PATH` | `/records` | Allow-listed collection path appended to the origin |
 | `RUNTIME_CONNECTOR_TOKEN` | unset | Dedicated read-only bearer token; never an admin token. Production requires the explicit override below |
-| `RUNTIME_CONNECTOR_ALLOW_STATIC_TOKEN` | `false` | Acknowledge the reference connector's shared-token model in production |
+| `RUNTIME_CONNECTOR_ALLOW_STATIC_TOKEN` | `false` | Allow a static read credential on a partitioned production connector |
+| `RUNTIME_CONNECTOR_TENANT` and `RUNTIME_CONNECTOR_CUSTOMER` | unset | Fixed data partition. Required when a reference connector is configured in production |
 | `RUNTIME_CONNECTOR_MAX_RESPONSE_BYTES` | `1048576` | Hard response cap per page |
 | `RUNTIME_CONNECTOR_TIMEOUT_MS` | `30000` | Per-request timeout before the worker timeout |
 | `RUNTIME_WORKER_ID` | `runtime-<pid>` | Lease owner shown in the database |
 | `RUNTIME_WORKER_CONCURRENCY` | `4` | Jobs executed concurrently per process |
 | `RUNTIME_DB_MAX_CONNECTIONS` | `10` | Pool size; must exceed the worker concurrency |
+| `RUNTIME_TENANT_JOB_LIMIT` | `1000` | Maximum queued, delayed, running, and approval-waiting jobs combined per tenant, shared across replicas. Use the same value on all replicas. Replays still work at capacity. |
 | `RUNTIME_WORKER_IDLE_MS` | `1000` | Idle sleep between queue polls; jittered |
 | `RUNTIME_JOB_TIMEOUT_MS` | `300000` | Per-job execution timeout |
 | `RUNTIME_JOB_LEASE_MS` | `60000` | Claim lease; the worker renews it while executing, so it can be shorter than the timeout |
@@ -112,23 +115,29 @@ moves the job to queued/failed in one transaction.
 The API gates a configured job type, exposes the pending queue and per-job
 history to an approver role, and accepts allow/deny decisions. `RUNTIME_ACTION_SCOPES`
 binds required scopes to the action payload, so an approval cannot add authority the
-caller did not already hold. The worker consumes the exact approved action under its
-lease before running the connector, records an append-only outcome, and emits
-`approval_outcome`. `RUNTIME_APPROVAL_TYPES` turns the gate on;
+caller did not already hold at admission. The worker consumes and dispatches each
+approved action separately. It records a confirmed per-action result before moving on
+or finishing the job. A non-replay-safe action without confirmation produces
+`outcome_unknown` and stops the job for reconciliation. `RUNTIME_APPROVAL_TYPES` turns the gate on;
 `RUNTIME_APPROVER_ROLE` names the approver role; the mock IdP issues `approver` by
-default.
+default. The approver role grants access to approval records throughout its tenant.
+Job owners need the original effective customer grant to read, replay, or cancel.
 
 Expiry, revocation, and outcomes are append-only events. An approver can revoke a
 request; a waiting or queued job fails with `approval_revoked`. Revoking a request whose
-job is already running records the event but returns `409` and cannot stop the
-connector. An expiry sweep fails `awaiting_approval` jobs whose request expired; a
-consume that finds an approved request expired records `expired` and fails the job with
-`approval_expired`. `RUNTIME_APPROVAL_RETENTION_DAYS`
+job is already running records the event and returns `409`. A consumption committed
+before revocation may still dispatch. Later actions must pass the revocation check.
+The expiry sweep fails overdue `awaiting_approval` jobs. Consumption also fails an
+expired approval with `approval_expired`. `RUNTIME_APPROVAL_RETENTION_DAYS`
 keeps approval rows after the job would otherwise be pruned.
 
-`GET /approvals/export` returns approval history oldest first with a bounded page and an
-`after`/`after_id` cursor pair. It is an export path, not a retention substitute; send
-it to an append-only sink for a longer audit policy.
+`GET /approvals/export` pages snapshots of approval records by request creation time.
+For an incremental archive, use `GET /approvals/events` and save the last event's
+`cursor` after committing the page to the destination. Deduplicate by `event_id`.
+Later decisions, consumptions,
+and results get new cursors. Events follow approval retention. Keep the archive
+consumer within that window. The feed waits for older database transactions before
+advancing past newer commits.
 
 `GET /dashboard` on the operations listener serves a dependency-free console over the
 same JSON endpoints. It prompts for a bearer token and keeps it only in page memory; it
@@ -141,10 +150,11 @@ Per-item manifest decisions are available at
 release gate and an item denial blocks that action at consumption.
 
 A connector can return `NeedsApproval` with planned actions. The worker parks the
-running job, creates the request, and releases the lease; on resume the connector
-receives the consumed approved actions. Transient connector failures requeue the job
-with bounded exponential backoff and consume `RUNTIME_MAX_ATTEMPTS`; permanent input or
-4xx failures are terminal. The dashboard is available behind the gateway `/agent`
+running job, creates the request, and releases the lease. Each approved action is
+dispatched through `run_approved` with a stable action ID for downstream deduplication.
+Retries skip confirmed actions. Read-only steps and replay-safe actions retry transient
+failures with bounded backoff. Manifest actions finish individually. A replay-safe
+single action can checkpoint across connector calls. The dashboard is available behind the gateway `/agent`
 route when token exchange is configured (see `docs/chaos.md`). Approval rows still
 cascade after approval retention; export or archive them before production write
 tools (ADR 0012).
@@ -153,9 +163,10 @@ tools (ADR 0012).
 
 Connectors request credentials through `CredentialProvider` in
 `runtime/src/credentials.rs`. The reference connector uses `StaticTokenProvider` with
-the development read-only token. The provider is called per connector `run`, not held
-globally, and the connector checks expiry before sending. A production write connector
-must replace the static provider with the job-scoped exchange/refresh adapter in
+a read-only credential. With a fixed partition the provider refuses jobs whose tenant
+or customer differs from the configured values. Scope the upstream origin and credential
+to the same partition. A multi-customer deployment or production write connector needs
+the job-scoped exchange/refresh adapter in
 [ADR 0013](../docs/adr/0013-job-scoped-connector-credentials.md).
 
 ## Reference connector
@@ -246,6 +257,8 @@ connector. The provider survey behind that decision is in
   it. When `OTEL_EXPORTER_OTLP_ENDPOINT` is set, the runtime also exports a
   `runtime.job` span parented to the gateway's admission trace; evidence keeps
   the parent IDs so the join works without span export.
+- `runtime_oldest_queued_seconds` is the age of the oldest queued job, including delayed
+  retries. The per-tenant admission cap reserves capacity until a job becomes terminal.
 - Each worker is supervised: an unexpected exit restarts it. The heartbeat is
   touched every iteration; a long job is bounded by the job timeout, which is
   validated below the stale threshold.
@@ -253,7 +266,7 @@ connector. The provider survey behind that decision is in
   waits for in-flight jobs up to `RUNTIME_SHUTDOWN_DRAIN_MS`; leftover leases
   recover.
 - A stale JWKS is served through an IdP outage while one throttled background
-  refresh runs; readiness only requires that a key set has loaded once.
+  refresh runs. Once the configured maximum age is reached, validation fails closed and readiness fails until refresh succeeds.
 - `expired` is reserved for a queue-age policy; v1 does not emit it.
 
 ## Container
@@ -292,10 +305,7 @@ the database path against a separate `api_runtime` database.
   dashboard, retention, progress checkpoints, and the connector checkpoint are wired.
   The egress proxy is not. A real write connector still needs the deployment scope
   policy and audit review.
-- Cancellation is observed between claims, not by a running connector: a
-  `DELETE` on `running` marks the job cancelled and the worker's terminal write
-  loses the fence, but the connector runs to completion. A cooperative
-  cancellation token arrives with the first write connector.
-- The connector receives only the job record. A job-scoped delegated token and
-  refresh handle are not persisted yet; the first production write connector must
-  define that contract before it can call an internal system on the caller's behalf.
+- Cancellation marks the job cancelled and invalidates the claim. The worker observes
+  claim loss at renewal. An external system may still complete a request it accepted.
+- Job-scoped delegated tokens and refresh handles are unresolved until the production
+  IdP and connector are chosen.

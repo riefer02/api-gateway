@@ -19,11 +19,19 @@ pub(crate) const COLUMNS: &str = "id, tenant_id, job_type, state, customer_id, s
 #[derive(Clone)]
 pub struct PgJobStore {
     pool: PgPool,
+    tenant_job_limit: u32,
 }
 
 impl PgJobStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self::with_tenant_job_limit(pool, crate::config::DEFAULT_TENANT_JOB_LIMIT)
+    }
+
+    pub fn with_tenant_job_limit(pool: PgPool, tenant_job_limit: u32) -> Self {
+        Self {
+            pool,
+            tenant_job_limit,
+        }
     }
 
     /// Embeds `runtime/migrations` at build time and applies what is pending.
@@ -48,6 +56,7 @@ impl PgJobStore {
         transaction: &mut sqlx::Transaction<'_, Postgres>,
         new: &NewJob,
         state: JobState,
+        tenant_job_limit: u32,
     ) -> Result<CreateOutcome, StoreError> {
         let id = Uuid::new_v4();
         let actor = new
@@ -65,6 +74,33 @@ impl PgJobStore {
             .idempotency
             .as_ref()
             .map(|idempotency| idempotency.request_hash.to_vec());
+
+        // The cap includes running, delayed, and awaiting-approval jobs. All
+        // other transitions can only preserve or lower this count. Admission
+        // serializes per tenant across replicas, including the approval path.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 270391842))")
+            .bind(&new.tenant_id)
+            .execute(&mut **transaction)
+            .await?;
+        let at_capacity: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM jobs
+                WHERE tenant_id = $1 AND state IN ('queued', 'running', 'awaiting_approval')
+                OFFSET $2 LIMIT 1
+             ) AND NOT EXISTS (
+                SELECT 1 FROM jobs
+                WHERE tenant_id = $1 AND subject = $3 AND idempotency_key = $4
+             )",
+        )
+        .bind(&new.tenant_id)
+        .bind(i64::from(tenant_job_limit.saturating_sub(1)))
+        .bind(&new.subject)
+        .bind(idempotency_key)
+        .fetch_one(&mut **transaction)
+        .await?;
+        if at_capacity {
+            return Err(StoreError::TenantJobLimit);
+        }
 
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO jobs
@@ -123,9 +159,10 @@ impl PgJobStore {
         })?;
 
         let stored_hash: Option<Vec<u8>> = existing.try_get("request_hash")?;
-        if stored_hash.as_deref() == request_hash.as_deref() {
+        let job = row_to_job(&existing)?;
+        if stored_hash.as_deref() == request_hash.as_deref() && job.customer_id == new.customer_id {
             Ok(CreateOutcome {
-                job: row_to_job(&existing)?,
+                job,
                 created: false,
             })
         } else {
@@ -138,7 +175,13 @@ impl PgJobStore {
 impl JobStore for PgJobStore {
     async fn create(&self, new: NewJob) -> Result<Job, StoreError> {
         let mut transaction = self.pool.begin().await?;
-        let outcome = Self::create_in(&mut transaction, &new, JobState::Queued).await?;
+        let outcome = Self::create_in(
+            &mut transaction,
+            &new,
+            JobState::Queued,
+            self.tenant_job_limit,
+        )
+        .await?;
         transaction.commit().await?;
 
         Ok(outcome.job)
@@ -407,6 +450,16 @@ impl JobStore for PgJobStore {
         Ok(result.rows_affected())
     }
 
+    async fn oldest_queued_seconds(&self) -> Result<f64, StoreError> {
+        let seconds = sqlx::query_scalar(
+            "SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at)), 0)::double precision
+             FROM jobs WHERE state = 'queued'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(seconds)
+    }
+
     async fn ping(&self) -> Result<(), StoreError> {
         sqlx::query_scalar::<_, i32>("SELECT 1")
             .fetch_one(&self.pool)
@@ -619,6 +672,145 @@ mod tests {
             parent_trace_flags: None,
             idempotency: None,
         }
+    }
+
+    fn approval_spec() -> ApprovalSpec {
+        ApprovalSpec {
+            mode: ApprovalMode::Single,
+            risk_classes: vec![RiskClass::ArtifactWrite],
+            scopes: Vec::new(),
+            requested_by: Actor {
+                sub: "user-1".to_owned(),
+                iss: None,
+            },
+            policy_version: "test".to_owned(),
+            step_id: "job".to_owned(),
+            expires_at: OffsetDateTime::now_utc() + time::Duration::hours(1),
+        }
+    }
+
+    #[tokio::test]
+    async fn tenant_capacity_is_shared_by_concurrent_admission_paths() {
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let jobs = PgJobStore::with_tenant_job_limit(pool.clone(), 1);
+        let approvals = PgApprovalStore::with_tenant_job_limit(pool, 1);
+        let mut first = new_job("capacity");
+        first.idempotency = Some(Idempotency {
+            key: "first".to_owned(),
+            request_hash: [1; 32],
+        });
+        let (ordinary, gated) = tokio::join!(
+            jobs.create(first.clone()),
+            approvals.create_with_approval(new_job("capacity"), approval_spec()),
+        );
+        let admitted = match (ordinary, gated) {
+            (Ok(job), Err(crate::store::AdmissionError::Job(StoreError::TenantJobLimit))) => {
+                assert_eq!(
+                    jobs.create(first.clone())
+                        .await
+                        .expect("replay at capacity")
+                        .id,
+                    job.id
+                );
+                job
+            }
+            (Err(StoreError::TenantJobLimit), Ok((job, _))) => job,
+            _ => panic!("exactly one admission must win"),
+        };
+        assert!(matches!(
+            jobs.create(new_job("capacity")).await,
+            Err(StoreError::TenantJobLimit)
+        ));
+        jobs.create(new_job("independent"))
+            .await
+            .expect("independent tenant");
+        jobs.cancel("capacity", admitted.id)
+            .await
+            .expect("release capacity");
+        jobs.create(new_job("capacity"))
+            .await
+            .expect("released slot");
+    }
+
+    #[tokio::test]
+    async fn approval_feed_resumes_after_the_request_and_waits_for_older_transactions() {
+        use crate::store::approval_feed::{ApprovalFeed, PgApprovalFeed};
+
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let approvals = PgApprovalStore::new(pool.clone());
+        let feed = PgApprovalFeed::new(pool.clone());
+        let (job, approval) = approvals
+            .create_with_approval(new_job("feed"), approval_spec())
+            .await
+            .expect("admit");
+        let page = feed
+            .after("feed", (0, 0), 1)
+            .await
+            .expect("request page");
+        let requested = &page[0];
+        assert_eq!(requested.kind, "requested");
+        assert_eq!(requested.job_id, job.id);
+        assert!(
+            requested
+                .detail
+                .get("arguments")
+                .is_none()
+        );
+        let (xid, id) = requested
+            .cursor
+            .split_once(':')
+            .expect("cursor");
+        let cursor = (xid.parse().expect("xid"), id.parse().expect("id"));
+
+        let mut slow = pool
+            .begin()
+            .await
+            .expect("older transaction");
+        sqlx::query("SELECT pg_current_xact_id()")
+            .execute(&mut *slow)
+            .await
+            .expect("reserve xid");
+        approvals
+            .decide_and_resume(
+                "feed",
+                approval.request.id,
+                OffsetDateTime::now_utc(),
+                Actor {
+                    sub: "approver".to_owned(),
+                    iss: None,
+                },
+                Decision::Allow,
+                None,
+            )
+            .await
+            .expect("later decision");
+        assert!(
+            feed.after("feed", cursor, 1)
+                .await
+                .expect("safe page")
+                .is_empty()
+        );
+        slow.commit()
+            .await
+            .expect("release watermark");
+        let page = feed
+            .after("feed", cursor, 1)
+            .await
+            .expect("decision page");
+        assert_eq!(page[0].kind, "decided");
+        assert_eq!(page[0].detail["decision"], "allow");
+        assert!(
+            feed.after("other", (0, 0), 1)
+                .await
+                .expect("isolated page")
+                .is_empty()
+        );
     }
 
     #[tokio::test]

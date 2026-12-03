@@ -43,6 +43,7 @@ use crate::{
 pub struct AppState {
     pub store: Arc<dyn JobStore>,
     pub approvals: Arc<dyn ApprovalStore>,
+    pub approval_feed: Option<Arc<dyn crate::store::approval_feed::ApprovalFeed>>,
     pub admission: Option<Arc<dyn AdmissionStore>>,
     pub policy: ApprovalPolicy,
     pub tokens: Arc<dyn TokenValidator>,
@@ -165,6 +166,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/jobs/{id}/approvals", get(job_approvals))
         .route("/approvals", get(pending_approvals))
         .route("/approvals/export", get(export_approvals))
+        .route("/approvals/events", get(approval_events))
         .route("/approvals/{id}/decision", post(decide_approval))
         .route("/approvals/{id}/revoke", post(revoke_approval))
         .route(
@@ -454,6 +456,49 @@ async fn export_approvals(
 }
 
 #[derive(serde::Deserialize)]
+struct ApprovalFeedQuery {
+    after: Option<String>,
+    #[serde(default = "default_export_limit")]
+    limit: u32,
+}
+
+async fn approval_events(
+    State(state): State<AppState>,
+    Authenticated(claims): Authenticated,
+    query: Result<Query<ApprovalFeedQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Vec<crate::store::approval_feed::ApprovalFeedEvent>>, ApiError> {
+    require_approver(&state, &claims)?;
+    let Query(query) = query.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    let after = match query.after {
+        None => (0, 0),
+        Some(cursor) => {
+            let invalid = || ApiError::bad_request("invalid approval event cursor");
+            let (xid, id) = cursor
+                .split_once(':')
+                .ok_or_else(invalid)?;
+            let xid = xid
+                .parse::<u64>()
+                .map_err(|_| invalid())?;
+            let id = id
+                .parse::<i64>()
+                .map_err(|_| invalid())?;
+            if xid == 0 || id <= 0 {
+                return Err(invalid());
+            }
+            (xid, id)
+        }
+    };
+    let feed = state
+        .approval_feed
+        .as_ref()
+        .ok_or_else(ApiError::unavailable)?;
+    let events = feed
+        .after(&claims.tenant_id, after, query.limit)
+        .await?;
+    Ok(Json(events))
+}
+
+#[derive(serde::Deserialize)]
 struct DecisionRequest {
     decision: String,
     #[serde(default)]
@@ -668,7 +713,10 @@ fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
 /// A tenant is not an authorization boundary for job reads. The requester and
 /// approvers may see a job; everyone else gets the same 404 as a missing row.
 fn require_job_access(state: &AppState, claims: &Claims, job: &Job) -> Result<(), ApiError> {
-    if state.policy.is_approver(claims) || job.subject.as_deref() == Some(claims.subject.as_str()) {
+    if state.policy.is_approver(claims)
+        || (job.subject.as_deref() == Some(claims.subject.as_str())
+            && job.customer_id == claims.customer_id)
+    {
         Ok(())
     } else {
         Err(ApiError::not_found())
@@ -985,6 +1033,11 @@ impl From<StoreError> for ApiError {
             StoreError::IdempotencyConflict => {
                 Self::conflict("idempotency key was reused with a different request")
             }
+            StoreError::TenantJobLimit => Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "tenant_job_limit",
+                "tenant has too many active jobs",
+            ),
             StoreError::LeaseLost => Self::conflict("the job is owned by another worker"),
             StoreError::Store(_) | StoreError::Json(_) => {
                 metrics::counter!(metric_names::STORE_ERRORS_TOTAL).increment(1);

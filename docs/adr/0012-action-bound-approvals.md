@@ -167,10 +167,11 @@ not left to a UI.
 
 A retry with the same `action_id` and `payload_hash` can reuse the approval; a
 changed payload has a different action id and cannot. The consumption row is
-unique per `(action_id, attempt)`, so two attempts cannot both consume the same
-approval. If a worker crashes after consumption but before the action completes,
-the job is indeterminate and must not silently re-run a write; that is the
-connector's idempotency contract, not something the approval can solve.
+unique per `(action_id, attempt)`. The worker calls `run_approved` for one
+consumed action with its stable action ID as the downstream idempotency key.
+A confirmation commits before the worker advances or marks the job successful.
+If a worker loses confirmation, an action that has not opted into safe replay
+produces `outcome_unknown` and requires reconciliation.
 
 `create` is idempotent for an identical single-action retry: it returns the
 existing pending/allowed request instead of creating a second one. A denied or
@@ -270,9 +271,8 @@ The lifecycle is wired; the remaining slices are listed at the end:
   new request, never an edit.
 - **Landed:** the connector checkpoint. A connector returns `NeedsApproval` with
   planned actions; the worker parks the running job in one transaction, and on
-  resume receives the consumed approved actions. The consumption row is the
-  reservation; it intentionally has no `outcome` column, because the append-only
-  trigger would reject the later update.
+  resume dispatches the consumed approved actions one at a time. The consumption
+  row reserves an attempt and the receipt is a separate append-only event.
 - **Identity and grant enforcement:** `Claims` now carries `iss`, scopes, and
   roles, so an approval can record an approver issuer and the API can require an
   approver role. The runtime still does not check that an action stays inside the
@@ -280,7 +280,8 @@ The lifecycle is wired; the remaining slices are listed at the end:
   before the connector can write. "Approval gates, it never grants."
 - **Evidence:** `runtime.job.approval_requested`, `approval_granted`,
   `approval_denied`, `approval_consumed`, `approval_revoked`, `approval_expired`,
-  and `approval_outcome` are emitted.
+  and `approval_outcome` are emitted. Approval lifecycle changes also enter
+  the transactional, resumable `/approvals/events` feed.
 - **Retention:** approvals outlive the job by `RUNTIME_APPROVAL_RETENTION_DAYS`
   (default 90, `0` keeps them forever); export or archive them for a longer audit
   policy.

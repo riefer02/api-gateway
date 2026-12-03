@@ -5,6 +5,7 @@
 //! enforce the same transition table from `job.rs`.
 
 pub mod approval;
+pub mod approval_feed;
 pub mod memory;
 pub mod postgres;
 
@@ -28,6 +29,8 @@ pub enum StoreError {
     Conflict { from: JobState, to: JobState },
     #[error("idempotency key was reused with a different request")]
     IdempotencyConflict,
+    #[error("tenant job limit reached")]
+    TenantJobLimit,
     #[error("the job is owned by another worker")]
     LeaseLost,
     #[error("job store unavailable")]
@@ -124,6 +127,9 @@ pub trait JobStore: Send + Sync {
         retention: Duration,
         approval_retention: Option<Duration>,
     ) -> Result<u64, StoreError>;
+
+    /// Age of the oldest queued job, including backoff, in seconds.
+    async fn oldest_queued_seconds(&self) -> Result<f64, StoreError>;
 
     /// A cheap liveness check for `/ready`.
     async fn ping(&self) -> Result<(), StoreError>;

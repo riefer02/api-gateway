@@ -2,7 +2,7 @@
 //! replicas until the slice proves it needs per-process fan-out.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -13,7 +13,9 @@ use uuid::Uuid;
 
 use crate::{
     contract::JobEvidence,
-    domain::{ActionIntent, Actor, Decision, Job, JobError, JobState, Transition},
+    domain::{
+        ActionIntent, Actor, ApprovalEventKind, Decision, Job, JobError, JobState, Transition,
+    },
     engine::{ConnectorError, ConnectorOutcome, Engine, PlannedAction},
     evidence::EvidenceSink,
     metric_names,
@@ -128,61 +130,30 @@ pub async fn process_one(
         return Ok(true);
     }
 
-    let approval_use = match drive_with_renewal(
+    let mut pending = match drive_with_renewal(
         store,
         &job,
         &claim,
         config,
         &mut renewal,
-        consume_approval(approvals, evidence, config, &job, &claim),
+        approved_actions(approvals, &job),
     )
     .await?
     {
-        Ok(used) => used,
-        Err(ApprovalStoreError::LeaseLost) => {
-            tracing::debug!(job_id = %job.id, "claim was lost before approval consumption");
-            return Ok(true);
-        }
-        Err(error) if approval_error_is_transient(&error) => {
-            tracing::warn!(job_id = %job.id, "approval store unavailable; retrying the job");
-            retry_claimed(
-                store,
-                evidence,
-                config,
-                &job,
-                &claim,
-                "approval_store_unavailable",
-                "approval store unavailable",
-            )
-            .await?;
-            return Ok(true);
-        }
+        Ok(pending) => pending,
         Err(error) => {
-            tracing::warn!(%error, job_id = %job.id, "approval could not be consumed");
-            let code = if matches!(
-                error,
-                ApprovalStoreError::Approval(crate::domain::ApprovalError::Expired)
-            ) {
-                "approval_expired"
-            } else {
-                "approval_not_consumed"
-            };
-            finish(
-                store,
-                evidence,
-                config,
-                &job,
-                &claim,
-                Transition::failed(code, error.to_string()),
-            )
-            .await?;
+            handle_approval_error(store, evidence, config, &job, &claim, error).await?;
             return Ok(true);
         }
     };
+    let gated = pending.is_some();
+    let allow_progress = pending
+        .as_ref()
+        .is_none_or(|actions| actions.len() == 1)
+        && (!gated || engine.approved_replay_safe());
+    let mut active: Option<ApprovalUse> = None;
 
-    // Consumption can involve many rows and transactions. Re-assert ownership
-    // immediately before the connector runs, so a consumption that outlived
-    // the lease cannot execute under a claim another replica already took.
+    // Reassert ownership after loading the approval state.
     match store
         .renew_claimed(&job.tenant_id, job.id, config.lease, &claim)
         .await
@@ -194,11 +165,6 @@ pub async fn process_one(
         }
         Err(error) => return Err(error),
     }
-    let approved_actions: Vec<ActionIntent> = approval_use
-        .iter()
-        .map(|used| used.action.clone())
-        .collect();
-
     evidence.emit(&JobEvidence::for_job(
         "runtime.job.started",
         &config.environment,
@@ -211,11 +177,84 @@ pub async fn process_one(
     // `Progress`; the worker persists it and calls the connector again under
     // the same claim, bounded by the job timeout.
     let deadline = started + config.timeout;
-    let outcome_won;
-    let (succeeded, error_code) = 'execution: loop {
+    loop {
+        if active.is_none()
+            && let Some(pending) = &mut pending
+        {
+            let Some(mut action) = pending.pop_front() else {
+                finish(
+                    store,
+                    evidence,
+                    config,
+                    &job,
+                    &claim,
+                    Transition::succeeded("approved actions completed".to_owned()),
+                )
+                .await?;
+                break;
+            };
+            if let Some(attempt) = action.previous_unconfirmed
+                && !engine.approved_replay_safe()
+            {
+                action.attempt = attempt;
+                record_outcome(
+                    approvals,
+                    evidence,
+                    config,
+                    &job,
+                    &action,
+                    ApprovalEventKind::OutcomeUnknown,
+                    None,
+                )
+                .await?;
+                finish(store, evidence, config, &job, &claim, uncertain_approval()).await?;
+                break;
+            }
+            let consumption = drive_with_renewal(
+                store,
+                &job,
+                &claim,
+                config,
+                &mut renewal,
+                approvals.consume(
+                    &job.tenant_id,
+                    action.approval_id,
+                    time::OffsetDateTime::now_utc(),
+                    &action.action,
+                    action.attempt,
+                    &claim,
+                ),
+            )
+            .await?;
+            if let Err(error) = consumption {
+                handle_approval_error(store, evidence, config, &job, &claim, error).await?;
+                return Ok(true);
+            }
+            evidence.emit(&JobEvidence::for_approval(
+                "runtime.job.approval_consumed",
+                &config.environment,
+                &job,
+                "consumed",
+                job.actor.clone(),
+                action.approval_id,
+                &action.action,
+                action.attempt,
+            ));
+            metrics::counter!(metric_names::APPROVALS_CONSUMED_TOTAL).increment(1);
+            match store
+                .renew_claimed(&job.tenant_id, job.id, config.lease, &claim)
+                .await
+            {
+                Ok(()) => {}
+                Err(StoreError::LeaseLost) => return Ok(true),
+                Err(error) => return Err(error),
+            }
+            active = Some(action);
+        }
+
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            outcome_won = finish(
+            finish(
                 store,
                 evidence,
                 config,
@@ -227,43 +266,73 @@ pub async fn process_one(
                 ),
             )
             .await?;
-            break 'execution (false, Some("timeout".to_owned()));
+            break;
         }
 
-        let mut execution_future = Box::pin(
+        let execution = match drive_with_renewal(
+            store,
+            &job,
+            &claim,
+            config,
+            &mut renewal,
             std::panic::AssertUnwindSafe(tokio::time::timeout(
                 remaining,
-                engine.execute(&job, &approved_actions),
+                engine.execute(&job, active.as_ref().map(|used| &used.action)),
             ))
             .catch_unwind()
             .instrument(crate::observability::job_span(&job)),
-        );
-        let execution = loop {
-            tokio::select! {
-                result = &mut execution_future => break result,
-                _ = renewal.tick() => {
-                    match store
-                        .renew_claimed(&job.tenant_id, job.id, config.lease, &claim)
-                        .await
-                    {
-                        Ok(()) => {}
-                        Err(StoreError::LeaseLost) => {
-                            tracing::debug!(job_id = %job.id, "claim was lost before lease renewal");
-                            return Ok(true);
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, job_id = %job.id, "lease renewal failed");
-                            return Err(error);
-                        }
-                    }
-                }
-            }
+        )
+        .await
+        {
+            Ok(execution) => execution,
+            Err(StoreError::LeaseLost) => return Ok(true),
+            Err(error) => return Err(error),
         };
-        drop(execution_future);
+
+        if let Some(used) = &active
+            && !engine.approved_replay_safe()
+            && !matches!(
+                execution,
+                Ok(Ok(
+                    Ok(ConnectorOutcome::Completed(_)) | Err(ConnectorError::Failed(_))
+                ))
+            )
+        {
+            record_outcome(
+                approvals,
+                evidence,
+                config,
+                &job,
+                used,
+                ApprovalEventKind::OutcomeUnknown,
+                None,
+            )
+            .await?;
+            finish(store, evidence, config, &job, &claim, uncertain_approval()).await?;
+            break;
+        }
 
         match execution {
             Ok(Ok(Ok(ConnectorOutcome::Completed(outcome)))) => {
-                outcome_won = finish(
+                if let Some(used) = active.take() {
+                    record_outcome(
+                        approvals,
+                        evidence,
+                        config,
+                        &job,
+                        &used,
+                        ApprovalEventKind::OutcomeSucceeded,
+                        None,
+                    )
+                    .await?;
+                    if pending
+                        .as_ref()
+                        .is_some_and(|actions| !actions.is_empty())
+                    {
+                        continue;
+                    }
+                }
+                finish(
                     store,
                     evidence,
                     config,
@@ -272,12 +341,27 @@ pub async fn process_one(
                     Transition::succeeded(outcome),
                 )
                 .await?;
-                break 'execution (true, None);
+                break;
             }
             Ok(Ok(Ok(ConnectorOutcome::Progress {
                 progress,
                 checkpoint,
             }))) => {
+                if !allow_progress {
+                    finish(
+                        store,
+                        evidence,
+                        config,
+                        &job,
+                        &claim,
+                        Transition::failed(
+                            "approval_checkpoint_unsupported",
+                            "manifest actions must complete individually",
+                        ),
+                    )
+                    .await?;
+                    break;
+                }
                 match store
                     .checkpoint_claimed(&job.tenant_id, job.id, progress, checkpoint, &claim)
                     .await
@@ -294,8 +378,8 @@ pub async fn process_one(
                 }
             }
             Ok(Ok(Ok(ConnectorOutcome::NeedsApproval(plan)))) => {
-                if !approved_actions.is_empty() {
-                    outcome_won = finish(
+                if gated {
+                    finish(
                         store,
                         evidence,
                         config,
@@ -307,7 +391,7 @@ pub async fn process_one(
                         ),
                     )
                     .await?;
-                    break 'execution (false, Some("approval_required_again".to_owned()));
+                    break;
                 } else {
                     match park_for_approval(admission, evidence, config, &job, &claim, plan).await {
                         Ok(()) => {
@@ -316,7 +400,7 @@ pub async fn process_one(
                             return Ok(true);
                         }
                         Err(error) => {
-                            outcome_won = finish(
+                            finish(
                                 store,
                                 evidence,
                                 config,
@@ -325,14 +409,14 @@ pub async fn process_one(
                                 Transition::failed("approval_park_failed", error),
                             )
                             .await?;
-                            break 'execution (false, Some("approval_park_failed".to_owned()));
+                            break;
                         }
                     }
                 }
             }
             Ok(Ok(Err(ConnectorError::Transient(error)))) => {
                 let message = error.to_string();
-                outcome_won = retry_claimed(
+                retry_claimed(
                     store,
                     evidence,
                     config,
@@ -342,10 +426,22 @@ pub async fn process_one(
                     &message,
                 )
                 .await?;
-                break 'execution (false, Some("connector_transient".to_owned()));
+                break;
             }
             Ok(Ok(Err(ConnectorError::Failed(error)))) => {
-                outcome_won = finish(
+                if let Some(used) = active.take() {
+                    record_outcome(
+                        approvals,
+                        evidence,
+                        config,
+                        &job,
+                        &used,
+                        ApprovalEventKind::OutcomeFailed,
+                        Some("connector_failed".to_owned()),
+                    )
+                    .await?;
+                }
+                finish(
                     store,
                     evidence,
                     config,
@@ -354,10 +450,10 @@ pub async fn process_one(
                     Transition::failed("connector_failed", error.to_string()),
                 )
                 .await?;
-                break 'execution (false, Some("connector_failed".to_owned()));
+                break;
             }
             Ok(Err(_)) => {
-                outcome_won = finish(
+                finish(
                     store,
                     evidence,
                     config,
@@ -369,10 +465,10 @@ pub async fn process_one(
                     ),
                 )
                 .await?;
-                break 'execution (false, Some("timeout".to_owned()));
+                break;
             }
             Err(_) => {
-                outcome_won = finish(
+                finish(
                     store,
                     evidence,
                     config,
@@ -381,25 +477,9 @@ pub async fn process_one(
                     Transition::failed("connector_panic", "connector panicked"),
                 )
                 .await?;
-                break 'execution (false, Some("connector_panic".to_owned()));
+                break;
             }
         }
-    };
-
-    for used in &approval_use {
-        if !outcome_won {
-            break;
-        }
-        record_outcome(
-            approvals,
-            evidence,
-            config,
-            &job,
-            used,
-            succeeded,
-            error_code.clone(),
-        )
-        .await;
     }
 
     metrics::histogram!(metric_names::JOB_DURATION_SECONDS).record(started.elapsed().as_secs_f64());
@@ -408,84 +488,133 @@ pub async fn process_one(
 
 struct ApprovalUse {
     approval_id: Uuid,
-    action: crate::domain::ActionIntent,
+    action: ActionIntent,
     attempt: u32,
+    previous_unconfirmed: Option<u32>,
 }
 
-/// Consumes an admission-gated job's approval before the connector runs. Jobs
-/// without an approval record are not gated and pass through.
-async fn consume_approval(
+fn uncertain_approval() -> Transition {
+    Transition::failed(
+        "approval_outcome_unknown",
+        "approved action has no confirmed result and requires reconciliation",
+    )
+}
+
+async fn approved_actions(
     approvals: &dyn ApprovalStore,
-    evidence: &dyn EvidenceSink,
-    config: &WorkerConfig,
     job: &Job,
-    claim: &Claim,
-) -> Result<Vec<ApprovalUse>, ApprovalStoreError> {
+) -> Result<Option<VecDeque<ApprovalUse>>, ApprovalStoreError> {
     let records = approvals
         .for_job(&job.tenant_id, job.id)
         .await?;
     if records.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
 
     let record = records
         .into_iter()
+        .rev()
         .find(|record| {
             record
                 .decision
                 .as_ref()
                 .is_some_and(|decision| decision.decision == Decision::Allow)
         })
-        .ok_or(ApprovalStoreError::Approval(
-            crate::domain::ApprovalError::NotApproved,
-        ))?;
+        .ok_or(crate::domain::ApprovalError::NotApproved)?;
 
-    let mut used = Vec::new();
-    for item in &record.items {
+    let mut pending = VecDeque::new();
+    let mut approved = false;
+    for item in record.items {
+        let id = &item.action.id;
         let denied = record
             .item_decisions
             .iter()
-            .any(|decision| {
-                decision.action_id == item.action.id && decision.decision == Decision::Deny
-            });
+            .any(|decision| &decision.action_id == id && decision.decision == Decision::Deny);
         if denied {
             continue;
         }
-        let consumption = approvals
-            .consume(
-                &job.tenant_id,
-                record.request.id,
-                time::OffsetDateTime::now_utc(),
-                &item.action,
-                job.attempts,
-                claim,
-            )
-            .await?;
-        evidence.emit(&JobEvidence::for_approval(
-            "runtime.job.approval_consumed",
-            &config.environment,
-            job,
-            "consumed",
-            job.actor.clone(),
-            consumption.approval_id,
-            &item.action,
-            consumption.attempt,
-        ));
-        metrics::counter!(metric_names::APPROVALS_CONSUMED_TOTAL).increment(1);
-        used.push(ApprovalUse {
-            approval_id: consumption.approval_id,
-            action: item.action.clone(),
-            attempt: consumption.attempt,
+        approved = true;
+        if record.events.iter().any(|event| {
+            event.action_id.as_ref() == Some(id)
+                && event.kind == ApprovalEventKind::OutcomeSucceeded
+        }) {
+            continue;
+        }
+        let previous_unconfirmed = record
+            .consumptions
+            .iter()
+            .filter(|consumption| {
+                &consumption.action_id == id
+                    && !record.events.iter().any(|event| {
+                        event.action_id.as_ref() == Some(id)
+                            && event.attempt == Some(consumption.attempt)
+                            && event.kind.is_outcome()
+                            && event.kind != ApprovalEventKind::OutcomeUnknown
+                    })
+            })
+            .map(|consumption| consumption.attempt)
+            .max();
+        pending.push_back(ApprovalUse {
+            approval_id: record.request.id,
+            action: item.action,
+            attempt: job.attempts,
+            previous_unconfirmed,
         });
     }
-
-    if used.is_empty() {
-        return Err(ApprovalStoreError::Approval(
-            crate::domain::ApprovalError::NotApproved,
-        ));
+    if !approved {
+        return Err(crate::domain::ApprovalError::NotApproved.into());
     }
 
-    Ok(used)
+    Ok(Some(pending))
+}
+
+async fn handle_approval_error(
+    store: &dyn JobStore,
+    evidence: &dyn EvidenceSink,
+    config: &WorkerConfig,
+    job: &Job,
+    claim: &Claim,
+    error: ApprovalStoreError,
+) -> Result<(), StoreError> {
+    match error {
+        ApprovalStoreError::LeaseLost => {
+            tracing::debug!(job_id = %job.id, "claim was lost before approval consumption");
+        }
+        ApprovalStoreError::Store(_) => {
+            tracing::warn!(job_id = %job.id, "approval store unavailable; retrying the job");
+            retry_claimed(
+                store,
+                evidence,
+                config,
+                job,
+                claim,
+                "approval_store_unavailable",
+                "approval store unavailable",
+            )
+            .await?;
+        }
+        error => {
+            tracing::warn!(%error, job_id = %job.id, "approval could not be consumed");
+            let code = if matches!(
+                error,
+                ApprovalStoreError::Approval(crate::domain::ApprovalError::Expired)
+            ) {
+                "approval_expired"
+            } else {
+                "approval_not_consumed"
+            };
+            finish(
+                store,
+                evidence,
+                config,
+                job,
+                claim,
+                Transition::failed(code, error.to_string()),
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn park_for_approval(
@@ -568,12 +697,6 @@ fn retry_delay(attempts: u32) -> Duration {
     Duration::from_secs(base + jitter)
 }
 
-/// An approval-store outage is infrastructure, not a policy decision. It must
-/// requeue the job rather than permanently failing an already-approved action.
-fn approval_error_is_transient(error: &ApprovalStoreError) -> bool {
-    matches!(error, ApprovalStoreError::Store(_))
-}
-
 /// Drives `future` while renewing the claim. If the lease is lost the future
 /// is dropped and `LeaseLost` is returned, so the connector cannot keep running
 /// under a claim another replica now owns.
@@ -642,24 +765,34 @@ async fn record_outcome(
     config: &WorkerConfig,
     job: &Job,
     used: &ApprovalUse,
-    succeeded: bool,
+    kind: ApprovalEventKind,
     error_code: Option<String>,
-) {
-    let outcome = if succeeded { "succeeded" } else { "failed" };
-    for attempt in 0..3 {
+) -> Result<(), StoreError> {
+    let mut attempt = 0;
+    loop {
         match approvals
             .record_outcome(
                 &job.tenant_id,
                 used.approval_id,
                 &used.action,
                 used.attempt,
-                succeeded,
+                kind,
                 error_code.clone(),
                 time::OffsetDateTime::now_utc(),
             )
             .await
         {
-            Ok(_) => {
+            Ok(event) => {
+                let outcome = match event.kind {
+                    ApprovalEventKind::OutcomeSucceeded => "succeeded",
+                    ApprovalEventKind::OutcomeFailed => "failed",
+                    ApprovalEventKind::OutcomeUnknown => "unknown",
+                    _ => {
+                        return Err(StoreError::Store(sqlx::Error::Protocol(
+                            "invalid action receipt".to_owned(),
+                        )));
+                    }
+                };
                 evidence.emit(&JobEvidence::for_approval(
                     "runtime.job.approval_outcome",
                     &config.environment,
@@ -672,16 +805,19 @@ async fn record_outcome(
                 ));
                 metrics::counter!(metric_names::APPROVALS_OUTCOME_TOTAL, "outcome" => outcome)
                     .increment(1);
-                return;
+                return Ok(());
             }
             Err(error) if attempt < 2 => {
                 tracing::warn!(%error, job_id = %job.id, "approval outcome will be retried");
-                tokio::time::sleep(Duration::from_millis(100 * (attempt as u64 + 1))).await;
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(100 * attempt)).await;
             }
             Err(error) => {
                 metrics::counter!(metric_names::APPROVAL_OUTCOME_FAILURES_TOTAL).increment(1);
                 tracing::error!(%error, job_id = %job.id, "approval outcome could not be recorded");
-                return;
+                return Err(StoreError::Store(sqlx::Error::Protocol(
+                    "could not persist approved action receipt".to_owned(),
+                )));
             }
         }
     }
@@ -883,6 +1019,11 @@ pub async fn run_lease_sweep(
         tokio::select! {
             _ = shutdown.changed() => return,
             _ = ticker.tick() => {}
+        }
+
+        match store.oldest_queued_seconds().await {
+            Ok(age) => metrics::gauge!(metric_names::OLDEST_QUEUED_SECONDS).set(age.max(0.0)),
+            Err(error) => tracing::warn!(%error, "could not read oldest queued job"),
         }
 
         match store.requeue_expired().await {

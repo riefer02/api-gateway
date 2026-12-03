@@ -321,12 +321,41 @@ impl Cursor {
 
 #[async_trait]
 impl Connector for ReadOnlyHttpConnector {
-    async fn run(
+    async fn run(&self, job: &Job) -> Result<ConnectorOutcome, ConnectorError> {
+        self.run_read(job, &job.input, &job.id.to_string())
+            .await
+    }
+
+    async fn run_approved(
         &self,
         job: &Job,
-        _approved: &[ActionIntent],
+        action: &ActionIntent,
     ) -> Result<ConnectorOutcome, ConnectorError> {
-        let request: ToolRequest = serde_json::from_value(job.input.clone()).map_err(|_| {
+        if action.job_id != job.id
+            || action.target != job.customer_id
+            || action.tool_name != job.job_type
+        {
+            return Err(ConnectorError::Failed(
+                "approved action does not match the reference job".to_owned(),
+            ));
+        }
+        self.run_read(job, &action.arguments, action.id.as_str())
+            .await
+    }
+
+    fn approved_replay_safe(&self) -> bool {
+        true
+    }
+}
+
+impl ReadOnlyHttpConnector {
+    async fn run_read(
+        &self,
+        job: &Job,
+        input: &Value,
+        idempotency_namespace: &str,
+    ) -> Result<ConnectorOutcome, ConnectorError> {
+        let request: ToolRequest = serde_json::from_value(input.clone()).map_err(|_| {
             ConnectorError::Failed("input must be {\"tool\":\"list|search|get\", ...}".to_owned())
         })?;
         request.validate()?;
@@ -340,7 +369,11 @@ impl Connector for ReadOnlyHttpConnector {
             ToolRequest::Get { ref id } => {
                 let url = self.url(&request, None)?;
                 let _ = self
-                    .send(url, &format!("{}:get:{}", job.id, id), credential.as_ref())
+                    .send(
+                        url,
+                        &format!("{idempotency_namespace}:get:{id}"),
+                        credential.as_ref(),
+                    )
                     .await?;
                 Ok(ConnectorOutcome::Completed(format!("get {id}: 1 object")))
             }
@@ -356,14 +389,17 @@ impl Connector for ReadOnlyHttpConnector {
                 }
 
                 let url = self.url(&request, cursor.cursor.as_deref())?;
+                // Hash a typed cursor so the initial page cannot share its key
+                // with a later cursor, and the header remains ASCII.
+                use sha2::Digest as _;
+                let cursor_identity = serde_json::to_vec(&cursor.cursor).map_err(|_| {
+                    ConnectorError::Failed("could not encode the cursor".to_owned())
+                })?;
+                let digest: [u8; 32] = sha2::Sha256::digest(cursor_identity).into();
                 let idempotency = format!(
-                    "{}:{}:{}",
-                    job.id,
+                    "{idempotency_namespace}:{}:{}",
                     request.tool(),
-                    cursor
-                        .cursor
-                        .as_deref()
-                        .unwrap_or("start")
+                    crate::domain::approval::hex(&digest)
                 );
                 let page = self
                     .send(url, &idempotency, credential.as_ref())
@@ -394,7 +430,7 @@ impl Connector for ReadOnlyHttpConnector {
                         ));
                     }
                 };
-                if next.as_deref() == cursor.cursor.as_deref() {
+                if next.is_some() && next == cursor.cursor {
                     return Err(ConnectorError::Failed(
                         "connector returned a repeating cursor".to_owned(),
                     ));

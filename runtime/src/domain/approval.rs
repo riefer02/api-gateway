@@ -249,7 +249,7 @@ fn micros(at: OffsetDateTime) -> OffsetDateTime {
         .unwrap_or(at)
 }
 
-fn hex(bytes: &[u8; 32]) -> String {
+pub(crate) fn hex(bytes: &[u8; 32]) -> String {
     let mut rendered = String::with_capacity(64);
     for byte in bytes {
         let _ = write!(rendered, "{byte:02x}");
@@ -709,6 +709,7 @@ pub enum ApprovalEventKind {
     Revoked,
     OutcomeSucceeded,
     OutcomeFailed,
+    OutcomeUnknown,
 }
 
 impl ApprovalEventKind {
@@ -718,6 +719,7 @@ impl ApprovalEventKind {
             Self::Revoked => "revoked",
             Self::OutcomeSucceeded => "outcome_succeeded",
             Self::OutcomeFailed => "outcome_failed",
+            Self::OutcomeUnknown => "outcome_unknown",
         }
     }
 
@@ -727,12 +729,16 @@ impl ApprovalEventKind {
             "revoked" => Some(Self::Revoked),
             "outcome_succeeded" => Some(Self::OutcomeSucceeded),
             "outcome_failed" => Some(Self::OutcomeFailed),
+            "outcome_unknown" => Some(Self::OutcomeUnknown),
             _ => None,
         }
     }
 
     pub fn is_outcome(self) -> bool {
-        matches!(self, Self::OutcomeSucceeded | Self::OutcomeFailed)
+        matches!(
+            self,
+            Self::OutcomeSucceeded | Self::OutcomeFailed | Self::OutcomeUnknown
+        )
     }
 }
 

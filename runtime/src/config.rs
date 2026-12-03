@@ -9,8 +9,11 @@ use std::{
 
 use crate::domain::{RiskClass, job_type_is_valid};
 
+pub(crate) const DEFAULT_TENANT_JOB_LIMIT: u32 = 1_000;
+
 /// A database URL that redacts itself in `Debug`, so a `?` or a log line
 /// cannot leak the credential it carries.
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct DatabaseUrl(String);
 
@@ -78,6 +81,7 @@ pub struct Config {
     pub jwks_url: String,
     pub clock_skew: Duration,
     pub jwks_ttl: Duration,
+    pub jwks_max_age: Duration,
     pub tenant_claim: String,
     pub customer_claim: String,
     pub parent_request_claim: String,
@@ -91,10 +95,12 @@ pub struct Config {
     pub required_scopes: Vec<String>,
     pub environment: String,
     pub connector: Option<ConnectorConfig>,
+    pub connector_partition: Option<(String, String)>,
     pub worker_id: String,
     /// How many jobs this process executes concurrently. One is a scalability
     /// bug: agent jobs are minutes-to-hours long.
     pub worker_concurrency: usize,
+    pub tenant_job_limit: u32,
     pub worker_idle: Duration,
     /// A connector that hangs must not hold the worker forever.
     pub job_timeout: Duration,
@@ -178,6 +184,12 @@ impl Config {
             return Err(ConfigError::Invalid("RUNTIME_JWKS_TTL_SECS"));
         }
 
+        let jwks_max_age =
+            Duration::from_secs(parse_or(&get, "RUNTIME_JWKS_MAX_AGE_SECS", 3600_u64)?);
+        if jwks_max_age < jwks_ttl || jwks_max_age > Duration::from_secs(86_400) {
+            return Err(ConfigError::Invalid("RUNTIME_JWKS_MAX_AGE_SECS"));
+        }
+
         let tenant_claim = claim_name(&get, "RUNTIME_TENANT_CLAIM", "tenant")?;
         let customer_claim = claim_name(&get, "RUNTIME_CUSTOMER_CLAIM", "customer_id")?;
         let parent_request_claim =
@@ -226,6 +238,29 @@ impl Config {
             return Err(ConfigError::Invalid("APP_ENV"));
         }
         let connector = connector_config(&get, &environment)?;
+        let connector_partition = if connector.is_some() {
+            let tenant = get("RUNTIME_CONNECTOR_TENANT");
+            let customer = get("RUNTIME_CONNECTOR_CUSTOMER");
+            let valid = |value: &str| {
+                !value.is_empty()
+                    && value.chars().count() <= 128
+                    && value.trim() == value
+                    && !value.chars().any(char::is_control)
+            };
+            match (tenant, customer) {
+                (Some(tenant), Some(customer)) if valid(&tenant) && valid(&customer) => {
+                    Some((tenant, customer))
+                }
+                (None, None) if environment != "production" => None,
+                _ => {
+                    return Err(ConfigError::Invalid(
+                        "RUNTIME_CONNECTOR_TENANT / RUNTIME_CONNECTOR_CUSTOMER",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
 
         if environment == "production"
             && (!jwks_url.starts_with("https://") || !issuer.starts_with("https://"))
@@ -269,6 +304,12 @@ impl Config {
         let worker_concurrency: usize = parse_or(&get, "RUNTIME_WORKER_CONCURRENCY", 4)?;
         if !(1..=64).contains(&worker_concurrency) {
             return Err(ConfigError::Invalid("RUNTIME_WORKER_CONCURRENCY"));
+        }
+
+        let tenant_job_limit =
+            parse_or(&get, "RUNTIME_TENANT_JOB_LIMIT", DEFAULT_TENANT_JOB_LIMIT)?;
+        if !(1..=100_000).contains(&tenant_job_limit) {
+            return Err(ConfigError::Invalid("RUNTIME_TENANT_JOB_LIMIT"));
         }
 
         let db_max_connections: u32 = parse_or(&get, "RUNTIME_DB_MAX_CONNECTIONS", 10)?;
@@ -329,6 +370,7 @@ impl Config {
             jwks_url,
             clock_skew,
             jwks_ttl,
+            jwks_max_age,
             tenant_claim,
             customer_claim,
             parent_request_claim,
@@ -342,8 +384,10 @@ impl Config {
             required_scopes,
             environment,
             connector,
+            connector_partition,
             worker_id,
             worker_concurrency,
+            tenant_job_limit,
             worker_idle,
             job_timeout,
             job_lease,

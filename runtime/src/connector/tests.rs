@@ -164,7 +164,7 @@ async fn a_provider_is_asked_once_per_connector_run() {
     .expect("connector");
     for id in ["one", "two"] {
         connector
-            .run(&job(json!({"tool":"get","id":id}), None), &[])
+            .run(&job(json!({"tool":"get","id":id}), None))
             .await
             .expect("run");
     }
@@ -196,7 +196,7 @@ async fn provider_failures_map_without_leaking_material() {
     )
     .expect("connector");
     let error = connector
-        .run(&job(json!({"tool":"get","id":"one"}), None), &[])
+        .run(&job(json!({"tool":"get","id":"one"}), None))
         .await
         .expect_err("expired");
     assert!(error.to_string().contains("expired"));
@@ -217,7 +217,7 @@ async fn provider_failures_map_without_leaking_material() {
     )
     .expect("connector");
     let error = connector
-        .run(&job(json!({"tool":"get","id":"one"}), None), &[])
+        .run(&job(json!({"tool":"get","id":"one"}), None))
         .await
         .expect_err("revoked");
     assert!(error.to_string().contains("revoked"));
@@ -238,7 +238,7 @@ async fn provider_failures_map_without_leaking_material() {
     .expect("connector");
     assert!(matches!(
         connector
-            .run(&job(json!({"tool":"get","id":"one"}), None), &[])
+            .run(&job(json!({"tool":"get","id":"one"}), None))
             .await,
         Err(ConnectorError::Transient(_))
     ));
@@ -250,7 +250,7 @@ async fn paginates_through_a_checkpoint_and_carries_a_key() {
     let connector = connector(serve(app).await);
 
     let first = connector
-        .run(&job(json!({"tool":"list","limit":2}), None), &[])
+        .run(&job(json!({"tool":"list","limit":2}), None))
         .await
         .expect("first page");
     let checkpoint = match first {
@@ -260,10 +260,7 @@ async fn paginates_through_a_checkpoint_and_carries_a_key() {
     assert_eq!(checkpoint["cursor"], "next");
 
     let done = connector
-        .run(
-            &job(json!({"tool":"list","limit":2}), Some(checkpoint)),
-            &[],
-        )
+        .run(&job(json!({"tool":"list","limit":2}), Some(checkpoint)))
         .await
         .expect("second page");
     match done {
@@ -282,7 +279,7 @@ async fn get_uses_a_strict_id_path() {
     );
     let connector = connector(serve(app).await);
     let outcome = connector
-        .run(&job(json!({"tool":"get","id":"abc_1"}), None), &[])
+        .run(&job(json!({"tool":"get","id":"abc_1"}), None))
         .await
         .expect("get");
     match outcome {
@@ -296,13 +293,13 @@ async fn invalid_input_is_rejected_before_a_request() {
     let connector = connector("http://127.0.0.1:1".to_owned());
     assert!(
         connector
-            .run(&job(json!({"tool":"delete"}), None), &[])
+            .run(&job(json!({"tool":"delete"}), None))
             .await
             .is_err()
     );
     assert!(
         connector
-            .run(&job(json!({"tool":"get","id":"../secret"}), None), &[])
+            .run(&job(json!({"tool":"get","id":"../secret"}), None))
             .await
             .is_err()
     );
@@ -321,7 +318,7 @@ async fn an_oversized_cursor_is_rejected() {
     let connector = connector(serve(app).await);
     assert!(
         connector
-            .run(&job(json!({"tool":"list"}), None), &[])
+            .run(&job(json!({"tool":"list"}), None))
             .await
             .is_err()
     );
@@ -335,7 +332,7 @@ async fn a_server_error_is_marked_transient() {
     );
     let connector = connector(serve(unavailable).await);
     let result = connector
-        .run(&job(json!({"tool":"list"}), None), &[])
+        .run(&job(json!({"tool":"list"}), None))
         .await;
     assert!(
         matches!(result, Err(ConnectorError::Transient(_))),
@@ -352,7 +349,7 @@ async fn oversized_and_redirected_responses_fail_closed() {
     let connector_oversized = connector(serve(oversized).await);
     assert!(
         connector_oversized
-            .run(&job(json!({"tool":"list"}), None), &[])
+            .run(&job(json!({"tool":"list"}), None))
             .await
             .is_err()
     );
@@ -369,8 +366,29 @@ async fn oversized_and_redirected_responses_fail_closed() {
     let connector_redirect = connector(serve(redirect).await);
     assert!(
         connector_redirect
-            .run(&job(json!({"tool":"list"}), None), &[])
+            .run(&job(json!({"tool":"list"}), None))
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn a_first_page_without_a_cursor_completes() {
+    for (tool, page) in [
+        (
+            json!({"tool":"list"}),
+            json!({"items": [], "next_cursor": null}),
+        ),
+        (
+            json!({"tool":"search","q":"one"}),
+            json!({"items": [{"id":"one"}]}),
+        ),
+    ] {
+        let app = Router::new().route("/records", get(move || async { Json(page) }));
+        let connector = connector(serve(app).await);
+        assert!(matches!(
+            connector.run(&job(tool, None)).await,
+            Ok(ConnectorOutcome::Completed(_))
+        ));
+    }
 }

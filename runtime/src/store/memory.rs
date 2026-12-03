@@ -19,11 +19,23 @@ struct StoredJob {
     idempotency: Option<Idempotency>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct InMemoryJobStore {
+    tenant_job_limit: u32,
     jobs: Arc<Mutex<HashMap<Uuid, StoredJob>>>,
     #[cfg(test)]
     renewals: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Default for InMemoryJobStore {
+    fn default() -> Self {
+        Self {
+            tenant_job_limit: crate::config::DEFAULT_TENANT_JOB_LIMIT,
+            jobs: Arc::default(),
+            #[cfg(test)]
+            renewals: Arc::default(),
+        }
+    }
 }
 
 impl InMemoryJobStore {
@@ -59,15 +71,26 @@ impl JobStore for InMemoryJobStore {
                         .is_some_and(|stored| stored.key == idempotency.key)
             })
         {
-            return if existing
-                .idempotency
-                .as_ref()
-                .is_some_and(|stored| stored.request_hash == idempotency.request_hash)
+            return if existing.job.customer_id == new.customer_id
+                && existing
+                    .idempotency
+                    .as_ref()
+                    .is_some_and(|stored| stored.request_hash == idempotency.request_hash)
             {
                 Ok(existing.job.clone())
             } else {
                 Err(StoreError::IdempotencyConflict)
             };
+        }
+
+        let active = jobs
+            .values()
+            .filter(|stored| {
+                stored.job.tenant_id == new.tenant_id && !stored.job.state.is_terminal()
+            })
+            .count();
+        if active >= self.tenant_job_limit as usize {
+            return Err(StoreError::TenantJobLimit);
         }
 
         let now = OffsetDateTime::now_utc();
@@ -342,6 +365,18 @@ impl JobStore for InMemoryJobStore {
         jobs.retain(|_, stored| !stored.job.state.is_terminal() || stored.job.updated_at >= cutoff);
 
         Ok((before_len - jobs.len()) as u64)
+    }
+
+    async fn oldest_queued_seconds(&self) -> Result<f64, StoreError> {
+        let oldest = self
+            .jobs
+            .lock()
+            .await
+            .values()
+            .filter(|stored| stored.job.state == JobState::Queued)
+            .map(|stored| stored.job.created_at)
+            .min();
+        Ok(oldest.map_or(0.0, |at| (OffsetDateTime::now_utc() - at).as_seconds_f64()))
     }
 
     async fn ping(&self) -> Result<(), StoreError> {

@@ -40,11 +40,7 @@ struct SlowConnector;
 
 #[async_trait]
 impl Connector for SlowConnector {
-    async fn run(
-        &self,
-        _job: &Job,
-        _approved: &[ActionIntent],
-    ) -> Result<ConnectorOutcome, ConnectorError> {
+    async fn run(&self, _job: &Job) -> Result<ConnectorOutcome, ConnectorError> {
         tokio::time::sleep(Duration::from_millis(50)).await;
         Ok(ConnectorOutcome::Completed("late".to_owned()))
     }
@@ -54,11 +50,7 @@ struct PanicConnector;
 
 #[async_trait]
 impl Connector for PanicConnector {
-    async fn run(
-        &self,
-        _job: &Job,
-        _approved: &[ActionIntent],
-    ) -> Result<ConnectorOutcome, ConnectorError> {
+    async fn run(&self, _job: &Job) -> Result<ConnectorOutcome, ConnectorError> {
         panic!("connector boom")
     }
 }
@@ -67,11 +59,7 @@ struct TransientConnector;
 
 #[async_trait]
 impl Connector for TransientConnector {
-    async fn run(
-        &self,
-        _job: &Job,
-        _approved: &[ActionIntent],
-    ) -> Result<ConnectorOutcome, ConnectorError> {
+    async fn run(&self, _job: &Job) -> Result<ConnectorOutcome, ConnectorError> {
         Err(ConnectorError::Transient("temporary outage".to_owned()))
     }
 }
@@ -80,11 +68,7 @@ struct CheckpointConnector;
 
 #[async_trait]
 impl Connector for CheckpointConnector {
-    async fn run(
-        &self,
-        job: &Job,
-        _approved: &[ActionIntent],
-    ) -> Result<ConnectorOutcome, ConnectorError> {
+    async fn run(&self, job: &Job) -> Result<ConnectorOutcome, ConnectorError> {
         if job.checkpoint.is_some() {
             return Ok(ConnectorOutcome::Completed("resumed".to_owned()));
         }
@@ -103,11 +87,7 @@ struct NeedsApprovalConnector;
 
 #[async_trait]
 impl Connector for NeedsApprovalConnector {
-    async fn run(
-        &self,
-        _job: &Job,
-        _approved: &[ActionIntent],
-    ) -> Result<ConnectorOutcome, ConnectorError> {
+    async fn run(&self, _job: &Job) -> Result<ConnectorOutcome, ConnectorError> {
         Ok(ConnectorOutcome::NeedsApproval(vec![PlannedAction {
             step_id: "job".to_owned(),
             action_index: 0,
@@ -267,7 +247,7 @@ impl ApprovalStore for UnavailableApprovalStore {
         _: Uuid,
         _: &ActionIntent,
         _: u32,
-        _: bool,
+        _: ApprovalEventKind,
         _: Option<String>,
         _: time::OffsetDateTime,
     ) -> Result<crate::domain::ApprovalEvent, ApprovalStoreError> {
@@ -405,15 +385,6 @@ async fn a_denied_manifest_item_is_not_consumed_or_executed() {
         .create(new_job())
         .await
         .expect("job");
-    let claimed = store
-        .claim_next("worker-test", std::time::Duration::from_secs(30))
-        .await
-        .expect("claim")
-        .expect("job");
-    let claim = Claim {
-        worker_id: "worker-test".to_owned(),
-        lease_id: claimed.lease_id,
-    };
     let approvals = InMemoryApprovalStore::new();
     let now = time::OffsetDateTime::now_utc();
     let actions = vec![
@@ -488,13 +459,19 @@ async fn a_denied_manifest_item_is_not_consumed_or_executed() {
         .await
         .expect("item deny");
 
+    let engine = Engine::new(Arc::new(EchoConnector));
     let evidence = RecordingSink::new();
-    let used = consume_approval(&approvals, &evidence, &config(), &claimed, &claim)
+    process_one(&store, &approvals, None, &engine, &evidence, &config())
         .await
-        .expect("consume");
-    assert_eq!(used.len(), 1);
-    assert_eq!(used[0].action.id, actions[0].id);
-    assert_eq!(evidence.event_types(), ["runtime.job.approval_consumed"]);
+        .expect("process");
+    let record = approvals
+        .get("acme", record.request.id)
+        .await
+        .expect("outcomes");
+    assert_eq!(record.consumptions.len(), 1);
+    assert_eq!(record.consumptions[0].action_id, actions[0].id);
+    assert_eq!(record.events.len(), 1);
+    assert_eq!(record.events[0].action_id.as_ref(), Some(&actions[0].id));
 }
 
 #[tokio::test]
@@ -853,4 +830,114 @@ async fn a_hung_connector_times_out_and_fails_the_job() {
         .expect("job");
     assert_eq!(finished.state, JobState::Failed);
     assert_eq!(finished.error.expect("error").code, "timeout");
+}
+
+struct ManifestConnector;
+
+#[async_trait]
+impl Connector for ManifestConnector {
+    async fn run(&self, _: &Job) -> Result<ConnectorOutcome, ConnectorError> {
+        panic!("an approved job must not use the planning path");
+    }
+
+    async fn run_approved(
+        &self,
+        _: &Job,
+        action: &ActionIntent,
+    ) -> Result<ConnectorOutcome, ConnectorError> {
+        match action.action_index {
+            0 => Ok(ConnectorOutcome::Completed("confirmed".to_owned())),
+            1 => Err(ConnectorError::Transient("connection lost".to_owned())),
+            _ => panic!("later actions must not dispatch after an uncertain result"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn manifest_receipts_follow_each_dispatch_and_ambiguity_stops_the_job() {
+    let store = InMemoryJobStore::new();
+    let approvals = InMemoryApprovalStore::new();
+    let job = store
+        .create(new_job())
+        .await
+        .expect("job");
+    let now = time::OffsetDateTime::now_utc();
+    let actions: Vec<_> = (0..3)
+        .map(|i| {
+            ActionIntent::new(
+                job.id,
+                "job",
+                i,
+                "test.write".to_owned(),
+                serde_json::json!({"n": i}),
+                None,
+                vec![RiskClass::ArtifactWrite],
+                "test",
+                now,
+            )
+            .expect("action")
+        })
+        .collect();
+    let record = approvals
+        .create(NewApproval {
+            job_id: job.id,
+            tenant_id: job.tenant_id.clone(),
+            customer_id: None,
+            mode: ApprovalMode::Manifest,
+            actions: actions.clone(),
+            requested_by: Actor {
+                sub: "user-1".to_owned(),
+                iss: None,
+            },
+            created_at: now,
+            expires_at: now + time::Duration::hours(1),
+        })
+        .await
+        .expect("approval");
+    approvals
+        .decide(
+            &job.tenant_id,
+            record.request.id,
+            now,
+            Actor {
+                sub: "approver-1".to_owned(),
+                iss: None,
+            },
+            Decision::Allow,
+            None,
+        )
+        .await
+        .expect("allow");
+    let engine = Engine::new(Arc::new(ManifestConnector));
+    let evidence = RecordingSink::new();
+    process_one(&store, &approvals, None, &engine, &evidence, &config())
+        .await
+        .expect("process");
+    let finished = store
+        .get(&job.tenant_id, job.id)
+        .await
+        .expect("finished");
+    assert_eq!(
+        finished
+            .error
+            .expect("uncertainty")
+            .code,
+        "approval_outcome_unknown"
+    );
+    let record = approvals
+        .get(&job.tenant_id, record.request.id)
+        .await
+        .expect("approval");
+    assert_eq!(record.consumptions.len(), 2);
+    assert_eq!(
+        record
+            .events
+            .iter()
+            .map(|event| (event.action_id.as_ref(), event.kind))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some(&actions[0].id), ApprovalEventKind::OutcomeSucceeded),
+            (Some(&actions[1].id), ApprovalEventKind::OutcomeUnknown),
+        ]
+    );
 }

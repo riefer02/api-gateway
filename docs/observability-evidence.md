@@ -193,8 +193,8 @@ must never be the only evidence that something did not happen.
 - Retention is a product decision per event class: admission, execution, and record access
   may have different legal and operational windows. Whole-run deletion is a retention
   action and must be distinguishable from tampering. Approval records have their own
-  retention window and an export endpoint, but no durable evidence writer; archive the
-  export before production write tools.
+  retention window. Archive the durable `GET /approvals/events` feed before enabling
+  production write tools.
 - Reading audit should itself be audited; the current admin read path does not
   yet write an access event.
 
@@ -281,10 +281,10 @@ runtime events in
 - Reading audit is not itself audited yet.
 - Runtime evidence is written directly to stdout, not to durable storage; a
   crash between commit and emit loses that event.
-- Approval records live in the runtime database with append-only triggers and a
-  configurable retention window, and `GET /approvals/export` can page them into an
-  append-only sink. They still lack a durable evidence writer, so write tools stay
-  disabled until one exists.
+- Approval records and their lifecycle feed commit together in Postgres. Use
+  `GET /approvals/events` for an append-only archive of lifecycle events.
+  `GET /approvals/export` remains available for snapshots of approval records.
+  Other runtime stdout events still require a separate durability policy.
 
 ## Open questions
 
