@@ -122,6 +122,12 @@ or finishing the job. A non-replay-safe action without confirmation produces
 `RUNTIME_APPROVER_ROLE` names the approver role; the mock IdP issues `approver` by
 default. The approver role grants access to approval records throughout its tenant.
 Job owners need the original effective customer grant to read, replay, or cancel.
+An idempotent replay preserves the original admission scopes and emits no new admission
+evidence. Workers check current required scopes and the configured approval gate before
+dispatch. If the job's original scopes or its approval do not cover the current policy,
+it fails with `approval_scope_changed` or `approval_required` and needs a new admission.
+Jobs created before migration 0020 have no recorded scopes. They can dispatch work that
+requires no scopes and meets the current approval policy.
 
 Expiry, revocation, and outcomes are append-only events. An approver can revoke a
 request; a waiting or queued job fails with `approval_revoked`. Revoking a request whose
@@ -130,6 +136,13 @@ before revocation may still dispatch. Later actions must pass the revocation che
 The expiry sweep fails overdue `awaiting_approval` jobs. Consumption also fails an
 expired approval with `approval_expired`. `RUNTIME_APPROVAL_RETENTION_DAYS`
 keeps approval rows after the job would otherwise be pruned.
+
+An unresolved consumption holds its job and approval history past retention, including
+after cancellation. Tenant approvers can list terminal jobs with unresolved attempts
+at `GET /approvals/reconciliation` and record a verified result at
+`POST /approvals/{id}/items/{actionId}/reconcile`. The receipt goes into the approval
+history and event feed. See the verification procedure in the
+[runbook](../docs/runbook.md#recover-a-stuck-approval-queue).
 
 `GET /approvals/export` pages snapshots of approval records by request creation time.
 For an incremental archive, use `GET /approvals/events` and save the last event's
@@ -293,10 +306,14 @@ checkpoint restart, self-approval, revocation, and the gateway proxy. See
 ```bash
 just check-runtime     # fmt, clippy, tests, dependency policy
 just test-db-runtime   # the same tests with RUNTIME_DATABASE_URL required
+just test-migrations-runtime
+just test-runtime-restore
 ```
 
-The Postgres store tests are skipped by the fast gate; `test-db-runtime` proves
-the database path against a separate `api_runtime` database.
+The fast gate skips the Postgres store tests when `RUNTIME_DATABASE_URL` is absent.
+`test-db-runtime` requires a separate runtime database. The migration check uses
+retained jobs and approval records, and the restore drill starts two temporary
+Postgres containers to replay a restored approval feed.
 
 ## Deliberately stubbed
 

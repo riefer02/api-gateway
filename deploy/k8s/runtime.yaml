@@ -86,7 +86,8 @@ spec:
               path: /health
               port: ops
             periodSeconds: 5
-            failureThreshold: 30
+            # Startup includes database migrations with a five-minute statement deadline.
+            failureThreshold: 84
           readinessProbe:
             httpGet:
               path: /ready

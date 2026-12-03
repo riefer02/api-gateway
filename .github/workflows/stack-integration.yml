@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       extended:
-        description: Run recovery, mixed-tenant queueing, and the staging proof
+        description: Run recovery, mixed-tenant queueing, the restore drill, and the staging proof
         type: boolean
         default: true
 
@@ -43,6 +43,9 @@ jobs:
       - name: Verify Keycloak and PostgREST staging
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extended)
         run: python scripts/staging_contract.py
+      - name: Restore the runtime approval feed
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extended)
+        run: bash scripts/check-runtime-restore.sh
       - name: Show service logs
         if: failure()
         run: docker compose -p api-gateway-chaos -f compose.yml -f deploy/chaos/compose.yml logs --tail=100

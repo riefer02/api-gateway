@@ -710,6 +710,8 @@ pub enum ApprovalEventKind {
     OutcomeSucceeded,
     OutcomeFailed,
     OutcomeUnknown,
+    ReconciledExecuted,
+    ReconciledNotExecuted,
 }
 
 impl ApprovalEventKind {
@@ -720,6 +722,8 @@ impl ApprovalEventKind {
             Self::OutcomeSucceeded => "outcome_succeeded",
             Self::OutcomeFailed => "outcome_failed",
             Self::OutcomeUnknown => "outcome_unknown",
+            Self::ReconciledExecuted => "reconciled_executed",
+            Self::ReconciledNotExecuted => "reconciled_not_executed",
         }
     }
 
@@ -730,6 +734,8 @@ impl ApprovalEventKind {
             "outcome_succeeded" => Some(Self::OutcomeSucceeded),
             "outcome_failed" => Some(Self::OutcomeFailed),
             "outcome_unknown" => Some(Self::OutcomeUnknown),
+            "reconciled_executed" => Some(Self::ReconciledExecuted),
+            "reconciled_not_executed" => Some(Self::ReconciledNotExecuted),
             _ => None,
         }
     }
@@ -759,6 +765,7 @@ pub struct ApprovalEvent {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u32>,
+    #[serde(with = "time::serde::rfc3339")]
     pub happened_at: OffsetDateTime,
     #[serde(with = "hash_serde")]
     pub event_hash: [u8; 32],
@@ -787,6 +794,15 @@ impl ApprovalEvent {
         }
         if let Some(error_code) = &error_code {
             validate_text(error_code, MAX_IDENTIFIER, "event error_code")?;
+        }
+        if matches!(
+            kind,
+            ApprovalEventKind::ReconciledExecuted | ApprovalEventKind::ReconciledNotExecuted
+        ) && (action_id.is_none() || actor.is_none() || reason.is_none() || attempt.is_none())
+        {
+            return Err(ApprovalError::Invalid(
+                "reconciliation requires an action, attempt, actor, and reason",
+            ));
         }
         if kind.is_outcome() && action_id.is_none() {
             return Err(ApprovalError::Invalid(

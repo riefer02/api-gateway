@@ -255,6 +255,7 @@ mod tests {
             tenant_id: "acme".to_owned(),
             customer_id: Some("customer-1".to_owned()),
             subject: Some("user-1".to_owned()),
+            admitted_scopes: Some(vec!["private:scope".to_owned()]),
             actor: Some(Actor {
                 sub: "runtime".to_owned(),
                 iss: None,
@@ -293,6 +294,7 @@ mod tests {
         }
 
         assert!(!object.contains_key("input"), "input must not be returned");
+        assert!(!object.contains_key("admitted_scopes"));
         assert_eq!(value["state"], "succeeded");
         assert_eq!(value["parent_request_id"], "req-1");
     }

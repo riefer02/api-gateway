@@ -12,6 +12,9 @@ versions follow [Semantic Versioning](https://semver.org).
   resumable approval event feed at `GET /approvals/events`.
 - Assembled-image CI smoke, scheduled recovery and queue checks, and a local
   read-only integration proof with Keycloak and PostgREST.
+- Tenant-scoped reconciliation for external action attempts without a confirmed result.
+- A populated runtime migration check, a logical restore drill, and a reusable
+  configured-target read-only release canary.
 
 ### Changed
 
@@ -21,10 +24,14 @@ versions follow [Semantic Versioning](https://semver.org).
 - Approval-gated actions dispatch individually and persist receipts before the
   job advances. Recovery honors durable results at the attempt limit. An
   unconfirmed action that requires reconciliation stops the job.
+- The runtime saves the original scope grant at admission and enforces it
+  alongside current scope and approval rules at dispatch.
 
 ### Fixed
 
 - The reference connector completes empty and single-page list and search results.
+- Replayed job submissions emit admission evidence and counters only on the
+  original creation. Retention preserves unresolved approval consumptions.
 
 ## [0.2.1] - 2026-12-02
 

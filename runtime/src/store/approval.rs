@@ -84,8 +84,6 @@ pub enum AdmissionError {
     NotRunning,
     #[error("requester does not own the job")]
     Requester,
-    #[error("an existing job has no approval")]
-    MissingApproval,
     #[error("the requester cannot approve their own action")]
     SelfApproval,
     #[error("database: {0}")]
@@ -181,11 +179,23 @@ pub trait ApprovalStore: Send + Sync {
 
 #[async_trait]
 pub trait AdmissionStore: Send + Sync {
+    async fn create_with_approval_status(
+        &self,
+        new: NewJob,
+        spec: ApprovalSpec,
+    ) -> Result<(super::JobCreation, Option<ApprovalRecord>), AdmissionError>;
+
+    #[cfg(test)]
     async fn create_with_approval(
         &self,
         new: NewJob,
         spec: ApprovalSpec,
-    ) -> Result<(Job, ApprovalRecord), AdmissionError>;
+    ) -> Result<(Job, ApprovalRecord), AdmissionError> {
+        let (creation, record) = self
+            .create_with_approval_status(new, spec)
+            .await?;
+        Ok((creation.job, record.expect("new gated job has an approval")))
+    }
 
     async fn decide_and_resume(
         &self,
@@ -1502,11 +1512,11 @@ impl ApprovalStore for PgApprovalStore {
 /// the Postgres adapter verifies it against `jobs` in the same transaction.
 #[async_trait]
 impl AdmissionStore for PgApprovalStore {
-    async fn create_with_approval(
+    async fn create_with_approval_status(
         &self,
         new: NewJob,
         spec: ApprovalSpec,
-    ) -> Result<(Job, ApprovalRecord), AdmissionError> {
+    ) -> Result<(super::JobCreation, Option<ApprovalRecord>), AdmissionError> {
         let now = OffsetDateTime::now_utc();
         if spec.expires_at <= now {
             return Err(ApprovalError::Invalid("expires_at must be in the future").into());
@@ -1520,19 +1530,13 @@ impl AdmissionStore for PgApprovalStore {
             self.tenant_job_limit,
         )
         .await?;
-        let job = outcome.job;
+        let job = &outcome.job;
 
-        // An idempotent replay already has its job and (if it was gated) its
-        // approval. Never create a second request for the same admission.
+        // A replay keeps the original admission, including when the current
+        // policy would gate a previously ungated job.
         if !outcome.created {
             transaction.commit().await?;
-            let record = self
-                .for_job(&job.tenant_id, job.id)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or(AdmissionError::MissingApproval)?;
-            return Ok((job, record));
+            return Ok((outcome, None));
         }
         if job.subject.as_deref() != Some(spec.requested_by.sub.as_str()) {
             return Err(AdmissionError::Requester);
@@ -1562,12 +1566,9 @@ impl AdmissionStore for PgApprovalStore {
         )?;
 
         insert_approval_records(&mut transaction, &request, std::slice::from_ref(&action)).await?;
+        let record = record_for(&mut transaction, request).await?;
         transaction.commit().await?;
-
-        let record = self
-            .get(&job.tenant_id, request.id)
-            .await?;
-        Ok((job, record))
+        Ok((outcome, Some(record)))
     }
 
     async fn decide_and_resume(
@@ -2326,6 +2327,8 @@ impl ApprovalStore for InMemoryApprovalStore {
         Ok(records)
     }
 }
+
+pub mod reconciliation;
 
 #[cfg(test)]
 mod tests;

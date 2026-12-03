@@ -395,11 +395,16 @@ belong to the downstream system.
 
 Set the same `RUNTIME_TENANT_JOB_LIMIT` on every updated runtime replica. Drain
 older workers before relying on action-by-action dispatch or the active-job cap.
+Before a policy rollout, drain older workers and inspect queued and approval-waiting
+jobs. Scoped work admitted before migration 0020 needs a fresh admission. Adding an
+approval gate also requires fresh admission for previously ungated queued jobs.
+Runtime migrations have a five-minute statement deadline and a five-second lock
+deadline. Rehearse against a recent snapshot before upgrading a large approval history.
 For rollback, remove the new gateway policy fields and drain jobs that need the
 new receipt semantics before replacing the binaries. Export the approval event
-feed before reversing its migration. Reversing the unknown-outcome migration
-leaves its consumptions without a confirmed result. Reconcile those actions
-against the target before retrying.
+feed before reversing its migration. Export the reconciliation receipts before
+reversing migration 0021. Reversing migrations 0019 and 0021 leaves affected
+consumptions without a confirmed result in the approval records.
 
 ## Back up and restore
 
@@ -412,12 +417,29 @@ jobs or approvals, and vice versa.
   `run_state`, and `run_tools` must be in the same snapshot. A ledger restored without its
   `run_state` cannot verify the chain.
 - Runtime: restore jobs, approvals, events, consumptions, checkpoints, and the
-  approval feed from the same snapshot. Resume archiving with the retained feed
-  cursor. Deduplicate by `event_id` if you need to start the export again.
+  approval feed from the same snapshot. With physical recovery, start archiving
+  from an empty cursor if the archive was ahead of the recovery point. Deduplicate
+  by `event_id`.
 - After a restore, run `api-gateway admin ledger verify --tenant <id>` for every tenant
   with sequence routes and compare the restored audit head with the last exported row.
-- Point-in-time recovery is preferable to a logical dump for the ledger and approvals: a
-  logical dump can reorder rows, and the ordering is part of the chain.
+- Prefer point-in-time recovery for the ledger and approvals because their
+  continuity depends on the recovery point.
+
+After a logical runtime restore to a different Postgres cluster, keep runtime
+writers and archive readers paused. The restored feed contains transaction
+IDs from the source cluster. Reassign them on the destination as the table owner.
+
+```bash
+psql "$RUNTIME_DATABASE_URL" -X -v ON_ERROR_STOP=1 \
+  -f scripts/rebase-runtime-approval-feed.sql
+```
+
+The repair preserves event IDs and payloads. Clear the saved archive cursor,
+then resume export when the runtime is back and deduplicate by `event_id`.
+Before starting a runtime that can write to a target, use target-side history
+to account for actions that may have executed after the recovery point. Once
+the runtime is up, verify archive pagination and check the reconciliation queue.
+Run `just test-runtime-restore` to rehearse this on fresh clusters.
 
 ## Rotate an admin token
 
@@ -441,9 +463,35 @@ for continuous archiving. Save the event cursor after committing each page to
 the destination. An empty page can reflect an open database transaction. Retry
 with the same cursor.
 
-For `approval_outcome_unknown`, look up the action ID in the approval record
-and check the target's execution or deduplication history. Use that result to
-decide whether to retry the action, finish recovery, or escalate.
+Use `GET /approvals/reconciliation` to find terminal jobs with unresolved
+consumptions. Filter by `job_id` when investigating a specific cancellation or
+`approval_outcome_unknown` failure. Retention holds the job and its approval
+history until all attempts are resolved.
+
+Confirm that the original attempt can no longer execute and verify the action ID
+against the target's execution or deduplication history. A tenant approver other
+than the requester can then submit the attempt number, `executed` or
+`not_executed`, and a reason to
+`POST /approvals/{approvalId}/items/{actionId}/reconcile`. Use identifiers in the
+reason and keep credentials and target payloads out. The receipt preserves the
+job's terminal state. Escalate if the target cannot establish the result.
+
+## Run the configured-target release canary
+
+Use a short-lived bearer token for a dedicated read-only fixture partition.
+Set `RUNTIME_CANARY_TOKEN` through the deployment's secret mechanism. Point the
+canary at the gateway's configured runtime route to exercise token exchange,
+job admission, worker dispatch, and the connector read.
+
+```bash
+python3 scripts/runtime_canary.py \
+  --base-url https://gateway.example/agent \
+  --expected-outcome 'list: 1 items across 1 page(s)'
+```
+
+The canary fails if the job ends in failure, produces an unexpected outcome, or
+exceeds the deadline. The staging proof uses the same canary with Keycloak and
+PostgREST.
 
 ## Database outage
 

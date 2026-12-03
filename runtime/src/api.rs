@@ -44,6 +44,8 @@ pub struct AppState {
     pub store: Arc<dyn JobStore>,
     pub approvals: Arc<dyn ApprovalStore>,
     pub approval_feed: Option<Arc<dyn crate::store::approval_feed::ApprovalFeed>>,
+    pub reconciliation:
+        Option<Arc<dyn crate::store::approval::reconciliation::ReconciliationStore>>,
     pub admission: Option<Arc<dyn AdmissionStore>>,
     pub policy: ApprovalPolicy,
     pub tokens: Arc<dyn TokenValidator>,
@@ -167,6 +169,11 @@ pub fn api_router(state: AppState) -> Router {
         .route("/approvals", get(pending_approvals))
         .route("/approvals/export", get(export_approvals))
         .route("/approvals/events", get(approval_events))
+        .route("/approvals/reconciliation", get(unresolved_approvals))
+        .route(
+            "/approvals/{id}/items/{action_id}/reconcile",
+            post(reconcile_approval),
+        )
         .route("/approvals/{id}/decision", post(decide_approval))
         .route("/approvals/{id}/revoke", post(revoke_approval))
         .route(
@@ -285,10 +292,11 @@ async fn create_job(
         parent_trace_id,
         parent_span_id,
         parent_trace_flags,
+        admitted_scopes: claims.scopes.clone(),
         idempotency,
     };
 
-    let (job, _approval) = if requires_approval {
+    let creation = if requires_approval {
         let admission = state
             .admission
             .as_ref()
@@ -306,25 +314,31 @@ async fn create_job(
             expires_at: time::OffsetDateTime::now_utc()
                 + time::Duration::seconds(crate::config::duration_seconds(state.policy.ttl)),
         };
-        let (job, approval) = admission
-            .create_with_approval(new, spec)
+        let (creation, approval) = admission
+            .create_with_approval_status(new, spec)
             .await?;
-        emit_approval(
-            &state,
-            &job,
-            &approval,
-            "requested",
-            "runtime.job.approval_requested",
-            job.actor.clone(),
-            0,
-        );
-        metrics::counter!(metric_names::APPROVALS_REQUESTED_TOTAL).increment(1);
-        (job, Some(approval))
+        if let Some(approval) = approval {
+            emit_approval(
+                &state,
+                &creation.job,
+                &approval,
+                "requested",
+                "runtime.job.approval_requested",
+                creation.job.actor.clone(),
+                0,
+            );
+            metrics::counter!(metric_names::APPROVALS_REQUESTED_TOTAL).increment(1);
+        }
+        creation
     } else {
-        (state.store.create(new).await?, None)
+        state
+            .store
+            .create_with_status(new)
+            .await?
     };
 
-    if job.state != crate::domain::JobState::AwaitingApproval {
+    let job = creation.job;
+    if creation.created && job.state != crate::domain::JobState::AwaitingApproval {
         state
             .evidence
             .emit(&JobEvidence::for_job(
@@ -496,6 +510,71 @@ async fn approval_events(
         .after(&claims.tenant_id, after, query.limit)
         .await?;
     Ok(Json(events))
+}
+
+#[derive(serde::Deserialize)]
+struct ReconciliationQuery {
+    job_id: Option<Uuid>,
+    #[serde(default = "default_limit")]
+    limit: u32,
+}
+
+async fn unresolved_approvals(
+    State(state): State<AppState>,
+    Authenticated(claims): Authenticated,
+    query: Result<Query<ReconciliationQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Vec<crate::store::approval::reconciliation::UnresolvedAction>>, ApiError> {
+    require_approver(&state, &claims)?;
+    let Query(query) = query.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    let store = state
+        .reconciliation
+        .as_ref()
+        .ok_or_else(ApiError::unavailable)?;
+    Ok(Json(
+        store
+            .unresolved(&claims.tenant_id, query.job_id, query.limit)
+            .await?,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconciliationRequest {
+    attempt: u32,
+    outcome: crate::store::approval::reconciliation::VerifiedOutcome,
+    reason: String,
+}
+
+async fn reconcile_approval(
+    State(state): State<AppState>,
+    Authenticated(claims): Authenticated,
+    Path((id, action_id)): Path<(String, String)>,
+    body: Result<Json<ReconciliationRequest>, JsonRejection>,
+) -> Result<Json<crate::domain::ApprovalEvent>, ApiError> {
+    require_approver(&state, &claims)?;
+    let request = json_body(body)?;
+    let approval_id = parse_id(&id)?;
+    let action_id = crate::domain::ActionId::try_from(action_id)?;
+    let store = state
+        .reconciliation
+        .as_ref()
+        .ok_or_else(ApiError::unavailable)?;
+    let resolution = crate::store::approval::reconciliation::Reconciliation {
+        action_id,
+        attempt: request.attempt,
+        outcome: request.outcome,
+        actor: Actor {
+            sub: claims.subject,
+            iss: Some(claims.issuer),
+        },
+        reason: request.reason,
+        now: time::OffsetDateTime::now_utc(),
+    };
+    Ok(Json(
+        store
+            .reconcile(&claims.tenant_id, approval_id, resolution)
+            .await?,
+    ))
 }
 
 #[derive(serde::Deserialize)]
@@ -1004,9 +1083,6 @@ impl From<AdmissionError> for ApiError {
             AdmissionError::Requester => Self::forbidden("requester does not own the job"),
             AdmissionError::SelfApproval => {
                 Self::forbidden("the requester cannot approve their own action")
-            }
-            AdmissionError::MissingApproval => {
-                Self::conflict("existing job has no approval record")
             }
             AdmissionError::Database(_) => Self::unavailable(),
         }

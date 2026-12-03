@@ -312,9 +312,48 @@ def release_smoke() -> None:
         if [event["kind"] for event in events] == expected:
             assert len({event["event_id"] for event in events}) == len(expected)
             assert events[-1]["detail"]["action_id"] == events[-2]["detail"]["action_id"]
+            reconcile_cancelled_job(base, owner, approver)
             return
         time.sleep(0.25)
     raise AssertionError("approval feed did not contain the complete lifecycle")
+
+
+def reconcile_cancelled_job(base: str, owner: str, approver: str) -> None:
+    reset()
+    chaos("slow", delay_ms=5000)
+    record_id = "cancellation-fixture"
+    job_id = create_job(owner, "invoice.update", {"tool": "get", "id": record_id}, base)
+    status, records = http("GET", f"{base}/jobs/{job_id}/approvals", token=approver)
+    assert status == 200 and len(records) == 1, f"approval history failed ({status})"
+    approval_id = records[0]["request"]["id"]
+    status, _ = http("POST", f"{base}/approvals/{approval_id}/decision",
+                     {"decision": "allow"}, token=approver)
+    assert status == 202, f"approval decision failed ({status})"
+    deadline = time.monotonic() + 15
+    while not (effects := stats()["stats"]["effects"]):
+        assert time.monotonic() < deadline, "the cancellable action did not dispatch"
+        time.sleep(0.05)
+
+    status, job = http("DELETE", f"{base}/jobs/{job_id}", token=owner)
+    assert status == 202 and job["state"] == "cancelled", "job was not cancelled during dispatch"
+    queue = f"{base}/approvals/reconciliation?job_id={job_id}"
+    status, attempts = http("GET", queue, token=approver)
+    assert status == 200 and len(attempts) == 1, "cancelled attempt missing from reconciliation queue"
+    attempt = attempts[0]
+    action_id = attempt["action_id"]
+    assert effects == {f"{action_id}:get:{record_id}": record_id}, (
+        "target evidence does not match the consumed action"
+    )
+    path = f"{base}/approvals/{approval_id}/items/{urllib.parse.quote(action_id, safe='')}/reconcile"
+    verification = {"attempt": attempt["attempt"], "outcome": "executed", "reason": "Target fixture observed"}
+    assert http("POST", path, verification, token=owner)[0] == 403
+    status, receipt = http("POST", path, verification, token=approver)
+    assert status == 200 and receipt["kind"] == "reconciled_executed", "missing verification receipt"
+    assert isinstance(receipt["happened_at"], str), "receipt timestamp is not a date-time string"
+    assert http("POST", path, verification, token=approver)[0] == 409
+    assert http("GET", queue, token=approver) == (200, [])
+    assert get_job(owner, job_id, base)["state"] == "cancelled"
+    assert stats()["stats"]["requests"] == 1, "reconciling an action redispatched it"
 
 
 def queue_measurement() -> None:

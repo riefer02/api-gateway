@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::{Cancellation, Claim, JobStore, StoreError};
+use super::{Cancellation, Claim, JobCreation, JobStore, StoreError};
 use crate::domain::{Idempotency, Job, JobState, NewJob, Progress, Transition};
 
 #[derive(Clone, Debug)]
@@ -52,7 +52,7 @@ impl InMemoryJobStore {
 
 #[async_trait]
 impl JobStore for InMemoryJobStore {
-    async fn create(&self, new: NewJob) -> Result<Job, StoreError> {
+    async fn create_with_status(&self, new: NewJob) -> Result<JobCreation, StoreError> {
         if new.idempotency.is_some() && new.subject.is_none() {
             return Err(StoreError::Store(sqlx::Error::Protocol(
                 "idempotent admission requires a subject".to_owned(),
@@ -77,7 +77,10 @@ impl JobStore for InMemoryJobStore {
                     .as_ref()
                     .is_some_and(|stored| stored.request_hash == idempotency.request_hash)
             {
-                Ok(existing.job.clone())
+                Ok(JobCreation {
+                    job: existing.job.clone(),
+                    created: false,
+                })
             } else {
                 Err(StoreError::IdempotencyConflict)
             };
@@ -101,6 +104,7 @@ impl JobStore for InMemoryJobStore {
             tenant_id: new.tenant_id,
             customer_id: new.customer_id,
             subject: new.subject,
+            admitted_scopes: Some(new.admitted_scopes),
             actor: new.actor,
             parent_request_id: new.parent_request_id,
             parent_trace_id: new.parent_trace_id,
@@ -127,7 +131,7 @@ impl JobStore for InMemoryJobStore {
             },
         );
 
-        Ok(job)
+        Ok(JobCreation { job, created: true })
     }
 
     async fn get(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError> {
@@ -455,6 +459,7 @@ mod tests {
             parent_trace_id: None,
             parent_span_id: None,
             parent_trace_flags: None,
+            admitted_scopes: Vec::new(),
             idempotency: None,
         }
     }

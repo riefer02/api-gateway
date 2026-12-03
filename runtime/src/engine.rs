@@ -156,6 +156,7 @@ mod tests {
             tenant_id: "acme".to_owned(),
             customer_id: None,
             subject: None,
+            admitted_scopes: None,
             actor: None,
             parent_request_id: None,
             parent_trace_id: None,

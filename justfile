@@ -74,7 +74,7 @@ test-db-runtime:
     : "${RUNTIME_DATABASE_URL:?RUNTIME_DATABASE_URL is not set: point it at the runtime database}"; \
     cd runtime && cargo test --all-targets --all-features --locked
 
-# Apply, reverse, and re-apply every runtime migration in a throwaway schema.
+# Apply, reverse, and re-apply every gateway migration in a throwaway schema.
 test-migrations:
     @set -a; if [ -f .env ]; then . ./.env; fi; set +a; \
     : "${DATABASE_URL:?DATABASE_URL is not set: point it at the gateway database}"; \
@@ -84,6 +84,10 @@ test-migrations-runtime:
     @set -a; if [ -f .env ]; then . ./.env; fi; set +a; \
     : "${RUNTIME_DATABASE_URL:?RUNTIME_DATABASE_URL is not set: point it at the runtime database}"; \
     ./scripts/check-runtime-migrations.sh
+
+# Restore retained jobs and approval events into a fresh test cluster.
+test-runtime-restore:
+    bash scripts/check-runtime-restore.sh
 
 deny-runtime:
     cd runtime && cargo deny --all-features --config ../deny.toml check

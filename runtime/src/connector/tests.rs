@@ -26,6 +26,7 @@ fn job(input: Value, checkpoint: Option<Value>) -> Job {
         tenant_id: "acme".to_owned(),
         customer_id: None,
         subject: Some("user-1".to_owned()),
+        admitted_scopes: None,
         actor: None,
         parent_request_id: None,
         parent_trace_id: None,

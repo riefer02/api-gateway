@@ -131,6 +131,9 @@ pub struct Job {
     pub customer_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
+    /// Verified token scopes at admission. None identifies a legacy job.
+    #[serde(skip)]
+    pub admitted_scopes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<Actor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,6 +192,7 @@ pub struct NewJob {
     pub parent_trace_id: Option<String>,
     pub parent_span_id: Option<String>,
     pub parent_trace_flags: Option<u8>,
+    pub admitted_scopes: Vec<String>,
     pub idempotency: Option<Idempotency>,
 }
 

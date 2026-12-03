@@ -33,7 +33,7 @@ paths:
       description: |
         The runtime records the caller's tenant, subject, actor, and the parent
         gateway request. `Idempotency-Key` makes a retried admission return the
-        same job instead of starting a second one.
+        same job with its original grant. A replay emits no additional admission evidence.
 
         A job type in the deployment's approval policy is admitted as
         `awaiting_approval`; it does not run until an approver decides.
@@ -114,6 +114,61 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           description: The item was already decided, expired, or is not actionable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /approvals/{approvalId}/items/{actionId}/reconcile:
+    parameters:
+      - $ref: "#/components/parameters/ApprovalId"
+      - $ref: "#/components/parameters/ActionId"
+    post:
+      operationId: reconcileApprovalAttempt
+      summary: Record the verified result of an uncertain action on a terminal job.
+      description: |
+        Requires a tenant approver other than the requester. Verify the result
+        against the target before submitting it. The append-only receipt
+        resolves the retention hold for this attempt and leaves the job state
+        unchanged.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [attempt, outcome, reason]
+              properties:
+                attempt:
+                  type: integer
+                  minimum: 0
+                  maximum: 2147483647
+                outcome:
+                  type: string
+                  enum: [executed, not_executed]
+                reason:
+                  type: string
+                  minLength: 1
+                  maxLength: 1024
+      responses:
+        "200":
+          description: Verification receipt.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApprovalEvent"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The attempt is already resolved or is ineligible for reconciliation.
           content:
             application/json:
               schema:
@@ -285,6 +340,61 @@ paths:
                     detail:
                       type: object
                       additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /approvals/reconciliation:
+    get:
+      operationId: listApprovalReconciliationQueue
+      summary: List terminal jobs with consumed actions that lack a confirmed result.
+      description: Requires the tenant approver role. Results are ordered by consumption time, oldest first.
+      parameters:
+        - name: job_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        "200":
+          description: Unresolved action attempts.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [job_id, approval_id, action_id, attempt, consumed_at, job_state]
+                  properties:
+                    job_id:
+                      type: string
+                      format: uuid
+                    approval_id:
+                      type: string
+                      format: uuid
+                    action_id:
+                      type: string
+                    attempt:
+                      type: integer
+                      minimum: 0
+                    consumed_at:
+                      type: string
+                      format: date-time
+                    job_state:
+                      type: string
+                      enum: [succeeded, failed, cancelled, expired]
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -824,7 +934,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [expired, revoked, outcome_succeeded, outcome_failed, outcome_unknown]
+          enum: [expired, revoked, outcome_succeeded, outcome_failed, outcome_unknown, reconciled_executed, reconciled_not_executed]
         actor:
           oneOf:
             - $ref: "#/components/schemas/Actor"

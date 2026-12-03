@@ -19,6 +19,7 @@ fn new_job() -> NewJob {
         parent_trace_id: None,
         parent_span_id: None,
         parent_trace_flags: None,
+        admitted_scopes: Vec::new(),
         idempotency: None,
     }
 }
@@ -31,8 +32,10 @@ fn config() -> WorkerConfig {
         lease: Duration::from_secs(30),
         max_attempts: 3,
         approval_ttl: Duration::from_secs(86_400),
+        approval_types: Default::default(),
         policy_version: "runtime-v1".to_owned(),
         action_scopes: HashMap::new(),
+        required_scopes: Vec::new(),
     }
 }
 
@@ -688,8 +691,10 @@ async fn a_job_over_the_attempt_cap_fails_without_executing() {
         lease: Duration::from_secs(30),
         max_attempts: 1,
         approval_ttl: Duration::from_secs(86_400),
+        approval_types: Default::default(),
         policy_version: "runtime-v1".to_owned(),
         action_scopes: HashMap::new(),
+        required_scopes: Vec::new(),
     };
     let engine = Engine::new(Arc::new(EchoConnector));
     let evidence = RecordingSink::new();
@@ -764,8 +769,10 @@ async fn a_long_job_renews_its_lease_while_executing() {
         lease: Duration::from_millis(30),
         max_attempts: 3,
         approval_ttl: Duration::from_secs(86_400),
+        approval_types: Default::default(),
         policy_version: "runtime-v1".to_owned(),
         action_scopes: HashMap::new(),
+        required_scopes: Vec::new(),
     };
 
     assert!(
@@ -807,8 +814,10 @@ async fn a_hung_connector_times_out_and_fails_the_job() {
         lease: Duration::from_secs(30),
         max_attempts: 3,
         approval_ttl: Duration::from_secs(86_400),
+        approval_types: Default::default(),
         policy_version: "runtime-v1".to_owned(),
         action_scopes: HashMap::new(),
+        required_scopes: Vec::new(),
     };
 
     assert!(
@@ -1107,4 +1116,155 @@ async fn recovery_reconciles_receipts_before_spending_another_attempt() {
             assert_eq!(record.events[0].kind, ApprovalEventKind::OutcomeUnknown);
         }
     }
+}
+
+#[tokio::test]
+async fn queued_jobs_cannot_gain_scopes_from_a_rollout() {
+    let store = InMemoryJobStore::new();
+    let approvals = InMemoryApprovalStore::new();
+    let engine = Engine::new(Arc::new(PanicConnector));
+    let evidence = RecordingSink::new();
+    let mut job = new_job();
+    job.admitted_scopes = vec!["data:read".to_owned()];
+    let job = store
+        .create(job)
+        .await
+        .expect("admit before policy changes");
+
+    let config = WorkerConfig {
+        required_scopes: vec!["data:write".to_owned()],
+        ..config()
+    };
+    process_one(&store, &approvals, None, &engine, &evidence, &config)
+        .await
+        .expect("process");
+    let terminal = store
+        .get(&job.tenant_id, job.id)
+        .await
+        .expect("job");
+    assert_eq!(
+        terminal
+            .error
+            .expect("missing scope")
+            .code,
+        "approval_scope_changed"
+    );
+    assert_eq!(evidence.outcomes(), ["failed"]);
+}
+
+#[tokio::test]
+async fn a_queued_job_obeys_an_approval_gate_added_after_admission() {
+    let store = InMemoryJobStore::new();
+    let approvals = InMemoryApprovalStore::new();
+    let engine = Engine::new(Arc::new(PanicConnector));
+    let evidence = RecordingSink::new();
+    let job = store
+        .create(new_job())
+        .await
+        .expect("admit");
+    let config = WorkerConfig {
+        approval_types: HashSet::from([job.job_type.clone()]),
+        ..config()
+    };
+
+    process_one(&store, &approvals, None, &engine, &evidence, &config)
+        .await
+        .expect("process");
+    let terminal = store
+        .get(&job.tenant_id, job.id)
+        .await
+        .expect("job");
+    assert_eq!(
+        terminal
+            .error
+            .expect("missing approval")
+            .code,
+        "approval_required"
+    );
+    assert_eq!(evidence.outcomes(), ["failed"]);
+}
+
+#[tokio::test]
+async fn newly_required_action_scopes_need_a_new_approval() {
+    let store = InMemoryJobStore::new();
+    let approvals = InMemoryApprovalStore::new();
+    let engine = Engine::new(Arc::new(PanicConnector));
+    let evidence = RecordingSink::new();
+    let mut new = new_job();
+    new.admitted_scopes = vec!["data:read".to_owned(), "data:write".to_owned()];
+    let job = store.create(new).await.expect("admit");
+    let now = time::OffsetDateTime::now_utc();
+    let action = ActionIntent::new(
+        job.id,
+        "job",
+        0,
+        job.job_type.clone(),
+        job.input.clone(),
+        None,
+        vec![RiskClass::ArtifactWrite],
+        "policy-1",
+        now,
+    )
+    .expect("action")
+    .with_scopes(vec!["data:read".to_owned()])
+    .expect("original requirements");
+    let record = approvals
+        .create(NewApproval {
+            job_id: job.id,
+            tenant_id: job.tenant_id.clone(),
+            customer_id: None,
+            mode: ApprovalMode::Single,
+            actions: vec![action],
+            requested_by: Actor {
+                sub: "user-1".to_owned(),
+                iss: None,
+            },
+            created_at: now,
+            expires_at: now + time::Duration::hours(1),
+        })
+        .await
+        .expect("approval");
+    approvals
+        .decide(
+            &job.tenant_id,
+            record.request.id,
+            now,
+            Actor {
+                sub: "approver".to_owned(),
+                iss: None,
+            },
+            Decision::Allow,
+            None,
+        )
+        .await
+        .expect("allow");
+    let config = WorkerConfig {
+        approval_types: HashSet::from([job.job_type.clone()]),
+        action_scopes: HashMap::from([(job.job_type.clone(), vec!["data:write".to_owned()])]),
+        ..config()
+    };
+
+    process_one(&store, &approvals, None, &engine, &evidence, &config)
+        .await
+        .expect("process");
+    let terminal = store
+        .get(&job.tenant_id, job.id)
+        .await
+        .expect("job");
+    assert_eq!(
+        terminal
+            .error
+            .expect("outdated approval")
+            .code,
+        "approval_scope_changed"
+    );
+    assert!(
+        approvals
+            .get(&job.tenant_id, record.request.id)
+            .await
+            .expect("record")
+            .consumptions
+            .is_empty()
+    );
+    assert_eq!(evidence.outcomes(), ["failed"]);
 }

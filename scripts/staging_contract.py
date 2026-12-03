@@ -11,6 +11,7 @@ import time
 from uuid import uuid4
 
 from chaos_smoke import ROOT, create_job, http, wait_for, wait_job
+from runtime_canary import run_canary
 
 ISSUER = "http://keycloak:8080/realms/railgate-proof"
 IDP = "http://127.0.0.1:18085/realms/railgate-proof/protocol/openid-connect"
@@ -157,10 +158,8 @@ def prove() -> None:
                      {"type": "records.read", "input": {"tool": "list"}}, token=limited)
     assert status == 403, "job admission accepted missing read scope"
 
-    job_id = create_job(first, "records.read", {"tool": "list", "limit": 5}, base)
-    result = wait_job(first, job_id, {"succeeded", "failed"}, base=base)
-    assert result["state"] == "succeeded" and result["customer_id"] == "customer-a", result
-    assert "1 items across 1 page(s)" in result["outcome"], result
+    result = run_canary(base, first, "list: 1 items across 1 page(s)")
+    assert result["customer_id"] == "customer-a", "runtime canary used the wrong customer grant"
 
     wrong_partition = create_job(second, "records.read", {"tool": "list", "limit": 5}, base)
     rejected = wait_job(second, wrong_partition, {"succeeded", "failed"}, base=base)

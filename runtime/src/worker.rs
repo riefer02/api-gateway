@@ -2,7 +2,7 @@
 //! replicas until the slice proves it needs per-process fan-out.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -35,8 +35,10 @@ pub struct WorkerConfig {
     pub lease: Duration,
     pub max_attempts: u32,
     pub approval_ttl: Duration,
+    pub approval_types: HashSet<String>,
     pub policy_version: String,
     pub action_scopes: HashMap<String, Vec<String>>,
+    pub required_scopes: Vec<String>,
 }
 
 /// A monotonic liveness signal. A long job is bounded by `job_timeout`, which
@@ -172,6 +174,54 @@ pub async fn process_one(
         finish(store, evidence, config, &job, &claim, transition).await?;
         metrics::histogram!(metric_names::JOB_DURATION_SECONDS)
             .record(started.elapsed().as_secs_f64());
+        return Ok(true);
+    }
+
+    if pending.is_none()
+        && config
+            .approval_types
+            .contains(&job.job_type)
+    {
+        finish(
+            store,
+            evidence,
+            config,
+            &job,
+            &claim,
+            Transition::failed(
+                "approval_required",
+                "the current policy requires an approval for this job type",
+            ),
+        )
+        .await?;
+        return Ok(true);
+    }
+
+    let action_requirements = config
+        .action_scopes
+        .get(&job.job_type)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let ceiling = job
+        .admitted_scopes
+        .as_deref()
+        .unwrap_or_default();
+    if !permits_scopes(ceiling, &config.required_scopes)
+        || !permits_scopes(ceiling, action_requirements)
+        || pending.as_ref().is_some_and(|actions| {
+            actions.iter().any(|used| {
+                !permits_scopes(ceiling, &used.action.scopes)
+                    || !permits_scopes(&used.action.scopes, action_requirements)
+            })
+        })
+    {
+        finish(
+            store, evidence, config, &job, &claim,
+            Transition::failed(
+                "approval_scope_changed",
+                "current or approved scopes exceed the job's admission grant or require a new approval",
+            ),
+        ).await?;
         return Ok(true);
     }
 
@@ -398,7 +448,17 @@ pub async fn process_one(
                     .await?;
                     break;
                 } else {
-                    match park_for_approval(admission, evidence, config, &job, &claim, plan).await {
+                    match park_for_approval(
+                        admission,
+                        evidence,
+                        config,
+                        &job,
+                        &claim,
+                        plan,
+                        action_requirements,
+                    )
+                    .await
+                    {
                         Ok(()) => {
                             metrics::histogram!(metric_names::JOB_DURATION_SECONDS)
                                 .record(started.elapsed().as_secs_f64());
@@ -646,6 +706,12 @@ async fn handle_approval_error(
     Ok(())
 }
 
+fn permits_scopes(ceiling: &[String], required: &[String]) -> bool {
+    required
+        .iter()
+        .all(|scope| ceiling.contains(scope))
+}
+
 async fn park_for_approval(
     admission: Option<&dyn AdmissionStore>,
     evidence: &dyn EvidenceSink,
@@ -653,17 +719,13 @@ async fn park_for_approval(
     job: &Job,
     claim: &Claim,
     plan: Vec<PlannedAction>,
+    action_requirements: &[String],
 ) -> Result<(), String> {
     let admission = admission.ok_or_else(|| "approval admission is not configured".to_owned())?;
     if plan.is_empty() {
         return Err("connector requested approval without an action".to_owned());
     }
     let now = time::OffsetDateTime::now_utc();
-    let scopes = config
-        .action_scopes
-        .get(&job.job_type)
-        .cloned()
-        .unwrap_or_default();
     let mut actions = Vec::with_capacity(plan.len());
     for planned in plan {
         let action = ActionIntent::new(
@@ -677,7 +739,7 @@ async fn park_for_approval(
             config.policy_version.clone(),
             now,
         )
-        .and_then(|action| action.with_scopes(scopes.clone()))
+        .and_then(|action| action.with_scopes(action_requirements.to_vec()))
         .map_err(|error| format!("invalid approval plan: {error}"))?;
         actions.push(action);
     }

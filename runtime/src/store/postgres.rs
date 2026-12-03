@@ -8,13 +8,13 @@ use sqlx::{PgPool, Postgres, Row, postgres::PgRow, types::Json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{Cancellation, Claim, JobStore, StoreError};
+use super::{Cancellation, Claim, JobCreation, JobStore, StoreError};
 use crate::domain::{Actor, Job, JobError, JobState, NewJob, Progress, Transition};
 
 pub(crate) const COLUMNS: &str = "id, tenant_id, job_type, state, customer_id, subject, actor, \
      parent_request_id, parent_trace_id, parent_span_id, parent_trace_flags, input, \
      outcome, error_code, error_message, progress, created_at, updated_at, attempts, \
-     lease_id, checkpoint";
+     lease_id, checkpoint, admitted_scopes";
 
 #[derive(Clone)]
 pub struct PgJobStore {
@@ -36,15 +36,16 @@ impl PgJobStore {
 
     /// Embeds `runtime/migrations` at build time and applies what is pending.
     pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+        // Backfills have a larger statement budget than API requests. Closing
+        // this session keeps the migration settings out of the serving pool.
+        let mut connection = pool.acquire().await?.detach();
+        sqlx::raw_sql("SET statement_timeout = '5min'; SET lock_timeout = '5s'")
+            .execute(&mut connection)
+            .await?;
         sqlx::migrate!("./migrations")
-            .run(pool)
+            .run(&mut connection)
             .await
     }
-}
-
-pub(crate) struct CreateOutcome {
-    pub job: Job,
-    pub created: bool,
 }
 
 impl PgJobStore {
@@ -57,7 +58,7 @@ impl PgJobStore {
         new: &NewJob,
         state: JobState,
         tenant_job_limit: u32,
-    ) -> Result<CreateOutcome, StoreError> {
+    ) -> Result<JobCreation, StoreError> {
         let id = Uuid::new_v4();
         let actor = new
             .actor
@@ -106,8 +107,8 @@ impl PgJobStore {
             "INSERT INTO jobs
              (id, tenant_id, job_type, state, customer_id, subject, actor,
               parent_request_id, parent_trace_id, parent_span_id, parent_trace_flags,
-              input, idempotency_key, request_hash)
-             VALUES ($1, $2, $3, $14, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+              input, idempotency_key, request_hash, admitted_scopes)
+             VALUES ($1, $2, $3, $14, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $15)
              ON CONFLICT (tenant_id, subject, idempotency_key)
                  WHERE idempotency_key IS NOT NULL
                  DO NOTHING
@@ -127,11 +128,12 @@ impl PgJobStore {
         .bind(idempotency_key)
         .bind(request_hash.clone())
         .bind(state.as_str())
+        .bind(&new.admitted_scopes)
         .fetch_optional(&mut **transaction)
         .await?;
 
         if let Some(row) = row {
-            return Ok(CreateOutcome {
+            return Ok(JobCreation {
                 job: row_to_job(&row)?,
                 created: true,
             });
@@ -161,7 +163,7 @@ impl PgJobStore {
         let stored_hash: Option<Vec<u8>> = existing.try_get("request_hash")?;
         let job = row_to_job(&existing)?;
         if stored_hash.as_deref() == request_hash.as_deref() && job.customer_id == new.customer_id {
-            Ok(CreateOutcome {
+            Ok(JobCreation {
                 job,
                 created: false,
             })
@@ -173,7 +175,7 @@ impl PgJobStore {
 
 #[async_trait]
 impl JobStore for PgJobStore {
-    async fn create(&self, new: NewJob) -> Result<Job, StoreError> {
+    async fn create_with_status(&self, new: NewJob) -> Result<JobCreation, StoreError> {
         let mut transaction = self.pool.begin().await?;
         let outcome = Self::create_in(
             &mut transaction,
@@ -184,7 +186,7 @@ impl JobStore for PgJobStore {
         .await?;
         transaction.commit().await?;
 
-        Ok(outcome.job)
+        Ok(outcome)
     }
 
     async fn get(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError> {
@@ -426,6 +428,9 @@ impl JobStore for PgJobStore {
              WHERE state IN ('succeeded', 'failed', 'cancelled', 'expired')
                AND updated_at < now() - ($1::bigint * interval '1 second')
                AND NOT EXISTS (
+                   SELECT 1 FROM unresolved_approval_consumptions u WHERE u.job_id = jobs.id
+               )
+               AND NOT EXISTS (
                    SELECT 1 FROM approval_requests r
                    WHERE r.job_id = jobs.id
                      AND ($2::bigint IS NULL
@@ -588,6 +593,7 @@ pub(crate) fn row_to_job(row: &PgRow) -> Result<Job, sqlx::Error> {
         tenant_id: row.try_get("tenant_id")?,
         customer_id: row.try_get("customer_id")?,
         subject: row.try_get("subject")?,
+        admitted_scopes: row.try_get("admitted_scopes")?,
         actor,
         parent_request_id: row.try_get("parent_request_id")?,
         parent_trace_id: row.try_get("parent_trace_id")?,
@@ -670,6 +676,7 @@ mod tests {
             parent_trace_id: None,
             parent_span_id: None,
             parent_trace_flags: None,
+            admitted_scopes: Vec::new(),
             idempotency: None,
         }
     }
@@ -2009,6 +2016,173 @@ mod tests {
             jobs.get(&tenant, late_job.id)
                 .await
                 .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_consumption_is_retained_until_reconciled() {
+        use crate::domain::ApprovalEventKind;
+        use crate::store::approval::reconciliation::{
+            Reconciliation, ReconciliationStore, VerifiedOutcome,
+        };
+        use crate::store::approval_feed::{ApprovalFeed, PgApprovalFeed};
+
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let jobs = PgJobStore::new(pool.clone());
+        let approvals = PgApprovalStore::new(pool.clone());
+        let feed = PgApprovalFeed::new(pool);
+        let tenant = "reconciliation";
+        let mut new = new_job(tenant);
+        new.admitted_scopes = vec!["records:write".to_owned()];
+        new.idempotency = Some(Idempotency {
+            key: "stable-key".to_owned(),
+            request_hash: [3; 32],
+        });
+        let (creation, approval) = approvals
+            .create_with_approval_status(new.clone(), approval_spec())
+            .await
+            .expect("admit");
+        assert!(creation.created);
+        let job = creation.job;
+        assert_eq!(
+            job.admitted_scopes.as_deref(),
+            Some(new.admitted_scopes.as_slice())
+        );
+        let approval = approval.expect("new approval");
+        let approval_id = approval.request.id;
+        let action = &approval.items[0].action;
+        new.admitted_scopes
+            .push("new:scope".to_owned());
+        let (replay, receipt) = approvals
+            .create_with_approval_status(new, approval_spec())
+            .await
+            .expect("replay");
+        assert!(!replay.created && receipt.is_none());
+        assert_eq!(replay.job.id, job.id);
+        assert_eq!(replay.job.admitted_scopes, job.admitted_scopes);
+        let events = feed
+            .after(tenant, (0, 0), 20)
+            .await
+            .expect("feed");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "requested");
+
+        let now = OffsetDateTime::now_utc();
+        let actor = Actor {
+            sub: "approver".to_owned(),
+            iss: None,
+        };
+        approvals
+            .decide_and_resume(
+                tenant,
+                approval_id,
+                now,
+                actor.clone(),
+                Decision::Allow,
+                None,
+            )
+            .await
+            .expect("allow");
+        let claimed = jobs
+            .claim_next("worker", Duration::from_secs(30))
+            .await
+            .expect("claim")
+            .expect("job");
+        approvals
+            .consume(
+                tenant,
+                approval_id,
+                now,
+                action,
+                claimed.attempts,
+                &Claim {
+                    worker_id: "worker".to_owned(),
+                    lease_id: claimed.lease_id,
+                },
+            )
+            .await
+            .expect("consume");
+        assert!(
+            approvals
+                .unresolved(tenant, None, 5)
+                .await
+                .expect("active queue")
+                .is_empty()
+        );
+        jobs.cancel(tenant, job.id)
+            .await
+            .expect("cancel");
+        let unresolved = approvals
+            .unresolved(tenant, Some(job.id), 5)
+            .await
+            .expect("queue");
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(unresolved[0].action_id, action.id.as_str());
+        assert_eq!(unresolved[0].job_state, JobState::Cancelled);
+        assert!(
+            approvals
+                .unresolved("other", None, 5)
+                .await
+                .expect("tenant isolation")
+                .is_empty()
+        );
+        assert_eq!(
+            jobs.prune_terminal(Duration::ZERO, Some(Duration::ZERO))
+                .await
+                .expect("retain"),
+            0
+        );
+
+        let resolve = || Reconciliation {
+            action_id: action.id.clone(),
+            attempt: claimed.attempts,
+            outcome: VerifiedOutcome::Executed,
+            actor: actor.clone(),
+            reason: "Verified receipt in the target".to_owned(),
+            now: OffsetDateTime::now_utc(),
+        };
+        let event = approvals
+            .reconcile(tenant, approval_id, resolve())
+            .await
+            .expect("reconcile");
+        assert_eq!(event.kind, ApprovalEventKind::ReconciledExecuted);
+        assert!(matches!(
+            approvals
+                .reconcile(tenant, approval_id, resolve())
+                .await,
+            Err(ApprovalStoreError::Approval(
+                ApprovalError::OutcomeAlreadyRecorded
+            ))
+        ));
+        assert!(
+            approvals
+                .unresolved(tenant, None, 5)
+                .await
+                .expect("resolved queue")
+                .is_empty()
+        );
+        assert!(
+            feed.after(tenant, (0, 0), 20)
+                .await
+                .expect("feed")
+                .iter()
+                .any(|e| e.kind == "reconciled_executed")
+        );
+        assert_eq!(
+            jobs.get(tenant, job.id)
+                .await
+                .expect("job")
+                .state,
+            JobState::Cancelled
+        );
+        assert_eq!(
+            jobs.prune_terminal(Duration::ZERO, Some(Duration::ZERO))
+                .await
+                .expect("prune"),
+            1
         );
     }
 

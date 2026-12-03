@@ -121,6 +121,7 @@ fn state_with_policy(
         store: Arc::new(InMemoryJobStore::new()),
         approvals: Arc::new(crate::store::InMemoryApprovalStore::new()),
         approval_feed: None,
+        reconciliation: None,
         admission: None,
         policy,
         tokens,
@@ -681,18 +682,26 @@ async fn creating_a_job_requires_a_token() {
 
 #[tokio::test]
 async fn approval_endpoints_require_the_approver_role() {
-    let response = app()
-        .oneshot(
-            Request::builder()
-                .uri("/approvals")
-                .header("authorization", "Bearer alpha")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .expect("response");
-
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let app = app();
+    for (method, uri) in [
+        ("GET", "/approvals"),
+        ("GET", "/approvals/reconciliation"),
+        ("POST", "/approvals/invalid/items/invalid/reconcile"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("authorization", "Bearer alpha")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+    }
 }
 
 #[tokio::test]
@@ -940,7 +949,7 @@ async fn the_bearer_scheme_is_case_insensitive() {
 
 #[tokio::test]
 async fn a_replayed_idempotency_key_returns_the_same_job() {
-    let app = app();
+    let (app, evidence) = app_with_sink();
     let first = app
         .clone()
         .oneshot(post_with("alpha", Some("k1"), IDEMPOTENT_BODY))
@@ -963,6 +972,7 @@ async fn a_replayed_idempotency_key_returns_the_same_job() {
     let replay_body: serde_json::Value = serde_json::from_slice(&replay_body).expect("json");
 
     assert_eq!(first_body["id"], replay_body["id"]);
+    assert_eq!(evidence.event_types(), ["runtime.job.accepted"]);
 }
 
 #[tokio::test]

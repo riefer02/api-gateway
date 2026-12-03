@@ -69,6 +69,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.tenant_job_limit,
     ));
     let approvals: Arc<dyn store::ApprovalStore> = approvals_concrete.clone();
+    let reconciliation: Arc<dyn store::approval::reconciliation::ReconciliationStore> =
+        approvals_concrete.clone();
     let policy = api::ApprovalPolicy::from_config(&config);
     // Always available: old approvals must remain decidable/revocable even if
     // the current deployment has an empty gated-type set. `create_job` only
@@ -143,8 +145,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         lease: config.job_lease,
         max_attempts: config.max_attempts,
         approval_ttl: config.approval_ttl,
+        approval_types: config.approval_types.clone(),
         policy_version: "runtime-v1".to_owned(),
         action_scopes: config.action_scopes.clone(),
+        required_scopes: config.required_scopes.clone(),
     };
 
     // Install the recorder before the workers start so early counters are kept.
@@ -205,6 +209,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         approvals,
         admission,
         approval_feed: Some(approval_feed),
+        reconciliation: Some(reconciliation),
         policy,
         tokens,
         evidence: Arc::clone(&evidence),

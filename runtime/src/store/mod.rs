@@ -46,6 +46,12 @@ pub struct Cancellation {
     pub transitioned: bool,
 }
 
+/// Admission distinguishes the first committed job from an idempotent replay.
+pub struct JobCreation {
+    pub job: Job,
+    pub created: bool,
+}
+
 /// Proof that a worker still owns the claim it is writing for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claim {
@@ -55,7 +61,13 @@ pub struct Claim {
 
 #[async_trait]
 pub trait JobStore: Send + Sync {
-    async fn create(&self, new: crate::domain::NewJob) -> Result<Job, StoreError>;
+    async fn create_with_status(
+        &self,
+        new: crate::domain::NewJob,
+    ) -> Result<JobCreation, StoreError>;
+    async fn create(&self, new: crate::domain::NewJob) -> Result<Job, StoreError> {
+        Ok(self.create_with_status(new).await?.job)
+    }
     async fn get(&self, tenant_id: &str, id: Uuid) -> Result<Job, StoreError>;
     async fn cancel(&self, tenant_id: &str, id: Uuid) -> Result<Cancellation, StoreError>;
     /// The oldest queued job, moved to `running` under a lease. At most one
