@@ -20,8 +20,12 @@ Before applying, replace the placeholders that make the sample fail closed:
 - **Operations listener.** Probes and `api-runtime-metrics` use port 8082
   (`RUNTIME_OPS_BIND`); keep it private to monitoring and operators. Only the job API on
   8081 is exposed through the gateway.
-- **Limits.** `RATE_LIMIT_REPLICAS` matches the HPA maximum; per-replica limits are
-  divided by it. This is an approximation, not a shared limiter.
+- **Limits.** `RATE_LIMIT_REPLICAS` matches the gateway HPA maximum. The runtime
+  uses a shared `RUNTIME_TENANT_JOB_LIMIT`; configure the same value on every
+  runtime replica. Watch queue age as well as rejected admissions.
+- **Reference connector.** Configure both `RUNTIME_CONNECTOR_TENANT` and
+  `RUNTIME_CONNECTOR_CUSTOMER` when enabling it in production. Scope the origin
+  and its read credential to that partition.
 
 The manifests are a production-shaped baseline, not a turnkey deployment. Run
 `just check-all` and the migration checks before applying.

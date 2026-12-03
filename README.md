@@ -182,9 +182,10 @@ development IdP; the runtime creates its own `api_runtime` database. The job API
 on `8081` (`RUNTIME_PORT`); probes, metrics, and the approval console listen on `8082`
 (`RUNTIME_OPS_PORT`), separately. Kubernetes manifests for both services live in
 `deploy/k8s/`. With OAuth token exchange configured, `just runtime-route` puts the job
-API behind `/agent` on the gateway; operational endpoints stay off that prefix. `just smoke-runtime-proxy` exercises that path against the mock IdP.
-[`docs/chaos.md`](docs/chaos.md) and `just chaos-up` start the local multi-service
-fault stack.
+API behind `/agent` on the gateway. The operations listener stays private.
+`just release-smoke` exercises approval and evidence through both images.
+See [chaos testing](docs/chaos.md) for restart and queue scenarios or the
+[staging proof](deploy/staging/README.md) for Keycloak and PostgREST.
 
 The first connector is the read-only HTTP JSON reference client in
 [`runtime/src/connector.rs`](runtime/src/connector.rs): one configured origin, an
@@ -871,6 +872,9 @@ direction.
 | `just check` | Gateway gate: fmt + architecture checks + clippy + tests + dependency policy (requires `DATABASE_URL`, loads `.env`) |
 | `just check-runtime` | Runtime gate: fmt + clippy + tests + dependency policy in its own workspace; the DB test is skipped |
 | `just check-all` | Both Rust gates plus `schema-check` |
+| `just release-smoke` | Boot both images and verify a gateway-proxied job and approval feed |
+| `just queue-smoke` | Measure time to start with two tenants and verify the active-job limit |
+| `just staging-proof` | Verify token exchange and customer-isolated reads using Keycloak and PostgREST |
 | `just schema-check` | Evidence JSON Schema and both OpenAPI documents (`docs/openapi.yaml`, `schemas/job-api.v1.yaml`); cached venv in `.local/` |
 | `just architecture` | Module direction, table ownership, metric-name rules |
 | `just test` | Gateway tests; Postgres tests run only when `DATABASE_URL` is set |

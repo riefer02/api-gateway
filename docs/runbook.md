@@ -19,9 +19,9 @@ curl -s -H "Authorization: Bearer $METRICS_TOKEN" localhost:8080/metrics \
 ```
 
 `/ready` fails when the route table has not refreshed within its staleness window, when the
-compiler rejected the current configuration, when OAuth is configured but no JWKS is
-cached, or when Postgres has been unreachable for longer than the credential cache can
-cover. Set `OAUTH_JWKS_REQUIRED_FOR_READINESS=false` only when API-key traffic must stay
+compiler rejected the current configuration, when OAuth readiness is enabled and
+the replica has no usable JWKS, or when Postgres has been unreachable for longer
+than the credential cache can cover. Set `OAUTH_JWKS_REQUIRED_FOR_READINESS=false` only when API-key traffic must stay
 in rotation through an identity-provider outage. A short database blip is tolerated on purpose:
 the process can still serve from cache, and draining the fleet would turn the blip into an
 outage. It does **not** mean the process is unhealthy: keep it running so it can recover.
@@ -98,10 +98,11 @@ Symptoms: OAuth requests return `503 service_unavailable`, logs mention
   the gateway's issuer/audience to "fix" an outage.
 - An unknown `kid` triggers one refresh per cooldown (`10 s`). A rotation inside that
   window is delayed, not rejected forever.
-- A valid token is never downgraded to `401` because the key set is unreachable when
-  a matching cached key exists. A stale key set is served while a single background
-  refresh runs; a request does not wait on the issuer.
-- Alert on `gateway_auth_failures_total{reason="oauth_unavailable"}`.
+- A matching cached key can serve requests during a background refresh. After
+  `OAUTH_JWKS_MAX_AGE_SECS` (3600 by default), authentication fails closed until
+  a refresh succeeds. Background refresh continues for replicas outside rotation.
+- Check `gateway_oauth_jwks_age_seconds` and alert on
+  `gateway_auth_failures_total{reason="oauth_unavailable"}`.
 
 ## Token exchange failure
 
@@ -383,6 +384,23 @@ legacy hashed row, verifies its contents, and continues. A row with **no hash** 
 chain has started is still a break — that is the shape a blanked hash produces. Finish the
 rollout so new rows carry the marker, and run `admin audit verify` afterwards.
 
+## Roll out run grants and action receipts
+
+Complete the gateway rollout before configuring `sequence.require_run_grant` or
+`max_cost_micros`. A gateway that predates these fields rejects policies containing
+them. The issuer controls `railgate_run_id`. End each grant before ledger retention
+can remove its run, and apply the budget consistently across governed routes.
+Configured costs are admission charges. Provider billing and execution order
+belong to the downstream system.
+
+Set the same `RUNTIME_TENANT_JOB_LIMIT` on every updated runtime replica. Drain
+older workers before relying on action-by-action dispatch or the active-job cap.
+For rollback, remove the new gateway policy fields and drain jobs that need the
+new receipt semantics before replacing the binaries. Export the approval event
+feed before reversing its migration. Reversing the unknown-outcome migration
+leaves its consumptions without a confirmed result. Reconcile those actions
+against the target before retrying.
+
 ## Back up and restore
 
 Back up Postgres on a schedule and test a restore into an empty database before relying on
@@ -393,8 +411,9 @@ jobs or approvals, and vice versa.
   `upstreams`, `routes`, and, when a route opts into a sequence policy, `call_ledger`,
   `run_state`, and `run_tools` must be in the same snapshot. A ledger restored without its
   `run_state` cannot verify the chain.
-- Runtime: jobs, approvals, approval events, consumptions, and checkpoints share one
-  database. Restore them together; a job without its approval row becomes ungated.
+- Runtime: restore jobs, approvals, events, consumptions, checkpoints, and the
+  approval feed from the same snapshot. Resume archiving with the retained feed
+  cursor. Deduplicate by `event_id` if you need to start the export again.
 - After a restore, run `api-gateway admin ledger verify --tenant <id>` for every tenant
   with sequence routes and compare the restored audit head with the last exported row.
 - Point-in-time recovery is preferable to a logical dump for the ledger and approvals: a
@@ -417,7 +436,14 @@ The expiry sweep fails `awaiting_approval` jobs once the request TTL passes and 
 `runtime.job.approval_expired`. If a request was decided but its job did not resume, look
 for a lost lease (`runtime_leases_lost_total`) or a failed `decide_and_resume`; the
 approval decision is committed once, so retry the decision endpoint only after reading the
-record. Archive with `GET /approvals/export?after=...&after_id=...`; it pages oldest first.
+record. Use `GET /approvals/export` for a snapshot and `GET /approvals/events`
+for continuous archiving. Save the event cursor after committing each page to
+the destination. An empty page can reflect an open database transaction. Retry
+with the same cursor.
+
+For `approval_outcome_unknown`, look up the action ID in the approval record
+and check the target's execution or deduplication history. Use that result to
+decide whether to retry the action, finish recovery, or escalate.
 
 ## Database outage
 
@@ -461,13 +487,16 @@ The job API and the operations surface are separate listeners. `RUNTIME_BIND` ca
 service/policy should be private to monitoring and operators. On a single-listener local
 run, leave `RUNTIME_OPS_BIND` unset.
 
-- **Cold start / JWKS outage.** `/ready` returns 503 until one key set has loaded. A
-  background warmup retries every 5 s, so an IdP outage keeps replicas out of rotation
-  rather than serving 503s. A stale set is served through an outage while one throttled
-  refresh runs; an unknown `kid` is rejected until the cooldown allows a fetch. Check
-  `runtime_api_requests_total{status="503"}` and the pod logs for `JWKS`.
+- **Cold start / JWKS outage.** `/ready` returns 503 when the replica has no usable
+  key set. Background refresh continues through an outage. At
+  `RUNTIME_JWKS_MAX_AGE_SECS` (3600 by default), authentication fails closed until
+  refresh succeeds. Check `runtime_jwks_age_seconds`, the API's 503 count, and pod logs.
 - **Database outage.** `/ready` also depends on the store ping. Statements are bounded by
   `statement_timeout` 15 s and `lock_timeout` 5 s; a stuck pool shows `runtime_store_errors_total`.
+- **Queueing.** All unfinished jobs count against the tenant cap, including jobs
+  awaiting approval and delayed retries. New submissions at capacity return
+  `429 tenant_job_limit`. Check `runtime_oldest_queued_seconds` and connector
+  latency before raising the cap.
 - **Leases.** The default lease is 60 s and the worker renews it every 20 s while a
   connector runs; the sweep runs every 30 s. A crashed worker is recovered after the
   lease expires, so recovery is bounded by lease + sweep. `RUNTIME_JOB_LEASE_MS` and
@@ -482,8 +511,9 @@ run, leave `RUNTIME_OPS_BIND` unset.
   expected job volume.
 - **Retention.** `RUNTIME_JOB_RETENTION_DAYS` deletes terminal jobs and their idempotency
   keys. A replay after retention starts a new job by design.
-- **Cancellation.** `DELETE /jobs/{id}` is tenant-scoped and idempotent. It marks the job
-  cancelled; a connector already running is not interrupted in v1.
+- **Cancellation.** The job owner with the original customer grant or a tenant
+  approver can cancel idempotently. The worker observes the lost claim at lease
+  renewal. The target can still complete an external request it accepted.
 - **Approvals.** The domain/store, `0010_approvals`/`0012_approval_lifecycle`,
   `awaiting_approval`, admission policy, pending/per-job/decision/revoke endpoints,
   expiry sweep, append-only outcomes, dashboard, worker consumption, per-item decisions,
@@ -529,8 +559,10 @@ run, leave `RUNTIME_OPS_BIND` unset.
     before deploying, set `RUNTIME_DATABASE_URL` independently of `DATABASE_URL`, and
     allow egress to the IdP's JWKS URL and the connector host from the runtime pod.
     `RUNTIME_APPROVAL_TYPES` is empty until an approval policy is configured.
-14. Back up the runtime job and approval tables and page `GET /approvals/export` into an
-    append-only sink before enabling a write connector. Approval rows cascade after both
-    retention windows; the export is not a backup substitute.
-15. `RUNTIME_CONNECTOR_ALLOW_STATIC_TOKEN` stays false in production; a static token is
-    for the reference connector only.
+14. Back up the runtime job and approval tables. Archive `GET /approvals/events`
+    before enabling a write connector, and keep the archive within approval retention.
+    Verify target-side idempotency and reconciliation in the target sandbox.
+15. A configured production reference connector requires
+    `RUNTIME_CONNECTOR_TENANT` and `RUNTIME_CONNECTOR_CUSTOMER`. If a static read
+    credential is explicitly enabled, bind its origin and permissions to that
+    partition. Use delegated credentials for writes.

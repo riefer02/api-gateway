@@ -3,6 +3,29 @@
 Notable changes, newest first. Format loosely follows [Keep a Changelog](https://keepachangelog.com);
 versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Added
+
+- Optional issuer-bound run IDs and a configured cost cap for gateway tool calls.
+- An atomic active-job limit per runtime tenant, queue-age monitoring, and a
+  resumable approval event feed at `GET /approvals/events`.
+- Assembled-image CI smoke, scheduled recovery and queue checks, and a local
+  read-only integration proof with Keycloak and PostgREST.
+
+### Changed
+
+- Gateway and runtime signing keys expire at their configured maximum cache age.
+- Runtime job access and idempotent replay bind the effective customer grant.
+  The production reference connector requires a fixed tenant/customer partition.
+- Approval-gated actions dispatch individually and persist receipts before the
+  job advances. Recovery honors durable results at the attempt limit. An
+  unconfirmed action that requires reconciliation stops the job.
+
+### Fixed
+
+- The reference connector completes empty and single-page list and search results.
+
 ## [0.2.1] - 2026-12-02
 
 ### Added
