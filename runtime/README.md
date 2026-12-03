@@ -308,6 +308,7 @@ just check-runtime     # fmt, clippy, tests, dependency policy
 just test-db-runtime   # the same tests with RUNTIME_DATABASE_URL required
 just test-migrations-runtime
 just test-runtime-restore
+just test-runtime-rollout
 ```
 
 The fast gate skips the Postgres store tests when `RUNTIME_DATABASE_URL` is absent.

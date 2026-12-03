@@ -41,6 +41,12 @@ side-effect deduplication after a fleet kill, multi-replica duplicate work,
 approval expiry, job retention, Prometheus scrape/rules, gateway proxy, and
 checkpoint resume after a runtime restart.
 
+Run `just test-runtime-rollout` with the chaos stack down to rehearse migration
+0020 against a separate, disposable database. The drill builds the previous
+runtime from Git history, drains its in-flight job after the new replica comes
+up, and checks how approval-waiting legacy work is handled. It also checks that
+the old image refuses to restart against the upgraded schema.
+
 The stack runs under the `api-gateway-chaos` Compose project with its own
 Postgres volume and host port, so `chaos-down` cannot wipe the normal dev
 database. It is development-only: the mock IdP is fixed-key, the connector uses

@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       extended:
-        description: Run recovery, mixed-tenant queueing, the restore drill, and the staging proof
+        description: Run recovery, mixed-tenant queueing, the rollout and restore drills, and the staging proof
         type: boolean
         default: true
 
@@ -52,3 +52,18 @@ jobs:
       - name: Remove the runner's test stack
         if: always()
         run: docker compose -p api-gateway-chaos -f compose.yml -f deploy/chaos/compose.yml down -v
+
+  rollout:
+    name: Runtime version rollout
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extended)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Rehearse the scope-grant migration
+        run: python scripts/runtime_rollout.py

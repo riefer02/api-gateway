@@ -89,6 +89,16 @@ test-migrations-runtime:
 test-runtime-restore:
     bash scripts/check-runtime-restore.sh
 
+# Count active jobs that lack recorded admission scopes. Read-only.
+runtime-rollout-status:
+    @if [ -z "${RUNTIME_DATABASE_URL:-}" ] && [ -f .env ]; then set -a; . ./.env; set +a; fi; \
+    : "${RUNTIME_DATABASE_URL:?set RUNTIME_DATABASE_URL to the database being checked}"; \
+    psql -X -q -v ON_ERROR_STOP=1 "$RUNTIME_DATABASE_URL" -f scripts/runtime-rollout-status.sql
+
+# Run previous and current runtime images against one disposable database.
+test-runtime-rollout *args:
+    python3 scripts/runtime_rollout.py {{args}}
+
 deny-runtime:
     cd runtime && cargo deny --all-features --config ../deny.toml check
 

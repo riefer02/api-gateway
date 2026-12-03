@@ -393,18 +393,50 @@ can remove its run, and apply the budget consistently across governed routes.
 Configured costs are admission charges. Provider billing and execution order
 belong to the downstream system.
 
-Set the same `RUNTIME_TENANT_JOB_LIMIT` on every updated runtime replica. Drain
-older workers before relying on action-by-action dispatch or the active-job cap.
-Before a policy rollout, drain older workers and inspect queued and approval-waiting
-jobs. Scoped work admitted before migration 0020 needs a fresh admission. Adding an
-approval gate also requires fresh admission for previously ungated queued jobs.
-Runtime migrations have a five-minute statement deadline and a five-second lock
-deadline. Rehearse against a recent snapshot before upgrading a large approval history.
-For rollback, remove the new gateway policy fields and drain jobs that need the
-new receipt semantics before replacing the binaries. Export the approval event
-feed before reversing its migration. Export the reconciliation receipts before
-reversing migration 0021. Reversing migrations 0019 and 0021 leaves affected
-consumptions without a confirmed result in the approval records.
+Each runtime replica serves the job API and runs workers. Roll the runtime
+replicas against their existing Postgres database. The queue and approval
+history live there. The gateway can roll independently. Keep the same tenant
+job limit and approval configuration on every runtime replica during the rollout.
+
+### Upgrade across migration 0020
+
+A legacy job is any job admitted by a binary that did not record caller scopes.
+This includes jobs submitted to an old replica while the new version is rolling
+out. A fresh installation has no such jobs. The submission pause below is
+specific to crossing this migration.
+
+1. Pause regular job submissions before the upgrade. Keep the existing API
+   available for reading job status and deciding approvals. Point
+   `RUNTIME_DATABASE_URL` at the target runtime database and run
+   `just runtime-rollout-status`. It reports queued, running, and
+   approval-waiting jobs without recorded scopes, grouped by type and state.
+2. Let the old workers finish eligible work. Resolve held approvals or record
+   which jobs will need fresh admission. Run the status command again while
+   submissions are still paused and account for any remaining rows before
+   rolling the replicas. New workers refuse new scoped dispatch for legacy jobs
+   with `approval_scope_changed`. A retry with the old idempotency key returns the
+   original job. For a fresh submission, use a fresh key and acquire any
+   required approval. Verify previous target effects before resubmitting work
+   that may already have dispatched.
+3. Roll the replicas, let old workers shut down gracefully, then confirm every
+   replica is on the new version before enabling new approval operations or
+   changing policy. Run the configured-target canary and resume producers.
+
+Adding a new approval gate requires a fresh admission for previously ungated
+queued jobs of that type. Runtime migrations have a five-minute statement
+deadline and a five-second lock deadline. Rehearse against a recent snapshot
+if the target has a large approval history. In a local checkout, run
+`just test-runtime-rollout` to exercise the previous and current images with
+actual in-flight and approval-waiting jobs on a disposable database.
+
+The previous runtime image rejects the upgraded schema on startup. Prefer a
+forward fix once migration 0020 has run. If a database rollback is necessary,
+pause runtime traffic and workers, export the approval feed and reconciliation
+receipts, and account for jobs and target effects after the chosen recovery
+point. Recover the database to a compatible version before starting old binaries.
+Reversing migrations 0019 and 0021 leaves affected consumptions without a
+confirmed result in the approval records. For a gateway rollback, remove the
+new policy fields before replacing the binaries.
 
 ## Back up and restore
 
