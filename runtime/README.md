@@ -240,7 +240,8 @@ Configuration: `MOCK_IDP_BIND`, `MOCK_IDP_ISSUER`, `MOCK_IDP_GATEWAY_AUDIENCE`,
 `MOCK_IDP_RUNTIME_AUDIENCE`, `MOCK_IDP_TENANT`, `MOCK_IDP_CUSTOMER`,
 `MOCK_IDP_SCOPE`, `MOCK_IDP_ROLES` (space-delimited, default `approver`),
 `MOCK_IDP_TOKEN_TTL_SECS`, and `MOCK_IDP_ALLOW_REMOTE`. The
-key lives in [`fixtures/`](fixtures/) and is public by design.
+key lives in [`fixtures/`](fixtures/) and is public by design. The chaos stack sets `MOCK_IDP_QUEUE_PROBE_TENANT` to give its
+fixed `queue-probe` test subject a separate tenant for the mixed-load check.
 
 Not implemented here: refresh tokens and job-bound claims (`job_id`, `run_id`).
 Those belong to the job-scoped token contract that lands with the first

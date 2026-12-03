@@ -1,0 +1,25 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'runtime_oldest_queued_seconds{instance="runtime-a"}'
+        values: '0 0 40+0x7 0'
+      - series: 'runtime_oldest_queued_seconds{instance="runtime-b"}'
+        values: '5+0x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: RuntimeQueueAgeHigh
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: RuntimeQueueAgeHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Runtime queue age is elevated"
+              description: "The oldest queued job has exceeded 30 seconds for 5 minutes. Check connector latency and worker capacity."
+      - eval_time: 10m
+        alertname: RuntimeQueueAgeHigh
+        exp_alerts: []

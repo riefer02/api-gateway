@@ -1,0 +1,51 @@
+name: Stack integration
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '37 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      extended:
+        description: Run recovery, mixed-tenant queueing, and the staging proof
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stack-integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: Gateway and runtime smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DB_HOST_PORT: '15433'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: cp .env.example .env
+      - name: Check the release path
+        run: python scripts/chaos_smoke.py --mode release
+      - name: Exercise recovery and tenant queueing
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extended)
+        run: |
+          python scripts/chaos_smoke.py
+          python scripts/chaos_smoke.py --mode queue
+      - name: Verify Keycloak and PostgREST staging
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extended)
+        run: python scripts/staging_contract.py
+      - name: Show service logs
+        if: failure()
+        run: docker compose -p api-gateway-chaos -f compose.yml -f deploy/chaos/compose.yml logs --tail=100
+      - name: Remove the runner's test stack
+        if: always()
+        run: docker compose -p api-gateway-chaos -f compose.yml -f deploy/chaos/compose.yml down -v

@@ -244,6 +244,15 @@ groups:
           summary: "Runtime jobs are failing"
           description: "Inspect the failure code labels and the connector logs."
 
+      - alert: RuntimeQueueAgeHigh
+        expr: max(runtime_oldest_queued_seconds) > 30
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Runtime queue age is elevated"
+          description: "The oldest queued job has exceeded 30 seconds for 5 minutes. Check connector latency and worker capacity."
+
       - alert: RuntimeRetriesExhausted
         expr: increase(runtime_jobs_failed_total{code="max_attempts"}[30m]) > 0
         for: 5m
@@ -289,7 +298,7 @@ groups:
           severity: critical
         annotations:
           summary: "Approval outcome events are not being written"
-          description: "The job is terminal but the approval audit trail is incomplete. Check the runtime database."
+          description: "An action result could not be persisted. Inspect the runtime database and reconcile the affected action before retrying."
 
       - alert: RuntimeApprovalOutcomeFailures
         expr: sum(rate(runtime_approval_outcomes_total{outcome="failed"}[5m])) > 0.2

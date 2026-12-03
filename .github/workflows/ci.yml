@@ -140,6 +140,7 @@ jobs:
         run: |
           cp .env.example .env
           docker compose -f compose.yml -f deploy/chaos/compose.yml config -q
+          docker compose -f deploy/staging/compose.yml config -q
 
   deny:
     name: deny
@@ -219,11 +220,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Parse Prometheus rules
+      - name: Validate and exercise Prometheus rules
         run: |
           docker run --rm --entrypoint promtool \
-            -v "$PWD/deploy/alerts.yml:/etc/prometheus/alerts.yml:ro" \
-            prom/prometheus:v3.1.0 check rules /etc/prometheus/alerts.yml
+            -v "$PWD/deploy:/rules:ro" prom/prometheus:v3.1.0 check rules /rules/alerts.yml
+          docker run --rm --entrypoint promtool \
+            -v "$PWD/deploy:/rules:ro" prom/prometheus:v3.1.0 test rules /rules/alerts.test.yml
 
   runtime-migrations:
     name: runtime migrations

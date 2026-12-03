@@ -12,6 +12,23 @@ just chaos-down
 just alerts-check
 ```
 
+## Release and queue checks
+
+`just release-smoke` builds and boots the gateway and runtime images. It admits
+an approval-gated single-page read through the gateway, confirms the downstream
+request waits for a decision, and checks the persisted action result through the
+approval feed. The Stack integration workflow runs this on pull requests and
+main. Weekly and on extended manual dispatches, it also runs the restart suite,
+queue measurement, and [read-only staging proof](../deploy/staging/README.md).
+
+`just queue-smoke` uses a disposable test tenant for the small workload. It
+reports p50 and p95 from eight client-observed samples with an idle first
+tenant and with that tenant at the stack's 16-job cap. Both samples use the
+same connector delay. The measurements include request admission and polling.
+Use them to detect contention and set a deployment SLO using representative
+load. The queue-age alert warns when the oldest queued job exceeds 30 seconds
+for five minutes. `just alerts-check` exercises its firing and clearing.
+
 ## Covered by the smoke suite
 
 | Scenario | What it proves |

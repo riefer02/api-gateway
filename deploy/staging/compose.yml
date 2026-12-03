@@ -1,0 +1,83 @@
+# Isolated read-only integration with a real OIDC provider and data API.
+# All credentials below are fixtures for the loopback test.
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: railgate
+      POSTGRES_PASSWORD: local-proof-database
+      POSTGRES_DB: gateway
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/01-proof.sql:ro
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, railgate, -d, gateway]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.3
+    command: [start-dev, --import-realm, --hostname=http://keycloak:8080]
+    volumes:
+      - ./realm.json:/opt/keycloak/data/import/railgate-proof-realm.json:ro
+    ports:
+      - '127.0.0.1:18085:8080'
+
+  records:
+    image: postgrest/postgrest:v13.0.7
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGRST_DB_URI: postgres://records_authenticator:local-proof-records@db:5432/records
+      PGRST_DB_SCHEMAS: api
+      PGRST_JWT_SECRET: ${PROOF_JWKS:-}
+      PGRST_JWT_AUD: records-api
+    ports:
+      - '127.0.0.1:18089:3000'
+
+  gateway:
+    build:
+      context: ../..
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      APP_ENV: development
+      HOST: 0.0.0.0
+      DATABASE_URL: postgres://railgate:local-proof-database@db:5432/gateway
+      AUTH_PEPPER: local-proof-gateway-pepper
+      UPSTREAM_ALLOW_HOSTS: records,runtime
+      OAUTH_ISSUER: http://keycloak:8080/realms/railgate-proof
+      OAUTH_AUDIENCE: gateway-api
+      OAUTH_JWKS_URI: http://keycloak:8080/realms/railgate-proof/protocol/openid-connect/certs
+      OAUTH_RESOURCE: http://gateway:8080/mcp
+      OAUTH_AUTHORIZATION_SERVERS: http://keycloak:8080/realms/railgate-proof
+      OAUTH_TOKEN_ENDPOINT: http://keycloak:8080/realms/railgate-proof/protocol/openid-connect/token
+      OAUTH_CLIENT_ID: gateway-broker
+      OAUTH_CLIENT_SECRET: local-proof-broker
+    ports:
+      - '127.0.0.1:18086:8080'
+
+  runtime:
+    build:
+      context: ../../runtime
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      APP_ENV: development
+      RUNTIME_DATABASE_URL: postgres://railgate:local-proof-database@db:5432/runtime
+      RUNTIME_BIND: 0.0.0.0:8081
+      RUNTIME_OPS_BIND: 0.0.0.0:8082
+      RUNTIME_ISSUER: http://keycloak:8080/realms/railgate-proof
+      RUNTIME_JWKS_URL: http://keycloak:8080/realms/railgate-proof/protocol/openid-connect/certs
+      RUNTIME_AUDIENCE: runtime-api
+      RUNTIME_REQUIRED_SCOPES: data:read
+      RUNTIME_CONNECTOR_BASE_URL: http://records:3000
+      RUNTIME_CONNECTOR_COLLECTION_PATH: /rpc/records_page
+      RUNTIME_CONNECTOR_TENANT: staging-tenant
+      RUNTIME_CONNECTOR_CUSTOMER: customer-a
+      RUNTIME_CONNECTOR_TOKEN: ${PROOF_RECORDS_ACCESS_TOKEN:-}
+    ports:
+      - '127.0.0.1:18088:8082'

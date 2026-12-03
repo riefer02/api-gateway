@@ -159,9 +159,22 @@ chaos-down:
 chaos-smoke:
     ./scripts/chaos_smoke.py
 
+# Run a release-path job through both images and check its approval evidence.
+release-smoke:
+    ./scripts/chaos_smoke.py --mode release
+
+# Measure a second tenant's time to start with and without a full first tenant.
+queue-smoke:
+    ./scripts/chaos_smoke.py --mode queue
+
+# Prove the read-only staging contract with Keycloak and PostgREST.
+staging-proof:
+    python3 scripts/staging_contract.py
+
 # Parse the Prometheus alert rules without starting a stack.
 alerts-check:
-    docker run --rm --entrypoint promtool -v "$PWD/deploy/alerts.yml:/etc/prometheus/alerts.yml:ro" prom/prometheus:v3.1.0 check rules /etc/prometheus/alerts.yml
+    docker run --rm --entrypoint promtool -v "$PWD/deploy:/rules:ro" prom/prometheus:v3.1.0 check rules /rules/alerts.yml
+    docker run --rm --entrypoint promtool -v "$PWD/deploy:/rules:ro" prom/prometheus:v3.1.0 test rules /rules/alerts.test.yml
 
 docker:
     docker build -t api-gateway:dev .

@@ -9,7 +9,10 @@ the job state, approval state, and upstream call history agree.
 
 from __future__ import annotations
 
+import argparse
 import json
+import math
+import statistics
 import os
 import subprocess
 import sys
@@ -25,14 +28,12 @@ COMPOSE = [
     "docker",
     "compose",
     "-p",
-    "api-gateway-chaos",
+    os.getenv("CHAOS_PROJECT_NAME", "api-gateway-chaos"),
     "-f",
     "compose.yml",
     "-f",
     "deploy/chaos/compose.yml",
 ]
-# Isolate the chaos Postgres volume and host port from the normal dev stack.
-os.environ["DB_HOST_PORT"] = "15433"
 RUNTIME = "http://127.0.0.1:8081"
 RUNTIME_OPS = "http://127.0.0.1:8082"
 RUNTIME_EXPIRY = "http://127.0.0.1:18083"
@@ -106,7 +107,7 @@ def wait_for(url: str, timeout: float = 90) -> None:
     while time.time() < deadline:
         try:
             status, _ = http_raw(url)
-            if 200 <= status < 500:
+            if status == 200:
                 return
         except OSError:
             pass
@@ -219,27 +220,160 @@ def scenario(name, fn):
         return False
 
 
-def main() -> int:
-    compose(
-        "up",
-        "-d",
-        "--build",
-        "db",
-        "runtime-db-init",
-        "mock-idp",
-        "chaos-upstream",
-        "runtime",
-        "runtime-b",
-        "runtime-expiry",
-        "gateway",
-        "prometheus",
-    )
+def start_stack(mode: str) -> None:
+    services = ["db", "runtime-db-init", "mock-idp", "chaos-upstream", "runtime"]
+    if mode in {"queue", "full"}:
+        services.append("runtime-b")
+    if mode in {"release", "full"}:
+        services.append("gateway")
+    if mode == "full":
+        services.extend(("runtime-expiry", "prometheus"))
+    compose("up", "-d", "--build", *services)
     wait_for(f"{IDP}/jwks")
     wait_for(f"{UPSTREAM}/__stats")
     wait_for(f"{RUNTIME_OPS}/ready")
-    wait_for(f"{GATEWAY}/ready", timeout=120)
-    wait_for(f"{PROMETHEUS}/-/ready", timeout=60)
+    if mode in {"release", "full"}:
+        wait_for(f"{GATEWAY}/ready", timeout=120)
+    if mode == "full":
+        wait_for(f"{PROMETHEUS}/-/ready", timeout=60)
 
+
+def configure_gateway_route() -> str:
+    compose(
+        "exec", "-T", "gateway", "/usr/local/bin/api-gateway", "admin",
+        "upstream", "put", "runtime", "--base-url", "http://runtime:8081",
+        "--audience", "runtime",
+    )
+    compose(
+        "exec", "-T", "gateway", "/usr/local/bin/api-gateway", "admin",
+        "route", "put", "runtime-smoke", "--prefix", "/agent", "--upstream", "runtime",
+        "--method", "POST", "--method", "GET", "--method", "DELETE",
+        "--scope", "runtime:jobs",
+    )
+    audience = "http://gateway:8080/mcp"
+    probe = token("user-2", audience)
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        status, _ = http("GET", f"{GATEWAY}/agent/approvals?limit=1", token=probe)
+        if status == 200:
+            return audience
+        assert status == 404, f"gateway route did not authorize a valid caller ({status})"
+        time.sleep(0.25)
+    raise AssertionError("gateway route did not converge")
+
+
+def approval_events(bearer: str, job_id: str) -> list[dict]:
+    events = []
+    cursor = None
+    while True:
+        params = {"limit": "100"}
+        if cursor is not None:
+            params["after"] = cursor
+        status, page = http(
+            "GET", f"{GATEWAY}/agent/approvals/events?{urllib.parse.urlencode(params)}",
+            token=bearer,
+        )
+        assert status == 200 and isinstance(page, list), f"approval feed failed ({status})"
+        events.extend(event for event in page if event["job_id"] == job_id)
+        if len(page) < 100:
+            return events
+        next_cursor = page[-1]["cursor"]
+        assert cursor != next_cursor, "approval feed did not advance"
+        cursor = next_cursor
+
+
+def release_smoke() -> None:
+    audience = configure_gateway_route()
+    owner = token("user-1", audience)
+    approver = token("user-2", audience)
+    base = f"{GATEWAY}/agent"
+    reset()
+    chaos("ok", pages=1, page_size=2)
+    job_id = create_job(owner, "invoice.update", {"tool": "list", "limit": 2}, base)
+    wait_job(owner, job_id, {"awaiting_approval"}, base=base)
+    assert stats()["stats"]["requests"] == 0, "approval-gated job dispatched early"
+
+    status, records = http("GET", f"{base}/jobs/{job_id}/approvals", token=approver)
+    assert status == 200 and len(records) == 1, f"approval history failed ({status})"
+    approval_id = records[0]["request"]["id"]
+    status, _ = http(
+        "POST", f"{base}/approvals/{approval_id}/decision",
+        {"decision": "allow"}, token=approver,
+    )
+    assert status == 202, f"approval decision failed ({status})"
+    result = wait_job(owner, job_id, {"succeeded", "failed"}, base=base)
+    assert result["state"] == "succeeded" and "2 items across 1 page(s)" in result["outcome"], result
+    assert stats()["stats"]["requests"] == 1, "expected exactly one upstream read"
+
+    expected = ["requested", "decided", "consumed", "outcome_succeeded"]
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        events = approval_events(approver, job_id)
+        if [event["kind"] for event in events] == expected:
+            assert len({event["event_id"] for event in events}) == len(expected)
+            assert events[-1]["detail"]["action_id"] == events[-2]["detail"]["action_id"]
+            return
+        time.sleep(0.25)
+    raise AssertionError("approval feed did not contain the complete lifecycle")
+
+
+def queue_measurement() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    small = token("queue-probe", "runtime")
+    busy = token("user-1", "runtime")
+    submitted = []
+
+    def time_to_start(bearer: str, job_name: str) -> tuple[float, str]:
+        started = time.monotonic()
+        job_id = create_job(bearer, "report.generate", {"tool": "get", "id": job_name})
+        deadline = started + 25
+        while time.monotonic() < deadline:
+            job = get_job(bearer, job_id)
+            assert job["tenant_id"] == "queue-secondary", "queue probe used the busy tenant"
+            if job["state"] in {"running", "succeeded"}:
+                return time.monotonic() - started, job_id
+            assert job["state"] == "queued", f"queue probe ended in {job['state']}"
+            time.sleep(0.05)
+        raise AssertionError("queue probe did not start within 25 seconds")
+
+    def sample(pool: ThreadPoolExecutor, label: str) -> None:
+        observations = list(pool.map(
+            lambda i: time_to_start(small, f"{label}-{i}"), range(8)
+        ))
+        values = sorted(seconds for seconds, _ in observations)
+        p95 = values[math.ceil(0.95 * len(values)) - 1]
+        print(f"{label}: p50={statistics.median(values):.3f}s p95={p95:.3f}s (n={len(values)})", flush=True)
+        for _, job_id in observations:
+            job = wait_job(small, job_id, {"succeeded", "failed"}, timeout=10)
+            assert job["state"] == "succeeded", job
+
+    reset()
+    chaos("slow", delay_ms=900)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        sample(pool, "quiet")
+        try:
+            for index in range(64):
+                status, job = http(
+                    "POST", f"{RUNTIME}/jobs",
+                    {"type": "report.generate", "input": {"tool": "get", "id": f"busy-{index}"}},
+                    token=busy,
+                )
+                if status == 429:
+                    assert job["code"] == "tenant_job_limit", job
+                    break
+                assert status == 202, (status, job)
+                submitted.append(job["id"])
+            else:
+                raise AssertionError("busy tenant never hit the configured job cap")
+            print(f"Busy tenant received 429 after {len(submitted)} admissions", flush=True)
+            sample(pool, "loaded")
+        finally:
+            for job_id in submitted:
+                http("DELETE", f"{RUNTIME}/jobs/{job_id}", token=busy)
+
+
+def full_smoke() -> int:
     user = token("user-1", "runtime")
     approver = token("user-2", "runtime")
     results = []
@@ -394,44 +528,7 @@ def main() -> int:
         assert "runtime-approvals" in names, names
 
     def gateway_proxy() -> None:
-        compose(
-            "exec",
-            "-T",
-            "gateway",
-            "/usr/local/bin/api-gateway",
-            "admin",
-            "upstream",
-            "put",
-            "runtime",
-            "--base-url",
-            "http://runtime:8081",
-            "--audience",
-            "runtime",
-        )
-        compose(
-            "exec",
-            "-T",
-            "gateway",
-            "/usr/local/bin/api-gateway",
-            "admin",
-            "route",
-            "put",
-            "runtime-smoke",
-            "--prefix",
-            "/agent",
-            "--upstream",
-            "runtime",
-            "--method",
-            "POST",
-            "--method",
-            "GET",
-            "--method",
-            "DELETE",
-            "--scope",
-            "runtime:jobs",
-        )
-        time.sleep(3)
-        gateway_token = token("user-1", "http://gateway:8080/mcp")
+        gateway_token = token("user-1", configure_gateway_route())
         # Operational endpoints stay off the job API's prefix.
         for path in ("/agent/dashboard", "/agent/metrics", "/agent/health", "/agent/ready"):
             status, body = http_raw(f"{GATEWAY}{path}", gateway_token)
@@ -507,6 +604,25 @@ def main() -> int:
         return 1
     print("\nchaos smoke: all scenarios passed")
     return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("release", "queue", "full"), default="full")
+    mode = parser.parse_args().mode
+    # Isolate the chaos Postgres host port from the normal dev stack.
+    os.environ["DB_HOST_PORT"] = "15433"
+    try:
+        start_stack(mode)
+    except subprocess.CalledProcessError as error:
+        print(error.stdout, file=sys.stderr)
+        return 1
+
+    if mode == "full":
+        return full_smoke()
+    if mode == "release":
+        return 0 if scenario("gateway job and approval evidence", release_smoke) else 1
+    return 0 if scenario("mixed-tenant queue measurement", queue_measurement) else 1
 
 
 if __name__ == "__main__":

@@ -38,6 +38,7 @@ struct Config {
     gateway_audience: String,
     runtime_audience: String,
     tenant: String,
+    queue_probe_tenant: Option<String>,
     customer_id: Option<String>,
     scope: String,
     roles: Vec<String>,
@@ -73,6 +74,7 @@ impl Config {
             runtime_audience: env("MOCK_IDP_RUNTIME_AUDIENCE")
                 .unwrap_or_else(|| "runtime".to_owned()),
             tenant: env("MOCK_IDP_TENANT").unwrap_or_else(|| "acme".to_owned()),
+            queue_probe_tenant: env("MOCK_IDP_QUEUE_PROBE_TENANT"),
             customer_id,
             scope: env("MOCK_IDP_SCOPE").unwrap_or_else(|| "mcp:read".to_owned()),
             roles: env("MOCK_IDP_ROLES")
@@ -104,6 +106,12 @@ impl Config {
         clean_identifier(&self.gateway_audience, "MOCK_IDP_GATEWAY_AUDIENCE", 512)?;
         clean_identifier(&self.runtime_audience, "MOCK_IDP_RUNTIME_AUDIENCE", 512)?;
         clean_identifier(&self.tenant, "MOCK_IDP_TENANT", 128)?;
+        if let Some(tenant) = &self.queue_probe_tenant {
+            clean_identifier(tenant, "MOCK_IDP_QUEUE_PROBE_TENANT", 128)?;
+            if tenant == &self.tenant {
+                return Err("the queue probe tenant must differ from the default tenant".to_owned());
+            }
+        }
         clean_scope(&self.scope, "MOCK_IDP_SCOPE", 1024)?;
         if let Some(customer) = &self.customer_id {
             clean_identifier(customer, "MOCK_IDP_CUSTOMER", 128)?;
@@ -357,14 +365,20 @@ fn password_claims(state: &AppState, request: &TokenRequest) -> Result<Claims, A
         None => None,
     };
 
-    Ok(base_claims(
+    let mut claims = base_claims(
         state,
         &subject,
         &audience,
         scope,
         parent_request_id,
         client_id,
-    ))
+    );
+    if subject == "queue-probe"
+        && let Some(tenant) = &state.config.queue_probe_tenant
+    {
+        claims.tenant = tenant.clone();
+    }
+    Ok(claims)
 }
 
 fn exchange_claims(state: &AppState, request: &TokenRequest) -> Result<Claims, ApiError> {
@@ -543,6 +557,7 @@ mod tests {
             gateway_audience: "gateway".to_owned(),
             runtime_audience: "runtime".to_owned(),
             tenant: "acme".to_owned(),
+            queue_probe_tenant: None,
             customer_id: Some("customer-1".to_owned()),
             scope: "mcp:read".to_owned(),
             roles: vec!["approver".to_owned()],
@@ -553,6 +568,25 @@ mod tests {
 
     fn state() -> Arc<AppState> {
         Arc::new(AppState::new(config()).expect("state"))
+    }
+
+    #[test]
+    fn only_the_queue_probe_subject_uses_the_second_tenant() {
+        let mut config = config();
+        config.queue_probe_tenant = Some("queue-secondary".to_owned());
+        let state = AppState::new(config).expect("state");
+        for (username, expected) in [("queue-probe", "queue-secondary"), ("user-1", "acme")] {
+            let request = serde_json::from_value(json!({
+                "grant_type": "password", "username": username
+            }))
+            .expect("token request");
+            assert_eq!(
+                password_claims(&state, &request)
+                    .expect("claims")
+                    .tenant,
+                expected
+            );
+        }
     }
 
     fn jwks_set(state: &AppState) -> JwkSet {
