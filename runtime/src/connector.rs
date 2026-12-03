@@ -368,14 +368,22 @@ impl ReadOnlyHttpConnector {
         match request {
             ToolRequest::Get { ref id } => {
                 let url = self.url(&request, None)?;
-                let _ = self
+                let record = self
                     .send(
                         url,
                         &format!("{idempotency_namespace}:get:{id}"),
                         credential.as_ref(),
                     )
                     .await?;
-                Ok(ConnectorOutcome::Completed(format!("get {id}: 1 object")))
+                if !record.is_object() {
+                    return Err(ConnectorError::Failed(
+                        "response is not a single object".to_owned(),
+                    ));
+                }
+                Ok(ConnectorOutcome::Completed(summary(
+                    include_str!("connector/get-summary.txt"),
+                    &[("{id}", id)],
+                )))
             }
             ToolRequest::List { .. } | ToolRequest::Search { .. } => {
                 let mut cursor = match &job.checkpoint {
@@ -454,16 +462,26 @@ impl ReadOnlyHttpConnector {
                             })?,
                         })
                     }
-                    None => Ok(ConnectorOutcome::Completed(format!(
-                        "{}: {} items across {} page(s)",
-                        request.tool(),
-                        cursor.items,
-                        cursor.pages
+                    None => Ok(ConnectorOutcome::Completed(summary(
+                        include_str!("connector/collection-summary.txt"),
+                        &[
+                            ("{tool}", request.tool()),
+                            ("{items}", &cursor.items.to_string()),
+                            ("{pages}", &cursor.pages.to_string()),
+                        ],
                     ))),
                 }
             }
         }
     }
+}
+
+fn summary(template: &str, fields: &[(&str, &str)]) -> String {
+    fields
+        .iter()
+        .fold(template.trim_end().to_owned(), |text, (field, value)| {
+            text.replace(field, value)
+        })
 }
 
 fn credential_error(error: CredentialError) -> ConnectorError {

@@ -363,10 +363,11 @@ pub(crate) enum AdminScope {
     ConfigRead,
     ConfigWrite,
     AuditRead,
+    LedgerCorrect,
 }
 
 impl AdminScope {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::AccountsRead,
         Self::TenantsWrite,
         Self::KeysRead,
@@ -374,6 +375,7 @@ impl AdminScope {
         Self::ConfigRead,
         Self::ConfigWrite,
         Self::AuditRead,
+        Self::LedgerCorrect,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -385,6 +387,7 @@ impl AdminScope {
             Self::ConfigRead => "config:read",
             Self::ConfigWrite => "config:write",
             Self::AuditRead => "audit:read",
+            Self::LedgerCorrect => "ledger:correct",
         }
     }
 

@@ -525,6 +525,52 @@ The canary fails if the job ends in failure, produces an unexpected outcome, or
 exceeds the deadline. The staging proof uses the same canary with Keycloak and
 PostgREST.
 
+## Operate output accounting and quality
+
+Use `admin accounting artifact` with a tenant, principal, and batch when an
+output is observed. Supply `--job-id` for runtime work and an opaque
+`--external-ref` when needed. Use `admin accounting attempt` with the same
+batch key and the source run and sequence to copy each ledger attempt.
+Link the attempt with `--artifact` when the output is known. The command
+returns the source `ledger_id` for evidence checks. Use
+`admin accounting report` to read totals and per-artifact costs.
+
+To investigate a tagged output, read its `runtime_job_id` from the artifact
+report and select that row's `provenance` from the runtime's `jobs` table,
+matching the artifact's tenant as well as its job ID.
+Keep tagged jobs on replicas with the same execution identifiers until they
+finish. If a revision changes while jobs are queued, the worker reports
+`execution_config_changed` and those jobs need fresh admission.
+
+Use `admin accounting spend-limit` to schedule a principal cap for tomorrow
+UTC. Use `admin accounting price` for a dated agreement and
+`admin accounting invoice` with one unit kind and a closed UTC period.
+For an erroneous ledger sequence, submit a correction to
+`POST /v1/ledger/corrections` with a named operator token granted
+`ledger:correct`. Use the existing ledger read endpoint to obtain the
+exact sequence and hash, then read the filed correction by ID.
+
+Schedule `scripts/reconcile_services.py` after the audit pipeline has flushed.
+Configure the two database connections, one dedicated job-admission route,
+and the retained-since cutoffs for each service. Inspect both lists and counts
+before enabling `--alarm`. Explicit refund and non-billable dispositions
+can be passed as a JSON array of tenant, request ID, and category records
+with keys `tenant_id`, `request_id`, and `category`.
+
+For runtime-linked artifacts, schedule
+`python3 scripts/score_runtime_quality.py --tenant <tenant>` after midnight UTC
+with read access to both databases and the gateway admin binary available.
+The adapter uses retained successful runtime outcomes and linked ledger IDs.
+For other outputs, schedule `api-gateway admin quality score --tenant
+<tenant>` and pipe a JSON array from the deployment's output source into stdin.
+Each element needs `artifact_id` and `output`, where the reference output is
+an object with a `summary` string. Include `evidence_refs` as an array of
+source ledger IDs. The nightly command rejects missing or repeated
+observations and scores yesterday by default. Use `quality queue` to read
+assignments, `quality review` for human verdicts, and `quality trend` for
+ninety days of coverage and rates. Keep observation payloads out of files
+and logs. Use reason codes and opaque reviewer identifiers.
+
 ## Database outage
 
 Symptoms: `/ready` returns 503, authenticated requests return `503 service_unavailable`,

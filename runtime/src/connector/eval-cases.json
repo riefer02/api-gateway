@@ -1,0 +1,22 @@
+[
+  {"name":"empty collection","split":"smoke","input":{"tool":"list"},"pages":[0],"expected":"list: 0 items across 1 page(s)"},
+  {"name":"one page","split":"smoke","input":{"tool":"list"},"pages":[3],"expected":"list: 3 items across 1 page(s)"},
+  {"name":"two pages","split":"smoke","input":{"tool":"list","limit":2},"pages":[2,1],"expected":"list: 3 items across 2 page(s)"},
+  {"name":"search summary","split":"smoke","input":{"tool":"search","q":"fixture"},"pages":[2],"expected":"search: 2 items across 1 page(s)"},
+  {"name":"single object","split":"smoke","input":{"tool":"get","id":"fixture-1"},"record":{"id":"fixture-1"},"expected":"get fixture-1: 1 object"},
+  {"name":"array is not an object","split":"smoke","input":{"tool":"get","id":"fixture-1"},"record":[],"error":"response is not a single object"},
+  {"name":"search with no matches","split":"held_out","input":{"tool":"search","q":"absent"},"pages":[0],"expected":"search: 0 items across 1 page(s)"},
+  {"name":"empty first page","split":"held_out","input":{"tool":"list"},"pages":[0,4],"expected":"list: 4 items across 2 page(s)"},
+  {"name":"empty final page","split":"held_out","input":{"tool":"list"},"pages":[3,0],"expected":"list: 3 items across 2 page(s)"},
+  {"name":"three sparse pages","split":"held_out","input":{"tool":"list"},"pages":[1,0,2],"expected":"list: 3 items across 3 page(s)"},
+  {"name":"four search pages","split":"held_out","input":{"tool":"search","q":"a b"},"pages":[2,3,1,1],"expected":"search: 7 items across 4 page(s)"},
+  {"name":"three empty pages","split":"held_out","input":{"tool":"list"},"pages":[0,0,0],"expected":"list: 0 items across 3 page(s)"},
+  {"name":"small limit and opaque query","split":"held_out","input":{"tool":"search","q":"x+y","limit":1},"pages":[1,1],"expected":"search: 2 items across 2 page(s)"},
+  {"name":"underscore identifier","split":"held_out","input":{"tool":"get","id":"item_2"},"record":{"id":"item_2"},"expected":"get item_2: 1 object"},
+  {"name":"numeric identifier","split":"held_out","input":{"tool":"get","id":"42"},"record":{"id":42},"expected":"get 42: 1 object"},
+  {"name":"object with nested arrays","split":"held_out","input":{"tool":"get","id":"nested"},"record":{"data":[1,2]},"expected":"get nested: 1 object"},
+  {"name":"scalar is not an object","split":"held_out","input":{"tool":"get","id":"scalar"},"record":7,"error":"response is not a single object"},
+  {"name":"null is not an object","split":"held_out","input":{"tool":"get","id":"missing"},"record":null,"error":"response is not a single object"},
+  {"name":"missing item array","split":"held_out","input":{"tool":"list"},"response":{"next_cursor":null},"error":"response is missing an items array"},
+  {"name":"items must be an array","split":"held_out","input":{"tool":"search","q":"fixture"},"response":{"items":{}},"error":"response is missing an items array"}
+]

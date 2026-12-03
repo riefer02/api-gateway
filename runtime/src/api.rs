@@ -51,6 +51,7 @@ pub struct AppState {
     pub tokens: Arc<dyn TokenValidator>,
     pub evidence: Arc<dyn EvidenceSink>,
     pub environment: String,
+    pub provenance: Option<crate::domain::job::Provenance>,
     pub max_body_bytes: usize,
     pub metrics: PrometheusHandle,
     pub heartbeat: Heartbeat,
@@ -293,6 +294,7 @@ async fn create_job(
         parent_span_id,
         parent_trace_flags,
         admitted_scopes: claims.scopes.clone(),
+        provenance: state.provenance.clone(),
         idempotency,
     };
 

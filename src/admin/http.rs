@@ -74,6 +74,8 @@ pub(crate) fn router(
         .route("/v1/audit", get(list_audit))
         .route("/v1/data-audit", get(list_data_audit))
         .route("/v1/runs/{run_id}/ledger", get(list_run_ledger))
+        .route("/v1/ledger/corrections", post(correct_ledger))
+        .route("/v1/ledger/corrections/{id}", get(ledger_correction))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             enforce_admin_deadline,
@@ -1347,6 +1349,39 @@ async fn list_run_ledger(
     }))
 }
 
+async fn correct_ledger(
+    State(state): State<AdminState>,
+    Extension(actor): Extension<Actor>,
+    ApiJson(body): ApiJson<super::ledger::Correction>,
+) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
+    actor.require(AdminScope::LedgerCorrect)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(
+            state
+                .service
+                .correct_ledger(&actor, body)
+                .await?,
+        ),
+    ))
+}
+
+async fn ledger_correction(
+    State(state): State<AdminState>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    actor.require(AdminScope::AuditRead)?;
+    let id =
+        uuid::Uuid::parse_str(&id).map_err(|_| AppError::bad_request("invalid correction ID"))?;
+    Ok(Json(
+        state
+            .service
+            .ledger_correction(id)
+            .await?,
+    ))
+}
+
 #[cfg(test)]
 mod scope_tests {
     use super::*;
@@ -1519,6 +1554,125 @@ mod scope_tests {
             reaches_service.status(),
             StatusCode::INTERNAL_SERVER_ERROR,
             "the scope check passed; the lazy test pool is the only failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_ledger_correction_endpoint_appends_attributed_evidence_without_editing_the_run() {
+        let Some(pool) = crate::testing::pg_pool().await else {
+            return;
+        };
+        use crate::ledger::{LedgerCall, LedgerContext, RunKey, record_calls};
+        let tenant = crate::testing::unique("correction");
+        let context = LedgerContext {
+            run: RunKey::new(&tenant, "oauth:author", "fixture"),
+            subject: None,
+            assistant: None,
+            auth_method: "oauth".to_owned(),
+            route_id: "fixture".to_owned(),
+            request_id: Some("request-1".to_owned()),
+            token_id: None,
+            detail: serde_json::json!({}),
+            request_bytes: None,
+        };
+        record_calls(
+            &pool,
+            &crate::mcp::SequencePolicy::default(),
+            &context,
+            &[LedgerCall {
+                tool_name: "lookup".to_owned(),
+                cost_micros: 17,
+            }],
+        )
+        .await
+        .unwrap();
+        let before = crate::ledger::list_run(&pool, &context.run, None, 1)
+            .await
+            .unwrap();
+        let id = uuid::Uuid::new_v4();
+        let observe = serde_json::json!({
+            "correction_id": id.to_string(), "tenant": tenant, "principal": "oauth:author",
+            "run_id": "fixture", "seq": 1, "target_hash": hex::encode(&before[0].chain_hash),
+            "reason": "duplicate-charge", "disposition": "refunded",
+        })
+        .to_string();
+        let app = router_with_pool(
+            pool.clone(),
+            &[
+                ("auditor", "auditor-token-0123", &["audit:read"]),
+                ("operator", "operator-token-0123", &["ledger:correct"]),
+            ],
+        );
+        let submit = |bearer: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/v1/ledger/corrections")
+                .header("authorization", format!("Bearer {bearer}"))
+                .header("content-type", "application/json")
+                .body(Body::from(observe.clone()))
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(submit("auditor-token-0123"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(submit("operator-token-0123"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(submit("operator-token-0123"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let result = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/ledger/corrections/{id}"))
+                    .header("authorization", "Bearer auditor-token-0123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(result.into_body(), 8192)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["actor"], "operator");
+        assert_eq!(body["detail"]["reason"], "duplicate-charge");
+        let after = crate::ledger::list_run(&pool, &context.run, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(after[0].chain_hash, before[0].chain_hash);
+        assert_eq!(after[0].cost_micros, 17);
+        assert!(
+            crate::ledger::verify_run(&pool, &context.run)
+                .await
+                .unwrap()
+                .broken
+                .is_none()
+        );
+        assert!(
+            crate::admin::audit::verify(&pool)
+                .await
+                .unwrap()
+                .broken
+                .is_none()
         );
     }
 

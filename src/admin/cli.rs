@@ -90,6 +90,16 @@ pub(crate) enum AdminCommand {
         #[command(subcommand)]
         command: LedgerCommand,
     },
+    /// Register artifact outcomes, link ledger attempts, and report costs.
+    Accounting {
+        #[command(subcommand)]
+        command: super::accounting::AccountingCommand,
+    },
+    /// Score observed outputs and manage daily review samples.
+    Quality {
+        #[command(subcommand)]
+        command: super::quality::QualityCommand,
+    },
     /// Apply pending migrations (explicit; the other admin commands do not)
     Migrate,
 }
@@ -482,6 +492,16 @@ async fn dispatch(
             run_audit_command(&service, command, config.environment.as_str()).await?
         }
         AdminCommand::Ledger { command } => run_ledger_command(&service, command).await?,
+        AdminCommand::Accounting { command } => {
+            service
+                .run_accounting(&actor, command)
+                .await?
+        }
+        AdminCommand::Quality { command } => {
+            service
+                .run_quality(&actor, command)
+                .await?
+        }
         AdminCommand::Migrate => {}
     }
 

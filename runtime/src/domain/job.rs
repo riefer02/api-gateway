@@ -118,6 +118,14 @@ pub struct JobError {
     pub message: String,
 }
 
+/// Identifiers declared by the runtime deployment for one execution configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Provenance {
+    pub model_id: String,
+    pub prompt_revision: String,
+    pub policy_version: String,
+}
+
 /// One durable job. `input` is job-specific and never serialized into a
 /// response or an evidence event; everything else is identifiers or state.
 #[derive(Clone, Serialize, Deserialize)]
@@ -134,6 +142,8 @@ pub struct Job {
     /// Verified token scopes at admission. None identifies a legacy job.
     #[serde(skip)]
     pub admitted_scopes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<Actor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,6 +203,7 @@ pub struct NewJob {
     pub parent_span_id: Option<String>,
     pub parent_trace_flags: Option<u8>,
     pub admitted_scopes: Vec<String>,
+    pub provenance: Option<Provenance>,
     pub idempotency: Option<Idempotency>,
 }
 

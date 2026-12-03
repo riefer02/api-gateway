@@ -7,6 +7,9 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- Runtime execution provenance and a fixture gate for reference output quality.
+- Artifact cost rollups, dated unit pricing, an opt-in principal spend ceiling,
+  cross-service reconciliation, chained ledger corrections, and daily review sampling.
 - Optional issuer-bound run IDs and a configured cost cap for gateway tool calls.
 - An atomic active-job limit per runtime tenant, queue-age monitoring, and a
   resumable approval event feed at `GET /approvals/events`.

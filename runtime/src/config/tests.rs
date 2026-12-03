@@ -64,6 +64,37 @@ fn a_minimal_configuration_is_accepted() {
 }
 
 #[test]
+fn provenance_is_optional_but_requires_three_safe_labels_when_enabled() {
+    assert!(
+        Config::from_source(source(&base()))
+            .unwrap()
+            .provenance
+            .is_none()
+    );
+    let mut values = base();
+    values.push(("RUNTIME_MODEL_ID", "reference/v1"));
+    assert!(matches!(
+        Config::from_source(source(&values)),
+        Err(ConfigError::Missing("RUNTIME_PROMPT_REVISION"))
+    ));
+    values.push(("RUNTIME_PROMPT_REVISION", "summary-v1"));
+    values.push(("RUNTIME_TOOL_POLICY_VERSION", "policy-v2"));
+    assert_eq!(
+        Config::from_source(source(&values))
+            .unwrap()
+            .provenance
+            .unwrap()
+            .prompt_revision,
+        "summary-v1"
+    );
+    values.push(("RUNTIME_PROMPT_REVISION", "invalid\nrevision"));
+    assert!(matches!(
+        Config::from_source(source(&values)),
+        Err(ConfigError::Invalid("RUNTIME_PROMPT_REVISION"))
+    ));
+}
+
+#[test]
 fn the_ops_listener_must_differ_from_the_api_listener() {
     let mut values = base();
     values.push(("RUNTIME_OPS_BIND", "0.0.0.0:8082"));

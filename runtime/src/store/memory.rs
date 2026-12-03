@@ -105,6 +105,7 @@ impl JobStore for InMemoryJobStore {
             customer_id: new.customer_id,
             subject: new.subject,
             admitted_scopes: Some(new.admitted_scopes),
+            provenance: new.provenance,
             actor: new.actor,
             parent_request_id: new.parent_request_id,
             parent_trace_id: new.parent_trace_id,
@@ -460,6 +461,7 @@ mod tests {
             parent_span_id: None,
             parent_trace_flags: None,
             admitted_scopes: Vec::new(),
+            provenance: None,
             idempotency: None,
         }
     }

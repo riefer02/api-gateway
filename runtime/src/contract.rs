@@ -41,6 +41,8 @@ pub struct JobView {
     pub actor: Option<Actor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<crate::domain::job::Provenance>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
     pub progress: Progress,
@@ -61,6 +63,7 @@ impl From<&Job> for JobView {
             subject: job.subject.clone(),
             actor: job.actor.clone(),
             parent_request_id: job.parent_request_id.clone(),
+            provenance: job.provenance.clone(),
             created_at: job.created_at,
             updated_at: job.updated_at,
             progress: job.progress.clone(),
@@ -111,6 +114,8 @@ pub struct JobEvidence {
     pub event_type: String,
     pub job_id: String,
     pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<crate::domain::job::Provenance>,
     pub detail: serde_json::Value,
 }
 
@@ -211,6 +216,7 @@ impl JobEvidence {
             event_type: event_type.to_owned(),
             job_id: job.id.to_string(),
             outcome: outcome.to_owned(),
+            provenance: job.provenance.clone(),
             detail,
         }
     }
@@ -256,6 +262,7 @@ mod tests {
             customer_id: Some("customer-1".to_owned()),
             subject: Some("user-1".to_owned()),
             admitted_scopes: Some(vec!["private:scope".to_owned()]),
+            provenance: None,
             actor: Some(Actor {
                 sub: "runtime".to_owned(),
                 iss: None,

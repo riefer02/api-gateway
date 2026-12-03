@@ -535,6 +535,63 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /v1/ledger/corrections:
+    post:
+      tags: [audit]
+      summary: Append a correction linked to a ledger sequence
+      description: Requires `ledger:correct`. The operator is the authenticated admin token name.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [correction_id, tenant, principal, run_id, seq, target_hash, reason, disposition]
+              properties:
+                correction_id: {type: string, format: uuid}
+                tenant: {type: string, minLength: 1, maxLength: 128}
+                principal: {type: string, minLength: 1, maxLength: 4096}
+                run_id: {type: string, minLength: 1, maxLength: 128}
+                seq: {type: integer, minimum: 1}
+                target_hash: {type: string, pattern: '^[a-fA-F0-9]{64}$'}
+                reason: {type: string, pattern: '^[A-Za-z0-9._:-]{1,128}$'}
+                disposition: {type: string, enum: [superseded, refunded, not_billable]}
+      responses:
+        "201":
+          description: The correction ID, authenticated actor, and bound ledger coordinates.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The correction ID or target ledger row was already used.
+  /v1/ledger/corrections/{id}:
+    get:
+      tags: [audit]
+      summary: Read a chained correction by ID
+      description: Requires `audit:read`.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "200":
+          description: The retained correction, including its actor and reason code.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /v1/routes/{id}:
     put:
       tags: [routes]
@@ -1026,7 +1083,7 @@ components:
           type: integer
         unit_kind:
           type: string
-          enum: [call]
+          enum: [call, artifact]
         cumulative_units:
           type: integer
         cost_micros:

@@ -27,6 +27,7 @@ fn job(input: Value, checkpoint: Option<Value>) -> Job {
         customer_id: None,
         subject: Some("user-1".to_owned()),
         admitted_scopes: None,
+        provenance: None,
         actor: None,
         parent_request_id: None,
         parent_trace_id: None,
@@ -287,6 +288,104 @@ async fn get_uses_a_strict_id_path() {
         ConnectorOutcome::Completed(outcome) => assert_eq!(outcome, "get abc_1: 1 object"),
         other => panic!("expected completion, got {other:?}"),
     }
+}
+
+#[derive(serde::Deserialize)]
+struct EvalCase {
+    name: String,
+    split: String,
+    input: Value,
+    #[serde(default)]
+    pages: Vec<usize>,
+    #[serde(default)]
+    record: Value,
+    response: Option<Value>,
+    expected: Option<String>,
+    error: Option<String>,
+}
+
+async fn reference_eval(split: &str) {
+    let cases: Vec<EvalCase> = serde_json::from_str(include_str!("eval-cases.json")).unwrap();
+    let mut failures = Vec::new();
+    let mut total = 0;
+    for case in cases
+        .into_iter()
+        .filter(|case| case.split == split)
+    {
+        total += 1;
+        let pages = Arc::new(case.pages);
+        let response = Arc::new(case.response);
+        let record = Arc::new(case.record);
+        let app = Router::new()
+            .route(
+                "/records",
+                get(
+                    move |Query(query): Query<std::collections::HashMap<String, String>>| {
+                        let pages = pages.clone();
+                        let response = response.clone();
+                        async move {
+                            if let Some(response) = response.as_ref() {
+                                return Json(response.clone());
+                            }
+                            let page: usize = query
+                                .get("cursor")
+                                .map_or(0, |cursor| cursor.parse().unwrap());
+                            let next = (page + 1 < pages.len()).then(|| (page + 1).to_string());
+                            Json(
+                                json!({"items": vec![json!({}); pages[page]], "next_cursor": next}),
+                            )
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/records/{id}",
+                get(move || {
+                    let record = record.clone();
+                    async move { Json(record.as_ref().clone()) }
+                }),
+            );
+        let executor = connector(serve(app).await);
+        let mut job = job(case.input, None);
+        let mut matched = false;
+        for _ in 0..8 {
+            match executor.run(&job).await {
+                Ok(ConnectorOutcome::Completed(outcome)) => {
+                    matched = case.expected.as_ref() == Some(&outcome) && case.error.is_none();
+                    break;
+                }
+                Ok(ConnectorOutcome::Progress { checkpoint, .. }) => {
+                    job.checkpoint = Some(checkpoint)
+                }
+                Err(ConnectorError::Failed(error)) => {
+                    matched = case.error.as_ref() == Some(&error) && case.expected.is_none();
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if !matched {
+            failures.push(case.name);
+        }
+    }
+    assert!(total > 0, "evaluation split is empty");
+    println!(
+        "{split} reference score {}/{}",
+        total - failures.len(),
+        total
+    );
+    assert!(failures.is_empty(), "regressed cases: {failures:?}");
+}
+
+#[tokio::test]
+async fn reference_eval_smoke() {
+    reference_eval("smoke").await;
+}
+
+#[tokio::test]
+#[ignore = "held-out reference fixtures run in the nightly evaluation gate"]
+async fn reference_eval_held_out() {
+    reference_eval("held_out").await;
 }
 
 #[tokio::test]

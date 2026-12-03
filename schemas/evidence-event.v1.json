@@ -72,6 +72,16 @@
       "type": ["string", "null"],
       "maxLength": 128
     },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model_id", "prompt_revision", "policy_version"],
+      "properties": {
+        "model_id": { "$ref": "#/$defs/revision" },
+        "prompt_revision": { "$ref": "#/$defs/revision" },
+        "policy_version": { "$ref": "#/$defs/revision" }
+      }
+    },
     "trace_id": {
       "type": ["string", "null"],
       "pattern": "^[0-9a-f]{32}$"
@@ -117,5 +127,8 @@
       "type": "object",
       "description": "Identifiers, decisions, and classifications only. Never tokens, verifier material, request/response bodies, tool arguments/results, or record contents."
     }
+  },
+  "$defs": {
+    "revision": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$" }
   }
 }

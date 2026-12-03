@@ -39,6 +39,7 @@ pub struct WorkerConfig {
     pub policy_version: String,
     pub action_scopes: HashMap<String, Vec<String>>,
     pub required_scopes: Vec<String>,
+    pub provenance: Option<crate::domain::job::Provenance>,
 }
 
 /// A monotonic liveness signal. A long job is bounded by `job_timeout`, which
@@ -174,6 +175,22 @@ pub async fn process_one(
         finish(store, evidence, config, &job, &claim, transition).await?;
         metrics::histogram!(metric_names::JOB_DURATION_SECONDS)
             .record(started.elapsed().as_secs_f64());
+        return Ok(true);
+    }
+
+    if job.provenance.is_some() && job.provenance != config.provenance {
+        finish(
+            store,
+            evidence,
+            config,
+            &job,
+            &claim,
+            Transition::failed(
+                "execution_config_changed",
+                "the worker configuration differs from admission",
+            ),
+        )
+        .await?;
         return Ok(true);
     }
 

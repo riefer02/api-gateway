@@ -138,6 +138,7 @@ mod tests {
             customer_id: None,
             subject: Some("user-1".to_owned()),
             admitted_scopes: None,
+            provenance: None,
             actor: None,
             parent_request_id: None,
             parent_trace_id: None,

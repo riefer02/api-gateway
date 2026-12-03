@@ -14,7 +14,7 @@ use crate::domain::{Actor, Job, JobError, JobState, NewJob, Progress, Transition
 pub(crate) const COLUMNS: &str = "id, tenant_id, job_type, state, customer_id, subject, actor, \
      parent_request_id, parent_trace_id, parent_span_id, parent_trace_flags, input, \
      outcome, error_code, error_message, progress, created_at, updated_at, attempts, \
-     lease_id, checkpoint, admitted_scopes";
+     lease_id, checkpoint, admitted_scopes, provenance";
 
 #[derive(Clone)]
 pub struct PgJobStore {
@@ -107,8 +107,8 @@ impl PgJobStore {
             "INSERT INTO jobs
              (id, tenant_id, job_type, state, customer_id, subject, actor,
               parent_request_id, parent_trace_id, parent_span_id, parent_trace_flags,
-              input, idempotency_key, request_hash, admitted_scopes)
-             VALUES ($1, $2, $3, $14, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $15)
+              input, idempotency_key, request_hash, admitted_scopes, provenance)
+             VALUES ($1, $2, $3, $14, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $15, $16)
              ON CONFLICT (tenant_id, subject, idempotency_key)
                  WHERE idempotency_key IS NOT NULL
                  DO NOTHING
@@ -129,6 +129,7 @@ impl PgJobStore {
         .bind(request_hash.clone())
         .bind(state.as_str())
         .bind(&new.admitted_scopes)
+        .bind(new.provenance.as_ref().map(Json))
         .fetch_optional(&mut **transaction)
         .await?;
 
@@ -594,6 +595,9 @@ pub(crate) fn row_to_job(row: &PgRow) -> Result<Job, sqlx::Error> {
         customer_id: row.try_get("customer_id")?,
         subject: row.try_get("subject")?,
         admitted_scopes: row.try_get("admitted_scopes")?,
+        provenance: row
+            .try_get::<Option<Json<_>>, _>("provenance")?
+            .map(|Json(value)| value),
         actor,
         parent_request_id: row.try_get("parent_request_id")?,
         parent_trace_id: row.try_get("parent_trace_id")?,
@@ -677,6 +681,7 @@ mod tests {
             parent_span_id: None,
             parent_trace_flags: None,
             admitted_scopes: Vec::new(),
+            provenance: None,
             idempotency: None,
         }
     }
@@ -694,6 +699,32 @@ mod tests {
             step_id: "job".to_owned(),
             expires_at: OffsetDateTime::now_utc() + time::Duration::hours(1),
         }
+    }
+
+    #[tokio::test]
+    async fn provenance_queries_read_the_admitted_revision_from_postgres() {
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let store = PgJobStore::new(pool.clone());
+        for revision in ["revision-1", "revision-2"] {
+            let mut new = new_job("provenance");
+            new.provenance = Some(crate::domain::job::Provenance {
+                model_id: "executor".to_owned(),
+                prompt_revision: revision.to_owned(),
+                policy_version: "policy-1".to_owned(),
+            });
+            store.create(new).await.unwrap();
+        }
+        let revisions: Vec<String> = sqlx::query_scalar(
+            "SELECT provenance->>'prompt_revision' FROM jobs
+             WHERE tenant_id = 'provenance' ORDER BY provenance->>'prompt_revision'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(revisions, ["revision-1", "revision-2"]);
     }
 
     #[tokio::test]
@@ -2178,12 +2209,23 @@ mod tests {
                 .state,
             JobState::Cancelled
         );
-        assert_eq!(
-            jobs.prune_terminal(Duration::ZERO, Some(Duration::ZERO))
-                .await
-                .expect("prune"),
-            1
-        );
+        // Postgres and the test process can have slightly different clocks.
+        // The zero-day fixture becomes eligible once the DB clock passes the receipt.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let pruned = jobs
+                    .prune_terminal(Duration::ZERO, Some(Duration::ZERO))
+                    .await
+                    .expect("prune");
+                if pruned != 0 {
+                    assert_eq!(pruned, 1);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("resolved job becomes eligible for retention");
     }
 
     #[tokio::test]

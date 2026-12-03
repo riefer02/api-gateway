@@ -93,6 +93,7 @@ pub struct Config {
     pub approval_ttl: Duration,
     pub approver_role: String,
     pub required_scopes: Vec<String>,
+    pub provenance: Option<crate::domain::job::Provenance>,
     pub environment: String,
     pub connector: Option<ConnectorConfig>,
     pub connector_partition: Option<(String, String)>,
@@ -233,6 +234,7 @@ impl Config {
         }
 
         let environment = get("APP_ENV").unwrap_or_else(|| "development".to_owned());
+        let provenance = provenance(&get)?;
         let environment = environment.trim().to_owned();
         if environment.is_empty() {
             return Err(ConfigError::Invalid("APP_ENV"));
@@ -382,6 +384,7 @@ impl Config {
             approval_ttl,
             approver_role,
             required_scopes,
+            provenance,
             environment,
             connector,
             connector_partition,
@@ -403,6 +406,42 @@ impl Config {
             worker_stale,
         })
     }
+}
+
+fn provenance(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<crate::domain::job::Provenance>, ConfigError> {
+    const KEYS: [&str; 3] = [
+        "RUNTIME_MODEL_ID",
+        "RUNTIME_PROMPT_REVISION",
+        "RUNTIME_TOOL_POLICY_VERSION",
+    ];
+    if KEYS
+        .iter()
+        .all(|key| get(key).is_none())
+    {
+        return Ok(None);
+    }
+    let identifier = |key| {
+        let value = required(get, key)?;
+        if value.len() > 128
+            || !value
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._:/@+-".contains(&byte))
+        {
+            return Err(ConfigError::Invalid(key));
+        }
+        Ok(value)
+    };
+    Ok(Some(crate::domain::job::Provenance {
+        model_id: identifier(KEYS[0])?,
+        prompt_revision: identifier(KEYS[1])?,
+        policy_version: identifier(KEYS[2])?,
+    }))
 }
 
 /// Remove the connection string from a database error before it reaches a log.

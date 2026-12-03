@@ -157,6 +157,7 @@ mod tests {
             customer_id: None,
             subject: None,
             admitted_scopes: None,
+            provenance: None,
             actor: None,
             parent_request_id: None,
             parent_trace_id: None,

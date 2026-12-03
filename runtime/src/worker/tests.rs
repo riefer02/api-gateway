@@ -20,6 +20,7 @@ fn new_job() -> NewJob {
         parent_span_id: None,
         parent_trace_flags: None,
         admitted_scopes: Vec::new(),
+        provenance: None,
         idempotency: None,
     }
 }
@@ -36,6 +37,7 @@ fn config() -> WorkerConfig {
         policy_version: "runtime-v1".to_owned(),
         action_scopes: HashMap::new(),
         required_scopes: Vec::new(),
+        provenance: None,
     }
 }
 
@@ -695,6 +697,7 @@ async fn a_job_over_the_attempt_cap_fails_without_executing() {
         policy_version: "runtime-v1".to_owned(),
         action_scopes: HashMap::new(),
         required_scopes: Vec::new(),
+        provenance: None,
     };
     let engine = Engine::new(Arc::new(EchoConnector));
     let evidence = RecordingSink::new();
@@ -773,6 +776,7 @@ async fn a_long_job_renews_its_lease_while_executing() {
         policy_version: "runtime-v1".to_owned(),
         action_scopes: HashMap::new(),
         required_scopes: Vec::new(),
+        provenance: None,
     };
 
     assert!(
@@ -818,6 +822,7 @@ async fn a_hung_connector_times_out_and_fails_the_job() {
         policy_version: "runtime-v1".to_owned(),
         action_scopes: HashMap::new(),
         required_scopes: Vec::new(),
+        provenance: None,
     };
 
     assert!(
@@ -1148,6 +1153,41 @@ async fn queued_jobs_cannot_gain_scopes_from_a_rollout() {
             .expect("missing scope")
             .code,
         "approval_scope_changed"
+    );
+    assert_eq!(evidence.outcomes(), ["failed"]);
+}
+
+#[tokio::test]
+async fn tagged_jobs_cannot_dispatch_with_a_different_execution_config() {
+    let store = InMemoryJobStore::new();
+    let approvals = InMemoryApprovalStore::new();
+    let engine = Engine::new(Arc::new(PanicConnector));
+    let evidence = RecordingSink::new();
+    let mut new = new_job();
+    let mut provenance = crate::domain::job::Provenance {
+        model_id: "executor-v1".to_owned(),
+        prompt_revision: "original".to_owned(),
+        policy_version: "policy-v1".to_owned(),
+    };
+    new.provenance = Some(provenance.clone());
+    let job = store.create(new).await.unwrap();
+    provenance.prompt_revision = "changed".to_owned();
+    let config = WorkerConfig {
+        provenance: Some(provenance),
+        ..config()
+    };
+    process_one(&store, &approvals, None, &engine, &evidence, &config)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get(&job.tenant_id, job.id)
+            .await
+            .unwrap()
+            .error
+            .unwrap()
+            .code,
+        "execution_config_changed"
     );
     assert_eq!(evidence.outcomes(), ["failed"]);
 }

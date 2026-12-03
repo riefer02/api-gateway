@@ -127,6 +127,7 @@ fn state_with_policy(
         tokens,
         evidence: evidence.clone(),
         environment: "test".to_owned(),
+        provenance: None,
         max_body_bytes: 1_048_576,
         metrics: test_metrics(),
         heartbeat,
@@ -167,6 +168,72 @@ fn post_with(token: &str, key: Option<&str>, body: &str) -> Request<Body> {
     builder
         .body(Body::from(body.to_owned()))
         .expect("request")
+}
+
+#[tokio::test]
+async fn job_provenance_comes_from_deployment_and_survives_config_change() {
+    let (mut state, evidence) =
+        state_with_policy(test_tokens(), Heartbeat::new(), ApprovalPolicy::default());
+    state.provenance = Some(crate::domain::job::Provenance {
+        model_id: "executor-v1".to_owned(),
+        prompt_revision: "prompt-v1".to_owned(),
+        policy_version: "policy-v1".to_owned(),
+    });
+    let first = router(state.clone());
+    let spoof = post_with(
+        "alpha",
+        None,
+        r#"{"type":"report.generate","input":{},"provenance":{}}"#,
+    );
+    assert_eq!(
+        first
+            .clone()
+            .oneshot(spoof)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let created = first
+        .oneshot(post_job(Some("alpha")))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(created.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["provenance"]["prompt_revision"], "prompt-v1");
+    assert_eq!(evidence.last().unwrap()["provenance"], body["provenance"]);
+
+    state
+        .provenance
+        .as_mut()
+        .unwrap()
+        .prompt_revision = "prompt-v2".to_owned();
+    let old = state
+        .store
+        .get(
+            "acme",
+            Uuid::parse_str(body["id"].as_str().unwrap()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(old.provenance.unwrap().prompt_revision, "prompt-v1");
+    assert_eq!(
+        router(state)
+            .oneshot(post_job(Some("alpha")))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        evidence.last().unwrap()["provenance"]["prompt_revision"],
+        "prompt-v2"
+    );
 }
 
 fn get_job(token: &str, id: &str) -> Request<Body> {

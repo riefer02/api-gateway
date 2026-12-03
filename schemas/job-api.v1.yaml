@@ -629,6 +629,20 @@ components:
           type: [string, "null"]
           maxLength: 128
           description: The data partition this job may act on.
+    ExecutionProvenance:
+      type: object
+      additionalProperties: false
+      required: [model_id, prompt_revision, policy_version]
+      properties:
+        model_id:
+          $ref: "#/components/schemas/ExecutionIdentifier"
+        prompt_revision:
+          $ref: "#/components/schemas/ExecutionIdentifier"
+        policy_version:
+          $ref: "#/components/schemas/ExecutionIdentifier"
+    ExecutionIdentifier:
+      type: string
+      pattern: "^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$"
     Job:
       type: object
       additionalProperties: false
@@ -668,6 +682,8 @@ components:
           type: [string, "null"]
           maxLength: 128
           description: The gateway request that admitted the job.
+        provenance:
+          $ref: "#/components/schemas/ExecutionProvenance"
         created_at:
           type: string
           format: date-time

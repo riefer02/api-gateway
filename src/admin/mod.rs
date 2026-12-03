@@ -15,12 +15,14 @@ use crate::routing;
 /// parsed. Re-exported so the adapters keep one import site.
 pub(crate) use crate::config::AdminScope;
 
+pub(crate) mod accounting;
 pub(crate) mod accounts;
 pub(crate) mod audit_read;
 pub(crate) mod cli;
 pub(crate) mod http;
 pub(crate) mod keys;
 pub(crate) mod ledger;
+pub(crate) mod quality;
 pub(crate) mod routes;
 
 #[derive(Debug, Error)]

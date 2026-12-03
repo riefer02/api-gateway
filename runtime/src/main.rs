@@ -149,6 +149,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         policy_version: "runtime-v1".to_owned(),
         action_scopes: config.action_scopes.clone(),
         required_scopes: config.required_scopes.clone(),
+        provenance: config.provenance.clone(),
     };
 
     // Install the recorder before the workers start so early counters are kept.
@@ -213,6 +214,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         policy,
         tokens,
         evidence: Arc::clone(&evidence),
+        provenance: config.provenance,
         environment: config.environment.clone(),
         max_body_bytes: config.max_body_bytes,
         metrics,
