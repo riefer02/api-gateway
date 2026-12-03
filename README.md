@@ -376,8 +376,18 @@ curl -s "$ADMIN/v1/runs/$RUN_ID/ledger?tenant=acme&principal=oauth:user-1&limit=
 api-gateway admin ledger verify --tenant acme --principal oauth:user-1 --run "$RUN_ID"
 ```
 
-Without a `sequence` block, or without `X-Run-Id`, the route behaves exactly as before:
-no ledger row, no policy evaluation, and the existing audit row is unchanged. Retention
+With `sequence.require_run_grant` enabled, every tool call must carry a validated OAuth
+token with an issuer-controlled `railgate_run_id` claim. A supplied `X-Run-Id` must
+match that claim. The IdP must grant IDs from a trusted workflow and must not
+reissue a run grant after its ledger retention window. `max_cost_micros`
+caps the sum of configured admission costs and requires an explicit default tool
+cost. Configure the cap consistently across the run's governed routes.
+Actual provider billing still belongs to the provider. Sequence rules govern
+admission order. Workflows that depend on external execution order must enforce
+it where they dispatch the actions.
+
+Without a `sequence` block, or without either a header or a required run grant,
+no ledger row is written and no sequence policy is evaluated. Retention
 deletes whole runs so every retained chain is complete. The chain is unkeyed and lives in
 the same database; see [`docs/adr/0007-call-ledger.md`](docs/adr/0007-call-ledger.md) for
 what it does and does not detect.

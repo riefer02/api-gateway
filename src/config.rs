@@ -496,6 +496,7 @@ pub struct OAuthConfig {
     pub algorithms: Vec<String>,
     pub clock_skew: Duration,
     pub jwks_ttl: Duration,
+    pub jwks_max_age: Duration,
     /// Fail `/ready` when OAuth is configured but no signing key is cached.
     /// Set false only when the deployment serves API-key traffic independently
     /// of the IdP and accepts an OAuth outage without draining the fleet.
@@ -1031,6 +1032,12 @@ fn validate(config: &Config, problems: &mut Vec<String>) {
         if oauth.jwks_ttl.is_zero() || oauth.jwks_ttl > Duration::from_secs(3_600) {
             problems.push("OAUTH_JWKS_TTL_SECS must be between 1 and 3600 seconds".to_owned());
         }
+        if oauth.jwks_max_age < oauth.jwks_ttl || oauth.jwks_max_age > Duration::from_secs(86_400) {
+            problems.push(
+                "OAUTH_JWKS_MAX_AGE_SECS must be at least the TTL and at most 86400 seconds"
+                    .to_owned(),
+            );
+        }
         if oauth.clock_skew > Duration::from_secs(300) {
             problems.push("OAUTH_CLOCK_SKEW_SECS must not exceed 300 seconds".to_owned());
         }
@@ -1436,6 +1443,7 @@ fn oauth_config(
         algorithms,
         clock_skew: seconds_or(source, "OAUTH_CLOCK_SKEW_SECS", 30, problems),
         jwks_ttl: seconds_or(source, "OAUTH_JWKS_TTL_SECS", 300, problems),
+        jwks_max_age: seconds_or(source, "OAUTH_JWKS_MAX_AGE_SECS", 3600, problems),
         require_jwks_for_readiness: boolean_or(
             source,
             "OAUTH_JWKS_REQUIRED_FOR_READINESS",
@@ -2530,6 +2538,7 @@ mod tests {
             ("OAUTH_AUTHORIZATION_SERVERS", "https://auth.example.com"),
             ("OAUTH_CLOCK_SKEW_SECS", "3600"),
             ("OAUTH_JWKS_TTL_SECS", "86400"),
+            ("OAUTH_JWKS_MAX_AGE_SECS", "120"),
         ] {
             values.insert(key.to_owned(), value.to_owned());
         }
@@ -2539,6 +2548,7 @@ mod tests {
 
         assert!(message.contains("OAUTH_CLOCK_SKEW_SECS"));
         assert!(message.contains("OAUTH_JWKS_TTL_SECS"));
+        assert!(message.contains("OAUTH_JWKS_MAX_AGE_SECS"));
     }
 
     #[test]

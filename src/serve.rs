@@ -62,40 +62,24 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
         .map_err(|problem| format!("OAUTH configuration: {problem}"))?
         .map(Arc::new);
 
-    let mut jwks_retry_task = None;
-
-    if let Some(oauth) = &oauth {
-        match oauth.warm().await {
-            Ok(()) => {}
-            Err(error) => {
-                // API-key traffic can still start; OAuth requests fail closed.
-                tracing::warn!(
-                    ?error,
-                    "could not warm the JWKS cache; retrying in the background"
-                );
-
-                // Readiness holds this replica out of rotation while the cache
-                // is empty, so waiting for an inbound OAuth request would never
-                // recover. Retry without one.
-                let oauth = Arc::clone(oauth);
-                jwks_retry_task = Some(tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-
-                        match oauth.warm().await {
-                            Ok(()) => {
-                                tracing::info!("JWKS cache warmed after a retry");
-                                break;
-                            }
-                            Err(error) => {
-                                tracing::debug!(?error, "JWKS retry failed");
-                            }
-                        }
-                    }
-                }));
-            }
+    let jwks_retry_task = if let Some(oauth) = &oauth {
+        if let Err(error) = oauth.warm().await {
+            tracing::warn!(?error, "could not warm the JWKS cache");
         }
-    }
+        // Refresh independently of requests so a replica taken out of rotation
+        // at the maximum key age can recover when the issuer returns.
+        let oauth = Arc::clone(oauth);
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if let Err(error) = oauth.refresh_if_stale().await {
+                    tracing::debug!(?error, "JWKS refresh failed");
+                }
+            }
+        }))
+    } else {
+        None
+    };
 
     let exchange = config
         .oauth

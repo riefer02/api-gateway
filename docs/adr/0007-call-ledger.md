@@ -25,7 +25,9 @@ Add a separate `call_ledger` table. Do not chain `data_audit_events`.
 
 - **The ledger is opt-in per route.** A route opts in with a `sequence` object
   inside its tool policy, and a request opts in with a well-formed `x-run-id`
-  header. Without both, no ledger row is written and no policy is evaluated.
+  header. A route can set `require_run_grant` to require a signed OAuth
+  `railgate_run_id` claim on tool calls. In that mode the header is optional
+  and any supplied value must match the claim.
 - **The ledger is synchronous, on the request path.** A ledger row is inserted
   in the same transaction that reads `run_state`, evaluates the sequence rules,
   claims the next `seq`, and advances the chain. This is the cost of evidence:
@@ -57,7 +59,9 @@ Add a separate `call_ledger` table. Do not chain `data_audit_events`.
   size; `response_bytes` is null in v1 because the ledger row is written before
   the response exists. `response_bytes` stays in the schema and the hash material:
   removing it would change the material of chains already written. Neither byte
-  field is a policy input.
+  field is a policy input. A configured `max_cost_micros` caps the sum of
+  configured costs charged on admission within the same transaction.
+  Denied calls add no cost.
 
 ## Measured cost
 

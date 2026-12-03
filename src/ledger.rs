@@ -398,6 +398,15 @@ async fn try_record(
             .ok_or_else(|| sqlx::Error::Protocol("ledger sequence exhausted".to_owned()))?;
 
         let decision = decide(policy, &counts, &tools, &call.tool_name);
+        let decision = if decision.is_allowed()
+            && policy
+                .max_cost_micros
+                .is_some_and(|max| cumulative_cost_micros.saturating_add(call.cost_micros) > max)
+        {
+            LedgerDecision::Deny(SequenceRule::MaxCost)
+        } else {
+            decision
+        };
         let cost = if decision.is_allowed() {
             i64::try_from(call.cost_micros).unwrap_or(i64::MAX)
         } else {
@@ -1857,6 +1866,55 @@ mod tests {
         assert_eq!(report.verified, 2);
         assert_eq!(report.broken, None);
 
+        cleanup(&pool, &tenant).await;
+    }
+
+    #[tokio::test]
+    async fn a_run_cost_cap_applies_across_calls_without_charging_denials() {
+        let Some(pool) = crate::testing::pg_pool().await else {
+            return;
+        };
+        let tenant = crate::testing::unique("ledger-cost-cap");
+        let run_id = crate::testing::unique("run");
+        let policy = SequencePolicy {
+            max_cost_micros: Some(10),
+            unit_cost_micros: std::collections::HashMap::from([("*".to_owned(), 6)]),
+            ..SequencePolicy::default()
+        };
+        let context = context(&tenant, &run_id);
+        let first = LedgerCall {
+            tool_name: "search".to_owned(),
+            cost_micros: 6,
+        };
+        let denied = LedgerCall {
+            tool_name: "write".to_owned(),
+            cost_micros: 5,
+        };
+        let fits = LedgerCall {
+            tool_name: "read".to_owned(),
+            cost_micros: 4,
+        };
+
+        assert_eq!(
+            record_calls(&pool, &policy, &context, &[first])
+                .await
+                .expect("first"),
+            vec![LedgerDecision::Allow]
+        );
+        assert_eq!(
+            record_calls(&pool, &policy, &context, &[denied, fits])
+                .await
+                .expect("remaining"),
+            vec![
+                LedgerDecision::Deny(SequenceRule::MaxCost),
+                LedgerDecision::Allow
+            ]
+        );
+        let rows = page(&pool, &tenant, &run_id, None, 10)
+            .await
+            .expect("page");
+        assert_eq!(rows[1].cumulative_cost_micros, 6);
+        assert_eq!(rows[2].cumulative_cost_micros, 10);
         cleanup(&pool, &tenant).await;
     }
 

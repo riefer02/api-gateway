@@ -464,6 +464,29 @@ async fn apply_tool_policy(
                     }),
             });
 
+            let run_id = match bound_run_id(
+                route.tool_policy.sequence.as_ref(),
+                identity.run_grant.as_deref(),
+                run_id,
+                !evaluated.calls.is_empty(),
+            ) {
+                Ok(run_id) => run_id,
+                Err(error) => {
+                    audit.deny();
+                    audit.rule("run_grant_required");
+                    return Err(error);
+                }
+            };
+            if let Some(run_id) = run_id
+                && let Ok(value) = HeaderValue::from_str(run_id)
+            {
+                audit.run_id(Some(run_id));
+                parts
+                    .headers
+                    .insert("x-run-id", value.clone());
+                rate_headers.insert("x-run-id", value);
+            }
+
             let named_tools = !allowed.is_all();
             let ledger_active = route.tool_policy.sequence.is_some() && run_id.is_some();
 
@@ -731,8 +754,6 @@ async fn apply_tool_policy(
 /// gateway mints: this one is the caller's key for joining its own logs to the
 /// audit row, so it is validated but never trusted for anything else.
 fn run_id_header(headers: &HeaderMap) -> Result<Option<String>, AppError> {
-    const MAX: usize = 128;
-
     let mut values = headers.get_all("x-run-id").iter();
     let Some(value) = values.next() else {
         return Ok(None);
@@ -749,19 +770,40 @@ fn run_id_header(headers: &HeaderMap) -> Result<Option<String>, AppError> {
         .to_str()
         .map_err(|_| AppError::bad_request("`x-run-id` must be valid ASCII"))?;
 
-    let valid = !value.is_empty()
-        && value.len() <= MAX
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'));
-
-    if !valid {
+    if !valid_run_id(value) {
         return Err(AppError::bad_request(
             "`x-run-id` must be 1-128 characters of A-Z, a-z, 0-9, '.', '_', ':' or '-'",
         ));
     }
 
     Ok(Some(value.to_owned()))
+}
+
+fn valid_run_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b':' | b'-'))
+}
+
+fn bound_run_id<'a>(
+    policy: Option<&crate::mcp::SequencePolicy>,
+    grant: Option<&'a str>,
+    requested: Option<&'a str>,
+    has_calls: bool,
+) -> Result<Option<&'a str>, AppError> {
+    if !has_calls || !policy.is_some_and(|policy| policy.require_run_grant) {
+        return Ok(requested);
+    }
+
+    let granted = grant
+        .filter(|value| valid_run_id(value))
+        .ok_or(AppError::Forbidden)?;
+    if requested.is_some_and(|value| value != granted) {
+        return Err(AppError::Forbidden);
+    }
+    Ok(Some(granted))
 }
 
 /// Reads a header that must occur at most once. Duplicate values are
@@ -1139,6 +1181,25 @@ mod tests {
         assert_eq!(tool_metric_label("invented", "allow", false), "unlisted");
         assert_eq!(tool_metric_label("invented", "deny", false), "unlisted");
         assert_eq!(tool_metric_label("search", "deny", true), "unlisted");
+    }
+
+    #[test]
+    fn an_issuer_grant_controls_the_effective_run_id() {
+        let policy = crate::mcp::SequencePolicy {
+            require_run_grant: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            bound_run_id(Some(&policy), Some("approved"), None, true).unwrap(),
+            Some("approved")
+        );
+        assert!(bound_run_id(Some(&policy), Some("approved"), Some("other"), true).is_err());
+        assert!(bound_run_id(Some(&policy), Some("bad id"), None, true).is_err());
+        assert!(
+            bound_run_id(Some(&policy), None, None, false)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

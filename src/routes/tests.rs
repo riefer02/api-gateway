@@ -2362,3 +2362,41 @@ async fn a_partially_denied_batch_forwards_only_the_allowed_calls() {
 
     crate::ledger::delete_run_for_test(&pool, "tenant-in-memory", &run_id).await;
 }
+
+#[tokio::test]
+async fn tool_calls_on_a_grant_required_route_need_a_signed_run() {
+    let upstream = wiremock::MockServer::start().await;
+    let mut policy = sequence_policy(Some(1));
+    policy
+        .sequence
+        .as_mut()
+        .unwrap()
+        .require_run_grant = true;
+    let (app, token, recorder) = app_with_policy_and_pool(
+        &upstream.uri(),
+        policy,
+        &testing::config(),
+        unreachable_pool(),
+    );
+    let response = app.oneshot(
+        Request::builder().method("POST").uri("/swapi")
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-run-id", "caller-correlation")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{}}}"#)).unwrap(),
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(
+        upstream
+            .received_requests()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        recorder.events()[0]
+            .sequence_rule
+            .as_deref(),
+        Some("run_grant_required")
+    );
+}

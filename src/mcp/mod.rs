@@ -49,8 +49,13 @@ pub(crate) struct ToolPolicy {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SequencePolicy {
+    /// Require an issuer-signed run ID for every tool call on this route.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) require_run_grant: bool,
     #[serde(default)]
     pub(crate) max_calls: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_cost_micros: Option<u64>,
     #[serde(default)]
     pub(crate) max_distinct_tools: Option<u64>,
     /// Ordered rules: once a tool matching `tool` has been called in the run,
@@ -77,6 +82,7 @@ pub(crate) struct DenyAfter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SequenceRule {
     MaxCalls,
+    MaxCost,
     MaxDistinctTools,
     DenyAfter,
 }
@@ -85,6 +91,7 @@ impl SequenceRule {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::MaxCalls => "max_calls",
+            Self::MaxCost => "max_cost_micros",
             Self::MaxDistinctTools => "max_distinct_tools",
             Self::DenyAfter => "deny_after",
         }
@@ -95,6 +102,7 @@ impl SequencePolicy {
     pub(crate) fn validate(&self) -> Result<(), String> {
         for (name, value) in [
             ("max_calls", self.max_calls),
+            ("max_cost_micros", self.max_cost_micros),
             ("max_distinct_tools", self.max_distinct_tools),
         ] {
             if value.is_some_and(|value| value > i64::MAX as u64) {
@@ -133,6 +141,10 @@ impl SequencePolicy {
             for pattern in &rule.then {
                 validate_tool_pattern("deny_after.then", pattern)?;
             }
+        }
+
+        if self.max_cost_micros.is_some() && !self.unit_cost_micros.contains_key("*") {
+            return Err("max_cost_micros requires an explicit default tool cost (*)".to_owned());
         }
 
         if self.unit_cost_micros.len() > MAX_UNIT_COSTS {

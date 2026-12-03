@@ -70,6 +70,7 @@ pub(crate) struct OAuthIdentity {
     pub(crate) token_id: Option<String>,
     /// Configured claims, as strings, for audit attribution.
     pub(crate) asserted: std::collections::BTreeMap<String, String>,
+    pub(crate) run_grant: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -123,7 +124,11 @@ impl OAuth {
             resource_metadata_url: metadata_url.to_string(),
             metadata_path: metadata_url.path().to_owned(),
             metadata,
-            jwks: Arc::new(JwksCache::new(&config.jwks_uri, config.jwks_ttl)?),
+            jwks: Arc::new(JwksCache::new(
+                &config.jwks_uri,
+                config.jwks_ttl,
+                config.jwks_max_age,
+            )?),
             require_jwks_for_readiness: config.require_jwks_for_readiness,
             audit_claims: config.audit_claims.clone(),
         })
@@ -136,6 +141,12 @@ impl OAuth {
             .refresh(true)
             .await
             .map(|_| ())
+    }
+
+    pub(crate) async fn refresh_if_stale(&self) -> Result<(), OAuthError> {
+        let result = self.jwks.refresh(false).await;
+        self.jwks.has_keys();
+        result
     }
 
     /// Whether a usable key set is cached. Readiness uses this so an
@@ -256,6 +267,11 @@ impl OAuth {
             scopes,
             roles,
             token_id: claims.jti,
+            run_grant: claims
+                .extra
+                .get("railgate_run_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             asserted,
         })
     }
@@ -492,6 +508,7 @@ struct JwksCache {
     uri: String,
     client: reqwest::Client,
     ttl: Duration,
+    max_age: Duration,
     state: RwLock<CacheState>,
     refresh: tokio::sync::Mutex<()>,
     refreshing: AtomicBool,
@@ -505,7 +522,7 @@ struct CacheState {
 }
 
 impl JwksCache {
-    fn new(uri: &str, ttl: Duration) -> Result<Self, String> {
+    fn new(uri: &str, ttl: Duration, max_age: Duration) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .connect_timeout(Duration::from_secs(2))
@@ -518,6 +535,7 @@ impl JwksCache {
             uri: uri.to_owned(),
             client,
             ttl,
+            max_age,
             state: RwLock::new(CacheState::default()),
             refresh: tokio::sync::Mutex::new(()),
             refreshing: AtomicBool::new(false),
@@ -590,19 +608,25 @@ impl JwksCache {
     }
 
     fn has_keys(&self) -> bool {
-        self.state
+        let state = self
+            .state
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .keys
-            .as_ref()
-            .is_some_and(|keys| {
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let age = state.fetched_at.map(|at| at.elapsed());
+        if let Some(age) = age {
+            metrics::gauge!(crate::metric_names::OAUTH_JWKS_AGE_SECONDS).set(age.as_secs_f64());
+        }
+        let ready = age.is_some_and(|age| age < self.max_age)
+            && state.keys.as_ref().is_some_and(|keys| {
                 keys.keys.iter().any(|jwk| {
                     !matches!(
                         jwk.common.public_key_use,
                         Some(jsonwebtoken::jwk::PublicKeyUse::Encryption)
                     )
                 })
-            })
+            });
+        metrics::gauge!(crate::metric_names::OAUTH_JWKS_READY).set(f64::from(u8::from(ready)));
+        ready
     }
 
     fn is_fresh(&self) -> bool {
@@ -621,6 +645,12 @@ impl JwksCache {
             .state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state
+            .fetched_at
+            .is_none_or(|at| at.elapsed() >= self.max_age)
+        {
+            return None;
+        }
         let keys = state.keys.as_ref()?;
 
         match kid {
@@ -669,14 +699,7 @@ impl JwksCache {
         // once a usable key set exists. Without this, random `kid` values turn
         // every request into a fetch against the issuer.
         if too_soon {
-            let has_keys = self
-                .state
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .keys
-                .is_some();
-
-            if has_keys {
+            if self.has_keys() {
                 return Ok(());
             }
 
@@ -702,12 +725,15 @@ impl JwksCache {
             }
             Err(error) => {
                 // A transient JWKS failure must not discard a usable cache.
-                if state.keys.is_some() {
+                if state
+                    .fetched_at
+                    .is_some_and(|at| at.elapsed() < self.max_age)
+                {
                     tracing::warn!(%error, "JWKS refresh failed; using cached keys");
                     Ok(())
                 } else {
                     metrics::gauge!(crate::metric_names::OAUTH_JWKS_READY).set(0.0);
-                    tracing::warn!(%error, "JWKS unavailable and no keys are cached");
+                    tracing::warn!(%error, "JWKS unavailable and no usable keys are cached");
                     Err(OAuthError::Unavailable)
                 }
             }
@@ -858,6 +884,7 @@ IBtZQ7lereVwJCPn4Be5FQ==
             algorithms: vec!["rs256".to_owned()],
             clock_skew: Duration::from_secs(5),
             jwks_ttl: Duration::from_secs(300),
+            jwks_max_age: Duration::from_secs(3600),
             require_jwks_for_readiness: true,
             resource: AUDIENCE.to_owned(),
             authorization_servers: vec![ISSUER.to_owned()],
@@ -871,7 +898,12 @@ IBtZQ7lereVwJCPn4Be5FQ==
     #[tokio::test]
     async fn a_stale_key_is_served_without_waiting_for_the_refresh() {
         let cache = Arc::new(
-            JwksCache::new("http://127.0.0.1:1/jwks", Duration::from_secs(300)).expect("cache"),
+            JwksCache::new(
+                "http://127.0.0.1:1/jwks",
+                Duration::from_secs(300),
+                Duration::from_secs(3600),
+            )
+            .expect("cache"),
         );
 
         {
@@ -894,6 +926,29 @@ IBtZQ7lereVwJCPn4Be5FQ==
             started.elapsed() < Duration::from_secs(1),
             "the request must not wait for the background refresh"
         );
+    }
+
+    #[tokio::test]
+    async fn signing_keys_past_maximum_age_are_unavailable() {
+        let cache = Arc::new(
+            JwksCache::new(
+                "http://127.0.0.1:1/jwks",
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .expect("cache"),
+        );
+        {
+            let mut state = cache.state.write().expect("state");
+            state.keys = Some(Arc::new(jwks()));
+            state.fetched_at = Some(Instant::now() - Duration::from_secs(11));
+            state.last_attempt = Some(Instant::now());
+        }
+        assert!(!cache.has_keys());
+        assert!(matches!(
+            cache.key(Some("test-key")).await,
+            Err(OAuthError::Unavailable)
+        ));
     }
 
     #[test]
@@ -926,6 +981,7 @@ IBtZQ7lereVwJCPn4Be5FQ==
             "email": "user@example.com",
             "azp": "chatgpt",
             "jti": "token-1",
+            "railgate_run_id": "run-approved",
             "scope": "mcp:tools read",
             "groups": ["support"],
         })
@@ -951,6 +1007,7 @@ IBtZQ7lereVwJCPn4Be5FQ==
         assert!(identity.scopes.contains("mcp:tools"));
         assert!(identity.roles.contains("support"));
         assert_eq!(identity.token_id.as_deref(), Some("token-1"));
+        assert_eq!(identity.run_grant.as_deref(), Some("run-approved"));
     }
 
     #[tokio::test]

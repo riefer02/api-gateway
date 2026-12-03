@@ -883,15 +883,24 @@ components:
         sequence:
           type: object
           description: |
-            Optional per-run sequence policy. Honoured only when `mode` is
-            `allow_list`, and only for requests that carry a valid `X-Run-Id`.
-            Absent means the route behaves exactly as before. The run is the
-            only scope; there is no window field and no separate unit limit.
+            Optional per-run sequence policy for `allow_list` routes. In
+            header-based mode, a valid `X-Run-Id` activates the policy.
+            With `require_run_grant` enabled, every tool call needs a valid
+            issuer-signed `railgate_run_id` OAuth claim and any supplied
+            `X-Run-Id` must match. Order is the order of admission decisions.
           additionalProperties: false
           properties:
+            require_run_grant:
+              type: boolean
+              default: false
+              description: Require a trusted OAuth run claim for tool calls.
             max_calls:
               type: integer
               minimum: 0
+            max_cost_micros:
+              type: integer
+              minimum: 0
+              description: Cap total configured cost per run. Requires an explicit default tool cost.
             max_distinct_tools:
               type: integer
               minimum: 0
@@ -1008,6 +1017,7 @@ components:
             smaller limit by the migration.
           enum:
             - max_calls
+            - max_cost_micros
             - max_distinct_tools
             - max_units
             - deny_after

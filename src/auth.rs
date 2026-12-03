@@ -117,6 +117,7 @@ pub(crate) struct Principal {
     /// `service`, so tool policy can grant them deliberately.
     pub(crate) roles: HashSet<String>,
     pub(crate) token_id: Option<String>,
+    pub(crate) run_grant: Option<String>,
     /// The inbound access token, kept only for RFC 8693 exchange. It is
     /// zeroized on drop and never logged.
     pub(crate) subject_token: Option<crate::config::SecretString>,
@@ -255,6 +256,7 @@ pub(crate) async fn verify_api_key(
         scopes: credential.key.scopes,
         roles: HashSet::from(["service".to_owned()]),
         token_id: None,
+        run_grant: None,
         subject_token: None,
         asserted: BTreeMap::new(),
     })
@@ -371,6 +373,7 @@ pub(crate) async fn authenticate(
             scopes: identity.scopes,
             roles: identity.roles,
             token_id: identity.token_id,
+            run_grant: identity.run_grant,
             subject_token: Some(crate::config::SecretString::new(token.to_owned())),
             asserted: identity.asserted,
         };
@@ -644,6 +647,7 @@ mod tests {
             scopes: HashSet::from(["read".to_owned()]),
             roles: HashSet::from(["service".to_owned()]),
             token_id: None,
+            run_grant: None,
             subject_token: None,
             asserted: BTreeMap::new(),
         };
@@ -710,6 +714,7 @@ mod tests {
             scopes: HashSet::new(),
             roles: HashSet::new(),
             token_id: None,
+            run_grant: None,
             subject_token: None,
             asserted: BTreeMap::new(),
         };
@@ -731,6 +736,7 @@ mod tests {
             scopes: HashSet::new(),
             roles: HashSet::new(),
             token_id: None,
+            run_grant: None,
             subject_token: None,
             asserted: BTreeMap::new(),
         };

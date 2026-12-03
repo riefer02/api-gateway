@@ -81,6 +81,7 @@ mod tests {
             algorithms: vec!["rs256".to_owned()],
             clock_skew: Duration::from_secs(5),
             jwks_ttl: Duration::from_secs(300),
+            jwks_max_age: Duration::from_secs(3600),
             require_jwks_for_readiness,
             resource: "https://gateway.example.com/mcp".to_owned(),
             authorization_servers: vec!["https://auth.example.com".to_owned()],
