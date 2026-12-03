@@ -974,8 +974,15 @@ async fn recovery_reconciles_receipts_before_spending_another_attempt() {
             Some(ApprovalEventKind::OutcomeFailed),
             Some("connector_transient"),
             3,
+            Some("approval_outcome_unknown"),
+            1,
+        ),
+        (
+            Some(ApprovalEventKind::OutcomeUnknown),
             None,
-            2,
+            3,
+            Some("approval_outcome_unknown"),
+            1,
         ),
     ] {
         let store = InMemoryJobStore::new();
@@ -1085,16 +1092,10 @@ async fn recovery_reconciles_receipts_before_spending_another_attempt() {
             max_attempts,
             ..config()
         };
-        process_one(
-            &store,
-            &approvals,
-            None,
-            &engine,
-            &RecordingSink::new(),
-            &policy,
-        )
-        .await
-        .expect("recover");
+        let evidence = RecordingSink::new();
+        process_one(&store, &approvals, None, &engine, &evidence, &policy)
+            .await
+            .expect("recover");
         let finished = store
             .get(&job.tenant_id, job.id)
             .await
@@ -1119,6 +1120,14 @@ async fn recovery_reconciles_receipts_before_spending_another_attempt() {
         assert_eq!(record.consumptions.len(), expected_consumptions);
         if receipt.is_none() {
             assert_eq!(record.events[0].kind, ApprovalEventKind::OutcomeUnknown);
+        } else {
+            assert_eq!(record.events.len(), 1, "the existing receipt is immutable");
+            assert!(
+                !evidence
+                    .event_types()
+                    .iter()
+                    .any(|event| event == "runtime.job.approval_outcome")
+            );
         }
     }
 }

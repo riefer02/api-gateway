@@ -10,6 +10,7 @@ the job state, approval state, and upstream call history agree.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import statistics
@@ -22,6 +23,8 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+
+from reconcile_services import ADMISSIONS_SQL, JOBS_SQL, reconcile
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPOSE = [
@@ -44,19 +47,20 @@ PROMETHEUS = "http://127.0.0.1:19090"
 
 
 
-def run(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+def run(*args: str, check: bool = True, input: str | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         list(args),
         cwd=ROOT,
         check=check,
         text=True,
+        input=input,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
 
 
-def compose(*args: str) -> subprocess.CompletedProcess:
-    return run(*COMPOSE, *args)
+def compose(*args: str, input: str | None = None) -> subprocess.CompletedProcess:
+    return run(*COMPOSE, *args, input=input)
 
 
 def http(
@@ -65,6 +69,8 @@ def http(
     body: dict | None = None,
     token: str | None = None,
     form: dict | None = None,
+    *,
+    request_id: str | None = None,
 ) -> tuple[int, object]:
     data = None
     headers = {"accept": "application/json"}
@@ -76,6 +82,8 @@ def http(
         headers["content-type"] = "application/json"
     if token:
         headers["authorization"] = f"Bearer {token}"
+    if request_id:
+        headers["x-request-id"] = request_id
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
@@ -115,11 +123,14 @@ def wait_for(url: str, timeout: float = 90) -> None:
     raise RuntimeError(f"timed out waiting for {url}")
 
 
-def token(user: str, audience: str) -> str:
+def token(user: str, audience: str, *, parent_request_id: str | None = None) -> str:
+    form = {"grant_type": "password", "username": user, "audience": audience}
+    if parent_request_id:
+        form["parent_request_id"] = parent_request_id
     status, value = http(
         "POST",
         f"{IDP}/token",
-        form={"grant_type": "password", "username": user, "audience": audience},
+        form=form,
     )
     assert status == 200, value
     return value["access_token"]
@@ -284,12 +295,31 @@ def approval_events(bearer: str, job_id: str) -> list[dict]:
 
 def release_smoke() -> None:
     audience = configure_gateway_route()
-    owner = token("user-1", audience)
+    request_id = str(uuid.uuid4())
+    owner = token("user-1", audience, parent_request_id=request_id)
     approver = token("user-2", audience)
     base = f"{GATEWAY}/agent"
     reset()
     chaos("ok", pages=1, page_size=2)
-    job_id = create_job(owner, "invoice.update", {"tool": "list", "limit": 2}, base)
+    compose(
+        "exec", "-T", "gateway", "/usr/local/bin/api-gateway", "admin",
+        "route", "put", "runtime-admissions", "--prefix", "/submit", "--upstream", "runtime",
+        "--method", "POST", "--rewrite", "/jobs", "--scope", "runtime:jobs",
+    )
+    deadline = time.monotonic() + 20
+    while True:
+        status, _ = http("GET", f"{GATEWAY}/submit", token=owner)
+        if status == 405:
+            break
+        assert status == 404 and time.monotonic() < deadline, "job admission route did not converge"
+        time.sleep(0.25)
+    status, job = http(
+        "POST", f"{GATEWAY}/submit",
+        {"type": "invoice.update", "input": {"tool": "list", "limit": 2}},
+        token=owner, request_id=request_id,
+    )
+    assert status == 202 and job["parent_request_id"] == request_id, "admission lost its request ID"
+    job_id = job["id"]
     wait_job(owner, job_id, {"awaiting_approval"}, base=base)
     assert stats()["stats"]["requests"] == 0, "approval-gated job dispatched early"
 
@@ -312,10 +342,41 @@ def release_smoke() -> None:
         if [event["kind"] for event in events] == expected:
             assert len({event["event_id"] for event in events}) == len(expected)
             assert events[-1]["detail"]["action_id"] == events[-2]["detail"]["action_id"]
-            reconcile_cancelled_job(base, owner, approver)
+            reconcile_cancelled_job(base, token("user-1", audience), approver)
+            reconcile_admission(job_id, request_id)
             return
         time.sleep(0.25)
     raise AssertionError("approval feed did not contain the complete lifecycle")
+
+
+def reconcile_admission(job_id: str, request_id: str) -> None:
+    now = datetime.now(timezone.utc)
+    start, end = now - timedelta(hours=1), now + timedelta(hours=1)
+
+    def rows(database: str, query: str) -> list[dict]:
+        output = compose(
+            "exec", "-T", "db", "sh", "-c",
+            'exec psql -X -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" '
+            '-d "${1:-$POSTGRES_DB}" -v lower="$2" -v upper="$3" -v route=runtime-admissions',
+            "psql", database, start.isoformat(), end.isoformat(),
+            input="BEGIN READ ONLY;\n" + query + "\nCOMMIT;",
+        ).stdout
+        return [row for line in output.splitlines()
+                if (row := json.loads(line))["request_id"] == request_id]
+
+    jobs = rows("api_runtime", JOBS_SQL)
+    assert len(jobs) == 1 and jobs[0]["job_id"] == job_id, "missing runtime lifecycle row"
+    deadline = time.monotonic() + 10
+    while True:
+        admissions = rows("", ADMISSIONS_SQL)
+        if admissions:
+            break
+        assert time.monotonic() < deadline, "gateway audit did not flush the job admission"
+        time.sleep(0.25)
+    report = reconcile(admissions, jobs, start, end, start, start, {})
+    assert report["matched_job_states"] == {"succeeded": 1}, report
+    assert report["counts"]["unexplained"] == 0, report
+    print("Gateway audit and runtime job matched by request ID", flush=True)
 
 
 def reconcile_cancelled_job(base: str, owner: str, approver: str) -> None:

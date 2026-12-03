@@ -356,8 +356,10 @@ api-gateway admin audit data --limit 20
 Each row carries the tenant, OIDC subject, assistant client, MCP method, tool, decision,
 status, latency, request id, and token id. Payloads, tokens, and verifier material never
 appear. Writes go through a bounded queue and a batched insert; a full queue increments
-`gateway_data_audit_dropped_total` rather than slowing the request. The audit row is per
-request (a batch names its first tool) and is recorded when the response body completes.
+`gateway_data_audit_dropped_total`. The writer isolates rejected rows within a bounded
+number of inserts so valid rows from the batch can survive a constraint error.
+Unresolved writes count toward `gateway_data_audit_write_failures_total`. The audit row
+is per request (a batch names its first tool) and is recorded when the response body completes.
 For a long-lived SSE stream that is the disconnect time, and `latency_ms` is the stream
 lifetime; `detail.incomplete` means the body was not fully delivered. The opt-in call
 ledger below is per `tools/call`.

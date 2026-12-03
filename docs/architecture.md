@@ -246,21 +246,25 @@ here.
   explicit: deleting a whole run is indistinguishable from retention.
 - **Run count is caller-controlled.** A caller can choose a fresh `X-Run-Id` and create
   another `run_state` row and chain; retention and the tenant/user rate limits bound the
-  growth, not a separate table quota. The per-run budget is therefore resettable by the
-  caller (ADR 0007).
+  growth. A fresh run gets new per-run counters. An opt-in daily principal ceiling
+  still accounts for configured charges across runs (ADRs 0007 and 0014).
 - **The JWKS and exchange caches are per replica.** An IdP outage is absorbed per replica
   and a cold replica re-fetches on first use.
 - **Approvals have their own retention window, then cascade.** A terminal job is kept
   until both `RUNTIME_JOB_RETENTION_DAYS` and `RUNTIME_APPROVAL_RETENTION_DAYS` (measured
   from the latest approval activity) elapse; `action_intents`, requests, decisions, and consumptions
-  then cascade with the job. `GET /approvals/export` exists for a longer append-only
-  archive; without one, the database rows remain the only record (ADR 0012).
+  then cascade with the job. Unresolved consumptions hold the job and its history
+  until an approver records a verified result. `GET /approvals/export` exists for
+  a longer append-only archive. Without one, the database rows remain the only
+  record (ADR 0012).
 
 ## Enforcement
 
 `just check` is the gateway gate; `just check-all` adds the runtime workspace and the
-JSON Schema/OpenAPI check. CI also runs migration round-trips, alert parsing, actionlint,
-and image builds, which no single local recipe covers.
+JSON Schema/OpenAPI check. Pull requests also validate the alert rules,
+workflows, and manifests. Image builds and assembled smoke run after merges
+to main. Nightly checks add migration round-trips, held-out evaluation, and
+the extended stack drills described in [Chaos testing](chaos.md).
 
 | Check | Catches |
 |---|---|

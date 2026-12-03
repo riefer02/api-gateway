@@ -32,6 +32,10 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- A rejected audit row no longer discards the other valid rows in its batch
+  when the writer can isolate the bad row within its insert limit.
+- A legacy transient approval receipt keeps an unsafe-to-repeat action in
+  reconciliation instead of dispatching it again.
 - The reference connector completes empty and single-page list and search results.
 - Replayed job submissions emit admission evidence and counters only on the
   original creation. Retention preserves unresolved approval consumptions.

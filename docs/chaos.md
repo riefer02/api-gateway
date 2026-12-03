@@ -17,9 +17,18 @@ just alerts-check
 `just release-smoke` builds and boots the gateway and runtime images. It admits
 an approval-gated single-page read through the gateway, confirms the downstream
 request waits for a decision, and checks the persisted action result through the
-approval feed. The Stack integration workflow runs this on pull requests and
-main. Weekly and on extended manual dispatches, it also runs the restart suite,
-queue measurement, and [read-only staging proof](../deploy/staging/README.md).
+approval feed. It also matches a gateway audit row to the persisted runtime
+job using a correlation ID carried in the fixture's signed token. The Stack
+integration workflow runs this after merges to main, nightly, and on manual
+dispatch. Nightly and extended manual runs also cover recovery, mixed-tenant
+queueing, the old-to-new runtime rollout, logical restore, and the
+[read-only staging proof](../deploy/staging/README.md).
+
+Pull requests run both workspaces' Rust suites with Postgres, the six-case
+reference evaluation included in the runtime tests, and the format,
+architecture, dependency, schema, manifest, and alert checks. Fresh database
+tests apply the forward migrations. Migration round-trips and held-out
+evaluation run nightly and on manual CI dispatch.
 
 `just queue-smoke` uses a disposable test tenant for the small workload. It
 reports p50 and p95 from eight client-observed samples with an idle first

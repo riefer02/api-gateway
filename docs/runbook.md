@@ -498,7 +498,9 @@ with the same cursor.
 Use `GET /approvals/reconciliation` to find terminal jobs with unresolved
 consumptions. Filter by `job_id` when investigating a specific cancellation or
 `approval_outcome_unknown` failure. Retention holds the job and its approval
-history until all attempts are resolved.
+history until all attempts are resolved. Older transient-failure receipts still
+leave the result uncertain. The worker stops for review if the connector
+cannot safely repeat the action.
 
 Confirm that the original attempt can no longer execute and verify the action ID
 against the target's execution or deduplication history. A tenant approver other

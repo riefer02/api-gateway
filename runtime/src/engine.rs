@@ -87,9 +87,11 @@ impl Connector for UnconfiguredConnector {
     }
 }
 
-/// Deterministic connector for tests and the first slice.
+/// Deterministic connector for tests.
+#[cfg(test)]
 pub struct EchoConnector;
 
+#[cfg(test)]
 #[async_trait]
 impl Connector for EchoConnector {
     async fn run(&self, job: &Job) -> Result<ConnectorOutcome, ConnectorError> {

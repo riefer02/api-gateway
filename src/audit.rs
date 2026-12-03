@@ -426,26 +426,60 @@ pub(crate) async fn run(
     mut receiver: mpsc::Receiver<DataAuditEvent>,
     batch_size: usize,
 ) {
-    loop {
-        let Some(first) = receiver.recv().await else {
-            return;
-        };
-
-        let mut events = Vec::with_capacity(batch_size);
-        events.push(first);
-        while events.len() < batch_size {
-            match receiver.try_recv() {
-                Ok(event) => events.push(event),
-                Err(_) => break,
-            }
-        }
-
+    let mut events = Vec::with_capacity(batch_size);
+    while receiver
+        .recv_many(&mut events, batch_size)
+        .await
+        != 0
+    {
         if let Err(error) = insert(&pool, &events).await {
+            let dropped = if rejects_event_data(&error) && events.len() > 1 {
+                salvage_batch(&pool, &events).await
+            } else {
+                events.len()
+            };
             metrics::counter!(crate::metric_names::DATA_AUDIT_WRITE_FAILURES_TOTAL)
-                .increment(events.len() as u64);
-            tracing::warn!(%error, rows = events.len(), "data audit write failed");
+                .increment(dropped as u64);
+            tracing::warn!(%error, rows = events.len(), dropped, "data audit write failed");
+        }
+        events.clear();
+    }
+}
+
+fn rejects_event_data(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .is_some_and(|code| code.starts_with("22") || code.starts_with("23"))
+}
+
+/// A PostgreSQL data or constraint error rejects the entire statement. Split
+/// that batch to isolate invalid rows, keeping the insertion order. Other
+/// errors may have an ambiguous commit result and are never replayed here.
+async fn salvage_batch(pool: &PgPool, rejected: &[DataAuditEvent]) -> usize {
+    const MAX_INSERTS: usize = 64;
+    let (left, right) = rejected.split_at(rejected.len() / 2);
+    let mut pending = vec![right, left];
+    let mut dropped = 0;
+    for _ in 0..MAX_INSERTS {
+        let Some(batch) = pending.pop() else {
+            break;
+        };
+        match insert(pool, batch).await {
+            Ok(()) => {}
+            Err(error) if batch.len() > 1 && rejects_event_data(&error) => {
+                let (left, right) = batch.split_at(batch.len() / 2);
+                pending.extend([right, left]);
+            }
+            Err(_) => dropped += batch.len(),
         }
     }
+    // Leave capacity for subsequent batches even if most of this one is bad.
+    dropped
+        + pending
+            .into_iter()
+            .map(<[DataAuditEvent]>::len)
+            .sum::<usize>()
 }
 
 /// Prunes expired rows on a timer. One advisory-locked batch at a time keeps a
@@ -684,6 +718,40 @@ mod tests {
         );
         assert_eq!(received.detail["schema_version"], EVIDENCE_SCHEMA_VERSION);
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_event_does_not_discard_its_batch_neighbors() {
+        let Some(pool) = crate::testing::pg_pool().await else {
+            return;
+        };
+        let tenant = crate::testing::unique("audit-batch");
+        let mut valid = event();
+        valid.tenant_id = tenant.clone();
+        valid.request_id = Some("before".to_owned());
+        let mut invalid = valid.clone();
+        invalid.decision = "invalid".to_owned();
+        let mut last = valid.clone();
+        last.request_id = Some("after".to_owned());
+        let (sink, receiver) = ChannelAudit::new(4, "test");
+        for event in [valid, invalid, last] {
+            sink.record(event);
+        }
+        drop(sink);
+        run(pool.clone(), receiver, 4).await;
+        let stored: Vec<String> = sqlx::query_scalar(
+            "SELECT request_id FROM data_audit_events WHERE tenant_id = $1 ORDER BY id",
+        )
+        .bind(&tenant)
+        .fetch_all(&pool)
+        .await
+        .expect("read written events");
+        assert_eq!(stored, ["before", "after"]);
+        sqlx::query("DELETE FROM data_audit_events WHERE tenant_id = $1")
+            .bind(&tenant)
+            .execute(&pool)
+            .await
+            .expect("clean fixture");
     }
 
     #[test]

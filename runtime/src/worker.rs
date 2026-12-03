@@ -14,7 +14,8 @@ use uuid::Uuid;
 use crate::{
     contract::JobEvidence,
     domain::{
-        ActionIntent, Actor, ApprovalEventKind, Decision, Job, JobError, JobState, Transition,
+        ActionId, ActionIntent, Actor, ApprovalEventKind, Decision, Job, JobError, JobState,
+        Transition,
     },
     engine::{ConnectorError, ConnectorOutcome, Engine, PlannedAction},
     evidence::EvidenceSink,
@@ -142,22 +143,26 @@ pub async fn process_one(
     // attempt. Reconcile them even when no further dispatch is permitted.
     if !engine.approved_replay_safe()
         && let Some(actions) = &mut pending
-        && let Some(used) = actions
-            .iter_mut()
-            .find(|action| action.previous_unconfirmed.is_some())
-        && let Some(previous) = used.previous_unconfirmed
+        && let Some((used, previous)) = actions.iter_mut().find_map(|used| {
+            used.previous_unconfirmed
+                .map(|attempt| (used, attempt))
+        })
     {
-        used.attempt = previous;
-        record_outcome(
-            approvals,
-            evidence,
-            config,
-            &job,
-            used,
-            ApprovalEventKind::OutcomeUnknown,
-            None,
-        )
-        .await?;
+        // A legacy transient failure and an unknown outcome already occupy
+        // the receipt slot. Keep that history and send the job to review.
+        if !previous.has_receipt {
+            used.attempt = previous.attempt;
+            record_outcome(
+                approvals,
+                evidence,
+                config,
+                &job,
+                used,
+                ApprovalEventKind::OutcomeUnknown,
+                None,
+            )
+            .await?;
+        }
         terminal = Some(uncertain_approval());
     }
 
@@ -578,7 +583,13 @@ struct ApprovalUse {
     approval_id: Uuid,
     action: ActionIntent,
     attempt: u32,
-    previous_unconfirmed: Option<u32>,
+    previous_unconfirmed: Option<UnconfirmedAttempt>,
+}
+
+#[derive(Clone, Copy)]
+struct UnconfirmedAttempt {
+    attempt: u32,
+    has_receipt: bool,
 }
 
 fn uncertain_approval() -> Transition {
@@ -610,50 +621,69 @@ async fn approved_actions(
         })
         .ok_or(crate::domain::ApprovalError::NotApproved)?;
 
+    let denied: HashSet<_> = record
+        .item_decisions
+        .iter()
+        .filter(|decision| decision.decision == Decision::Deny)
+        .map(|decision| &decision.action_id)
+        .collect();
+    let mut confirmed: HashMap<&ActionId, ApprovalEventKind> = HashMap::new();
+    let mut receipts = HashSet::new();
+    for event in &record.events {
+        let (Some(id), Some(attempt)) = (event.action_id.as_ref(), event.attempt) else {
+            continue;
+        };
+        if event.kind.is_outcome() {
+            receipts.insert((id, attempt));
+        }
+        match event.kind {
+            ApprovalEventKind::OutcomeSucceeded => {
+                confirmed.insert(id, event.kind);
+            }
+            ApprovalEventKind::OutcomeFailed
+                if event.error_code.as_deref() == Some("connector_failed") =>
+            {
+                confirmed
+                    .entry(id)
+                    .or_insert(event.kind);
+            }
+            _ => {}
+        }
+    }
+    let mut last_attempt: HashMap<&ActionId, u32> = HashMap::new();
+    for consumption in &record.consumptions {
+        let latest = last_attempt
+            .entry(&consumption.action_id)
+            .or_default();
+        *latest = (*latest).max(consumption.attempt);
+    }
+
     let mut pending = VecDeque::new();
     let mut approved = false;
     for item in record.items {
         let id = &item.action.id;
-        let denied = record
-            .item_decisions
-            .iter()
-            .any(|decision| &decision.action_id == id && decision.decision == Decision::Deny);
-        if denied {
+        if denied.contains(id) {
             continue;
         }
         approved = true;
-        if record.events.iter().any(|event| {
-            event.action_id.as_ref() == Some(id)
-                && event.kind == ApprovalEventKind::OutcomeSucceeded
-        }) {
-            continue;
+        match confirmed.get(id) {
+            Some(ApprovalEventKind::OutcomeSucceeded) => continue,
+            Some(ApprovalEventKind::OutcomeFailed) => {
+                return Ok(ApprovedWork::Terminal(Transition::failed(
+                    "connector_failed",
+                    "the connector previously rejected the approved action",
+                )));
+            }
+            _ => {}
         }
-        // Older workers could write a failed receipt for a retryable
-        // connector error. Only a definitive rejection ends recovery.
-        if record.events.iter().any(|event| {
-            event.action_id.as_ref() == Some(id)
-                && event.kind == ApprovalEventKind::OutcomeFailed
-                && event.error_code.as_deref() == Some("connector_failed")
-        }) {
-            return Ok(ApprovedWork::Terminal(Transition::failed(
-                "connector_failed",
-                "the connector previously rejected the approved action",
-            )));
-        }
-        let previous_unconfirmed = record
-            .consumptions
-            .iter()
-            .filter(|consumption| {
-                &consumption.action_id == id
-                    && !record.events.iter().any(|event| {
-                        event.action_id.as_ref() == Some(id)
-                            && event.attempt == Some(consumption.attempt)
-                            && event.kind.is_outcome()
-                            && event.kind != ApprovalEventKind::OutcomeUnknown
-                    })
-            })
-            .map(|consumption| consumption.attempt)
-            .max();
+        // Without a definitive result, any prior consumption can have reached
+        // the target. The latest unconfirmed attempt identifies the receipt slot.
+        let previous_unconfirmed = last_attempt
+            .get(id)
+            .map(|&attempt| UnconfirmedAttempt {
+                attempt,
+                has_receipt: receipts.contains(&(id, attempt)),
+            });
         pending.push_back(ApprovalUse {
             approval_id: record.request.id,
             action: item.action,
@@ -816,7 +846,7 @@ async fn drive_with_renewal<T>(
     renewal: &mut tokio::time::Interval,
     future: impl std::future::Future<Output = T>,
 ) -> Result<T, StoreError> {
-    let mut future = Box::pin(future);
+    tokio::pin!(future);
     loop {
         tokio::select! {
             value = &mut future => return Ok(value),

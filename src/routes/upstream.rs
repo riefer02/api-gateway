@@ -97,9 +97,7 @@ async fn handle(
     rate_headers: &mut HeaderMap,
     audit: &mut AuditDraft,
 ) -> Result<Response, AppError> {
-    let path = request.uri().path().to_owned();
-
-    if routing::is_unsafe_path(&path) {
+    if routing::is_unsafe_path(request.uri().path()) {
         return Err(AppError::bad_request(
             "path must not contain `.` or `..` segments",
         ));
@@ -147,10 +145,13 @@ async fn handle(
 
     // Resolve before the tenant/user limiters so a limit rejection is still
     // attributed to a route and can be audited meaningfully.
-    let method = request.method().clone();
     let table = state.routes.snapshot();
 
-    let route = match table.resolve(&method, &path, Some(identity.tenant_id.as_str())) {
+    let route = match table.resolve(
+        request.method(),
+        request.uri().path(),
+        Some(identity.tenant_id.as_str()),
+    ) {
         RouteMatch::Found(route) => route,
         RouteMatch::MethodNotAllowed(allowed) => {
             return Err(AppError::MethodNotAllowed { allowed });
@@ -379,13 +380,9 @@ async fn apply_tool_policy(
         ));
     }
 
-    // Built once per request and shared into the response path; the set is
-    // immutable for the life of the snapshot.
-    let allowed = Arc::new(
-        route
-            .tool_policy
-            .allowed_tools(&identity.roles),
-    );
+    let allowed = route
+        .tool_policy
+        .allowed_tools(&identity.roles);
     let claimed_method = single_header(request.headers(), "mcp-method")?;
     let claimed_name = single_header(request.headers(), "mcp-name")?;
     let claimed_version = single_header(request.headers(), "mcp-protocol-version")?;
@@ -452,8 +449,9 @@ async fn apply_tool_policy(
 
             audit.mcp(Some(&evaluated.method), evaluated.tool.as_deref());
 
-            let filter = (evaluated.wants_tools_list && !allowed.is_all()).then(|| ToolFilter {
-                allowed: Arc::clone(&allowed),
+            let named_tools = !allowed.is_all();
+            let filter = (evaluated.wants_tools_list && named_tools).then(|| ToolFilter {
+                allowed: Arc::new(allowed),
                 require_tools: true,
                 schemas: state
                     .mcp_schemas
@@ -487,7 +485,6 @@ async fn apply_tool_policy(
                 rate_headers.insert("x-run-id", value);
             }
 
-            let named_tools = !allowed.is_all();
             let ledger_active = route.tool_policy.sequence.is_some() && run_id.is_some();
 
             // Per-tool quota runs before the ledger, as it did before sequence
@@ -498,7 +495,7 @@ async fn apply_tool_policy(
                     // A wildcard grant has no bounded set of tool names, so
                     // every call shares one bucket instead of minting a bucket
                     // per invented name.
-                    let tool = if allowed.is_all() { "*" } else { &call.name };
+                    let tool = if named_tools { &call.name } else { "*" };
 
                     check_limit(
                         limiter,
@@ -628,12 +625,12 @@ async fn apply_tool_policy(
             }
 
             let body = if denied_calls.is_empty() {
-                bytes.to_vec()
+                bytes
             } else {
                 // Remove denied calls before forwarding. Sending the full
                 // batch would execute them, which is the opposite of a deny.
                 match mcp::without_calls(&bytes, &remove) {
-                    Some(body) => body,
+                    Some(body) => body.into(),
                     None => {
                         return Ok(PolicyOutcome::Deny(denial_response(
                             evaluated.batch,

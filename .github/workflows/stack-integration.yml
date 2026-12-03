@@ -1,11 +1,10 @@
 name: Stack integration
 
 on:
-  pull_request:
   push:
     branches: [main]
   schedule:
-    - cron: '37 6 * * 1'
+    - cron: '37 6 * * *'
   workflow_dispatch:
     inputs:
       extended:
@@ -17,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: stack-integration-${{ github.ref }}
+  group: stack-integration-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

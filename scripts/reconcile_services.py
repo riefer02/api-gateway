@@ -10,6 +10,24 @@ import subprocess
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 
+ADMISSIONS_SQL = """
+    SELECT jsonb_build_object('admission_id', id, 'tenant_id', tenant_id,
+        'request_id', request_id, 'timestamp', occurred_at)
+    FROM data_audit_events
+    WHERE route_id = :'route' AND decision = 'allow' AND status = 202
+      AND occurred_at >= :'lower' AND occurred_at < :'upper'
+    ORDER BY occurred_at, id;
+"""
+
+JOBS_SQL = """
+    SELECT jsonb_build_object('job_id', id, 'tenant_id', tenant_id, 'state', state,
+        'request_id', parent_request_id, 'timestamp', created_at)
+    FROM jobs
+    WHERE created_at >= :'lower' AND created_at < :'upper'
+    ORDER BY created_at, id;
+"""
+
+
 def timestamp(value):
     result = datetime.fromisoformat(value)
     if result.utcoffset() is None:
@@ -133,20 +151,8 @@ def main():
                 if key in dispositions:
                     raise ValueError("duplicate accounting disposition")
                 dispositions[key] = item["category"]
-        admissions = load_rows(os.environ["DATABASE_URL"], """
-            SELECT jsonb_build_object('admission_id', id, 'tenant_id', tenant_id,
-                'request_id', request_id, 'timestamp', occurred_at)
-            FROM data_audit_events
-            WHERE route_id = :'route' AND decision = 'allow' AND status = 202
-              AND occurred_at >= :'lower' AND occurred_at < :'upper'
-            ORDER BY occurred_at, id;
-        """, parameters)
-        jobs = load_rows(os.environ["RUNTIME_DATABASE_URL"], """
-            SELECT jsonb_build_object('job_id', id, 'tenant_id', tenant_id, 'state', state,
-                'request_id', parent_request_id, 'timestamp', created_at)
-            FROM jobs WHERE created_at >= :'lower' AND created_at < :'upper'
-            ORDER BY created_at, id;
-        """, parameters)
+        admissions = load_rows(os.environ["DATABASE_URL"], ADMISSIONS_SQL, parameters)
+        jobs = load_rows(os.environ["RUNTIME_DATABASE_URL"], JOBS_SQL, parameters)
         report = reconcile(admissions, jobs, args.start, args.end, args.gateway_retained_since,
                            args.runtime_retained_since, dispositions)
     except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as error:

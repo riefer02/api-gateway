@@ -32,10 +32,11 @@ const MAX_ATTEMPTS: usize = 8;
 /// CAS remains the cross-replica guard.
 const MAX_RUN_LOCKS: usize = 4_096;
 
-static RUN_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type RunLocks = HashMap<String, Arc<tokio::sync::Mutex<()>>>;
 
-async fn lock_run(run: &RunKey) -> tokio::sync::OwnedMutexGuard<()> {
+static RUN_LOCKS: LazyLock<Mutex<RunLocks>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+async fn lock_run(run: &RunKey) -> Option<tokio::sync::OwnedMutexGuard<()>> {
     // NUL cannot occur in either id, so the concatenation is unambiguous.
     let key = run.lock_key();
 
@@ -44,35 +45,32 @@ async fn lock_run(run: &RunKey) -> tokio::sync::OwnedMutexGuard<()> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        if locks.len() >= MAX_RUN_LOCKS && !locks.contains_key(&key) {
-            // Drop entries nobody holds or waits on first. Clearing every
-            // entry is safe but splits a hot run into two mutex groups, which
-            // spends the retry budget and can surface as a false ledger
-            // failure. Only a registry with every entry in use falls back to
-            // the old clear.
-            evict_idle_locks(&mut locks);
+        run_lock(&mut locks, key)
+    }?;
 
-            if locks.len() >= MAX_RUN_LOCKS {
-                locks.clear();
-                tracing::warn!(
-                    "run lock registry reached its cap with every entry in use; resetting"
-                );
-            }
+    Some(lock.lock_owned().await)
+}
+
+fn run_lock(locks: &mut RunLocks, key: String) -> Option<Arc<tokio::sync::Mutex<()>>> {
+    if let Some(lock) = locks.get(&key) {
+        return Some(Arc::clone(lock));
+    }
+    if locks.len() >= MAX_RUN_LOCKS {
+        evict_idle_locks(locks);
+        if locks.len() >= MAX_RUN_LOCKS {
+            // All slots are held or awaited. New runs can use the database
+            // CAS directly while existing runs keep their local serializers.
+            return None;
         }
-
-        Arc::clone(
-            locks
-                .entry(key)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
-    };
-
-    lock.lock_owned().await
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key, Arc::clone(&lock));
+    Some(lock)
 }
 
 /// Keeps entries that are held or have a waiter; the map's own Arc is the only
 /// other reference to an idle lock.
-fn evict_idle_locks(locks: &mut HashMap<String, Arc<tokio::sync::Mutex<()>>>) {
+fn evict_idle_locks(locks: &mut RunLocks) {
     locks.retain(|_, lock| Arc::strong_count(lock) > 1);
 }
 
@@ -385,7 +383,7 @@ async fn try_record(
     .await?;
 
     let mut tools: HashSet<String> = existing_tools.into_iter().collect();
-    let mut new_tools: Vec<(String, i64)> = Vec::new();
+    let mut new_tools: Vec<(&str, i64)> = Vec::new();
     let mut seq = last_seq;
     let mut previous_hash = last_hash;
     let occurred_at = truncate_to_micros(OffsetDateTime::now_utc());
@@ -481,7 +479,7 @@ async fn try_record(
 
         if first_tool {
             tools.insert(call.tool_name.clone());
-            new_tools.push((call.tool_name.clone(), seq));
+            new_tools.push((call.tool_name.as_str(), seq));
         }
 
         decisions.push(decision);
@@ -514,19 +512,23 @@ async fn try_record(
 
     insert_rows(&mut transaction, &rows).await?;
 
-    for (tool_name, first_seq) in &new_tools {
-        sqlx::query(
+    if !new_tools.is_empty() {
+        let mut membership = QueryBuilder::new(
             "INSERT INTO run_tools (tenant_id, principal, run_id, tool_name, first_seq)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (tenant_id, principal, run_id, tool_name) DO NOTHING",
-        )
-        .bind(&context.run.tenant_id)
-        .bind(&context.run.principal)
-        .bind(&context.run.run_id)
-        .bind(tool_name)
-        .bind(first_seq)
-        .execute(&mut *transaction)
-        .await?;
+             ",
+        );
+        membership.push_values(&new_tools, |mut row, &(tool_name, first_seq)| {
+            row.push_bind(&context.run.tenant_id)
+                .push_bind(&context.run.principal)
+                .push_bind(&context.run.run_id)
+                .push_bind(tool_name)
+                .push_bind(first_seq);
+        });
+        membership.push(" ON CONFLICT (tenant_id, principal, run_id, tool_name) DO NOTHING");
+        membership
+            .build()
+            .execute(&mut *transaction)
+            .await?;
     }
 
     transaction.commit().await?;
@@ -1290,6 +1292,19 @@ mod tests {
         assert!(locks.contains_key("held"));
 
         drop(waiter);
+    }
+
+    #[test]
+    fn a_saturated_lock_registry_preserves_existing_serializers() {
+        let held = Arc::new(tokio::sync::Mutex::new(()));
+        let mut locks: RunLocks = (0..MAX_RUN_LOCKS)
+            .map(|index| (index.to_string(), Arc::clone(&held)))
+            .collect();
+
+        assert!(run_lock(&mut locks, "overflow".to_owned()).is_none());
+        assert_eq!(locks.len(), MAX_RUN_LOCKS);
+        let existing = run_lock(&mut locks, "0".to_owned()).expect("existing run keeps its lock");
+        assert!(Arc::ptr_eq(&existing, &held));
     }
 
     #[test]

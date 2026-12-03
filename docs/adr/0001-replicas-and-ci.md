@@ -37,12 +37,17 @@ Consequences we accept:
 
 ## Decision — CI scope
 
-Per push (the contract: fast, hermetic, no internet):
+Pull requests run the fast checks:
 
 - `cargo fmt --check`, `clippy -D warnings`
 - unit + Postgres-backed integration tests
 - `cargo deny` (advisories, licenses, bans, sources)
-- container build + `--version` smoke test
+- schema, manifest, alert, and workflow validation
+
+Main and nightly stack runs build and boot the deployed images. Nightly runs
+include local upstream convergence, runtime recovery and rollout, data restore,
+and held-out evaluation. The Postgres tests on pull requests still apply the
+forward migrations. Nightly and manual CI exercise their rollback paths.
 
 Not per push:
 

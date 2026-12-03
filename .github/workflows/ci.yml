@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -20,25 +20,6 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  reference-evaluation:
-    name: Reference output evaluation
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: runtime
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: "1.99.0"
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: runtime
-      - if: github.event_name != 'schedule'
-        run: cargo test --locked --lib reference_eval_smoke -- --nocapture
-      - if: github.event_name == 'schedule'
-        run: cargo test --locked --lib reference_eval -- --include-ignored --nocapture
-
   fmt:
     name: fmt
     runs-on: ubuntu-latest
@@ -116,29 +97,9 @@ jobs:
           toolchain: "1.99.0"
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-targets --locked
-
-  gateway-migrations:
-    name: gateway migrations
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:18
-        env:
-          POSTGRES_DB: api_gateway
-          POSTGRES_USER: api_gateway
-          POSTGRES_PASSWORD: ci-only-password
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U api_gateway -d api_gateway"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      DATABASE_URL: postgres://api_gateway:ci-only-password@127.0.0.1:5432/api_gateway
-    steps:
-      - uses: actions/checkout@v7
-      - run: ./scripts/check-gateway-migrations.sh
+      - name: Round-trip gateway migrations
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: ./scripts/check-gateway-migrations.sh
 
   manifests:
     name: manifests
@@ -236,6 +197,12 @@ jobs:
         with:
           workspaces: runtime
       - run: cargo test --all-targets --all-features --locked
+      - name: Run held-out reference evaluation
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: cargo test --locked --all-features --lib reference_eval_held_out -- --ignored --nocapture
+      - name: Round-trip runtime migrations with retained data
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: ../scripts/check-runtime-migrations.sh
 
   alerts:
     name: alerts
@@ -248,29 +215,6 @@ jobs:
             -v "$PWD/deploy:/rules:ro" prom/prometheus:v3.1.0 check rules /rules/alerts.yml
           docker run --rm --entrypoint promtool \
             -v "$PWD/deploy:/rules:ro" prom/prometheus:v3.1.0 test rules /rules/alerts.test.yml
-
-  runtime-migrations:
-    name: runtime migrations
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:18
-        env:
-          POSTGRES_DB: api_runtime
-          POSTGRES_USER: api_runtime
-          POSTGRES_PASSWORD: ci-only-password
-        ports:
-          - 5433:5432
-        options: >-
-          --health-cmd "pg_isready -U api_runtime -d api_runtime"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      RUNTIME_DATABASE_URL: postgres://api_runtime:ci-only-password@127.0.0.1:5433/api_runtime
-    steps:
-      - uses: actions/checkout@v7
-      - run: ./scripts/check-runtime-migrations.sh
 
   runtime-deny:
     name: runtime deny
@@ -289,36 +233,3 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: ./scripts/check-runtime-architecture.sh
-
-  runtime-image:
-    name: runtime image
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
-        with:
-          context: runtime
-          push: false
-          load: true
-          tags: api-runtime:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - run: docker run --rm api-runtime:ci --version
-
-  image:
-    name: image
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
-        with:
-          context: .
-          push: false
-          load: true
-          tags: api-gateway:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Smoke test the image entrypoint
-        run: docker run --rm --entrypoint /usr/local/bin/api-gateway api-gateway:ci --version
