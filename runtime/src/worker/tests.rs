@@ -941,3 +941,170 @@ async fn manifest_receipts_follow_each_dispatch_and_ambiguity_stops_the_job() {
         ]
     );
 }
+
+#[tokio::test]
+async fn recovery_reconciles_receipts_before_spending_another_attempt() {
+    use time::OffsetDateTime;
+
+    for (receipt, recorded_code, max_attempts, expected_error, expected_consumptions) in [
+        (
+            Some(ApprovalEventKind::OutcomeFailed),
+            Some("connector_failed"),
+            3,
+            Some("connector_failed"),
+            1,
+        ),
+        (Some(ApprovalEventKind::OutcomeSucceeded), None, 1, None, 1),
+        (None, None, 1, Some("approval_outcome_unknown"), 1),
+        (
+            Some(ApprovalEventKind::OutcomeFailed),
+            Some("connector_transient"),
+            3,
+            None,
+            2,
+        ),
+    ] {
+        let store = InMemoryJobStore::new();
+        let approvals = InMemoryApprovalStore::new();
+        let job = store
+            .create(new_job())
+            .await
+            .expect("job");
+        let now = OffsetDateTime::now_utc();
+        let action = ActionIntent::new(
+            job.id,
+            "job",
+            0,
+            "test.write".to_owned(),
+            serde_json::json!({}),
+            None,
+            vec![RiskClass::ArtifactWrite],
+            "test",
+            now,
+        )
+        .expect("action");
+        let record = approvals
+            .create(NewApproval {
+                job_id: job.id,
+                tenant_id: job.tenant_id.clone(),
+                customer_id: None,
+                mode: ApprovalMode::Single,
+                actions: vec![action.clone()],
+                requested_by: Actor {
+                    sub: "user-1".to_owned(),
+                    iss: None,
+                },
+                created_at: now,
+                expires_at: now + time::Duration::hours(1),
+            })
+            .await
+            .expect("approval");
+        approvals
+            .decide(
+                &job.tenant_id,
+                record.request.id,
+                now,
+                Actor {
+                    sub: "approver-1".to_owned(),
+                    iss: None,
+                },
+                Decision::Allow,
+                None,
+            )
+            .await
+            .expect("allow");
+
+        let previous = store
+            .claim_next("lost-worker", Duration::from_secs(30))
+            .await
+            .expect("claim")
+            .expect("queued job");
+        let claim = Claim {
+            worker_id: "lost-worker".to_owned(),
+            lease_id: previous.lease_id,
+        };
+        approvals
+            .consume(
+                &job.tenant_id,
+                record.request.id,
+                now,
+                &action,
+                previous.attempts,
+                &claim,
+            )
+            .await
+            .expect("consume");
+        if let Some(receipt) = receipt {
+            approvals
+                .record_outcome(
+                    &job.tenant_id,
+                    record.request.id,
+                    &action,
+                    previous.attempts,
+                    receipt,
+                    recorded_code.map(str::to_owned),
+                    now,
+                )
+                .await
+                .expect("persist result");
+        }
+
+        // Simulate the state after recovering a lease whose worker left a
+        // consumption or receipt but could not write the job's terminal state.
+        store
+            .transition_claimed(
+                &job.tenant_id,
+                job.id,
+                Transition {
+                    state: JobState::Queued,
+                    outcome: None,
+                    error: None,
+                    progress: None,
+                },
+                &claim,
+            )
+            .await
+            .expect("requeue");
+
+        let engine = Engine::new(Arc::new(EchoConnector));
+        let policy = WorkerConfig {
+            max_attempts,
+            ..config()
+        };
+        process_one(
+            &store,
+            &approvals,
+            None,
+            &engine,
+            &RecordingSink::new(),
+            &policy,
+        )
+        .await
+        .expect("recover");
+        let finished = store
+            .get(&job.tenant_id, job.id)
+            .await
+            .expect("finished job");
+        let expected_state = if expected_error.is_some() {
+            JobState::Failed
+        } else {
+            JobState::Succeeded
+        };
+        assert_eq!(finished.state, expected_state);
+        assert_eq!(
+            finished
+                .error
+                .as_ref()
+                .map(|error| error.code.as_str()),
+            expected_error
+        );
+        let record = approvals
+            .get(&job.tenant_id, record.request.id)
+            .await
+            .expect("receipts");
+        assert_eq!(record.consumptions.len(), expected_consumptions);
+        if receipt.is_none() {
+            assert_eq!(record.events[0].kind, ApprovalEventKind::OutcomeUnknown);
+        }
+    }
+}

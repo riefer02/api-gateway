@@ -108,29 +108,8 @@ pub async fn process_one(
     // Consume the interval's immediate first tick.
     renewal.tick().await;
 
-    if job.attempts > config.max_attempts {
-        finish(
-            store,
-            evidence,
-            config,
-            &job,
-            &claim,
-            Transition::failed(
-                "max_attempts",
-                format!(
-                    "job exceeded {} attempts without reaching a terminal state",
-                    config.max_attempts
-                ),
-            ),
-        )
-        .await?;
-
-        metrics::histogram!(metric_names::JOB_DURATION_SECONDS)
-            .record(started.elapsed().as_secs_f64());
-        return Ok(true);
-    }
-
-    let mut pending = match drive_with_renewal(
+    let attempts_exhausted = job.attempts > config.max_attempts;
+    let work = match drive_with_renewal(
         store,
         &job,
         &claim,
@@ -138,14 +117,64 @@ pub async fn process_one(
         &mut renewal,
         approved_actions(approvals, &job),
     )
-    .await?
+    .await
     {
-        Ok(pending) => pending,
-        Err(error) => {
+        Ok(Ok(work)) => work,
+        Ok(Err(_)) if attempts_exhausted => ApprovedWork::Ungated,
+        Ok(Err(error)) => {
             handle_approval_error(store, evidence, config, &job, &claim, error).await?;
             return Ok(true);
         }
+        Err(StoreError::LeaseLost) => return Ok(true),
+        Err(error) => return Err(error),
     };
+
+    let (mut pending, mut terminal) = match work {
+        ApprovedWork::Ungated => (None, None),
+        ApprovedWork::Pending(actions) => (Some(actions), None),
+        ApprovedWork::Terminal(transition) => (None, Some(transition)),
+    };
+
+    // Receipts and unmatched consumptions describe work from a previous
+    // attempt. Reconcile them even when no further dispatch is permitted.
+    if !engine.approved_replay_safe()
+        && let Some(actions) = &mut pending
+        && let Some(used) = actions
+            .iter_mut()
+            .find(|action| action.previous_unconfirmed.is_some())
+        && let Some(previous) = used.previous_unconfirmed
+    {
+        used.attempt = previous;
+        record_outcome(
+            approvals,
+            evidence,
+            config,
+            &job,
+            used,
+            ApprovalEventKind::OutcomeUnknown,
+            None,
+        )
+        .await?;
+        terminal = Some(uncertain_approval());
+    }
+
+    if let Some(transition) = terminal.or_else(|| {
+        attempts_exhausted.then(|| {
+            Transition::failed(
+                "max_attempts",
+                format!(
+                    "job exceeded {} attempts without reaching a terminal state",
+                    config.max_attempts
+                ),
+            )
+        })
+    }) {
+        finish(store, evidence, config, &job, &claim, transition).await?;
+        metrics::histogram!(metric_names::JOB_DURATION_SECONDS)
+            .record(started.elapsed().as_secs_f64());
+        return Ok(true);
+    }
+
     let gated = pending.is_some();
     let allow_progress = pending
         .as_ref()
@@ -160,7 +189,7 @@ pub async fn process_one(
     {
         Ok(()) => {}
         Err(StoreError::LeaseLost) => {
-            tracing::debug!(job_id = %job.id, "claim was lost after approval consumption");
+            tracing::debug!(job_id = %job.id, "claim was lost before execution");
             return Ok(true);
         }
         Err(error) => return Err(error),
@@ -181,35 +210,11 @@ pub async fn process_one(
         if active.is_none()
             && let Some(pending) = &mut pending
         {
-            let Some(mut action) = pending.pop_front() else {
-                finish(
-                    store,
-                    evidence,
-                    config,
-                    &job,
-                    &claim,
-                    Transition::succeeded("approved actions completed".to_owned()),
-                )
-                .await?;
-                break;
+            let Some(action) = pending.pop_front() else {
+                return Err(StoreError::Store(sqlx::Error::Protocol(
+                    "approved job has no pending action".to_owned(),
+                )));
             };
-            if let Some(attempt) = action.previous_unconfirmed
-                && !engine.approved_replay_safe()
-            {
-                action.attempt = attempt;
-                record_outcome(
-                    approvals,
-                    evidence,
-                    config,
-                    &job,
-                    &action,
-                    ApprovalEventKind::OutcomeUnknown,
-                    None,
-                )
-                .await?;
-                finish(store, evidence, config, &job, &claim, uncertain_approval()).await?;
-                break;
-            }
             let consumption = drive_with_renewal(
                 store,
                 &job,
@@ -486,6 +491,12 @@ pub async fn process_one(
     Ok(true)
 }
 
+enum ApprovedWork {
+    Ungated,
+    Pending(VecDeque<ApprovalUse>),
+    Terminal(Transition),
+}
+
 struct ApprovalUse {
     approval_id: Uuid,
     action: ActionIntent,
@@ -503,12 +514,12 @@ fn uncertain_approval() -> Transition {
 async fn approved_actions(
     approvals: &dyn ApprovalStore,
     job: &Job,
-) -> Result<Option<VecDeque<ApprovalUse>>, ApprovalStoreError> {
+) -> Result<ApprovedWork, ApprovalStoreError> {
     let records = approvals
         .for_job(&job.tenant_id, job.id)
         .await?;
     if records.is_empty() {
-        return Ok(None);
+        return Ok(ApprovedWork::Ungated);
     }
 
     let record = records
@@ -540,6 +551,18 @@ async fn approved_actions(
         }) {
             continue;
         }
+        // Older workers could write a failed receipt for a retryable
+        // connector error. Only a definitive rejection ends recovery.
+        if record.events.iter().any(|event| {
+            event.action_id.as_ref() == Some(id)
+                && event.kind == ApprovalEventKind::OutcomeFailed
+                && event.error_code.as_deref() == Some("connector_failed")
+        }) {
+            return Ok(ApprovedWork::Terminal(Transition::failed(
+                "connector_failed",
+                "the connector previously rejected the approved action",
+            )));
+        }
         let previous_unconfirmed = record
             .consumptions
             .iter()
@@ -565,7 +588,13 @@ async fn approved_actions(
         return Err(crate::domain::ApprovalError::NotApproved.into());
     }
 
-    Ok(Some(pending))
+    if pending.is_empty() {
+        return Ok(ApprovedWork::Terminal(Transition::succeeded(
+            "approved actions completed".to_owned(),
+        )));
+    }
+
+    Ok(ApprovedWork::Pending(pending))
 }
 
 async fn handle_approval_error(
