@@ -36,7 +36,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let config = Config::from_env()?;
-    let telemetry = observability::init(config.otlp_endpoint.as_deref(), &config.environment)
+    let environment = config.environment.as_str();
+    let telemetry = observability::init(config.otlp_endpoint.as_deref(), environment)
         .map_err(|error| error.to_string())?;
 
     let pool = match sqlx::postgres::PgPoolOptions::new()
@@ -159,7 +160,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let evidence: Arc<dyn evidence::EvidenceSink> = Arc::new(evidence::StdoutEvidenceSink);
     let base_worker = worker::WorkerConfig {
         id: config.worker_id.clone(),
-        environment: config.environment.clone(),
+        environment: environment.to_owned(),
         timeout: config.job_timeout,
         lease: config.job_lease,
         max_attempts: config.max_attempts,
@@ -218,7 +219,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(worker::run_approval_expiry(
             Arc::clone(admission),
             Arc::clone(&evidence),
-            config.environment.clone(),
+            environment.to_owned(),
             std::time::Duration::from_secs(30),
             shutdown_rx,
         ))
@@ -234,7 +235,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokens,
         evidence: Arc::clone(&evidence),
         provenance: config.provenance,
-        environment: config.environment.clone(),
+        environment: environment.to_owned(),
         max_body_bytes: config.max_body_bytes,
         metrics,
         heartbeat,

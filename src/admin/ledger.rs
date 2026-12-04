@@ -151,16 +151,9 @@ impl AdminService {
 
         let entries = ledger::list_run(&self.pool, run, after, page.limit).await?;
 
-        let entries = entries
-            .into_iter()
-            .map(|entry| {
-                let seq = entry.seq.to_string();
-                let cursor = encode_cursor(CursorKind::Ledger, &[seq.as_str()]);
-                (entry, cursor)
-            })
-            .collect();
-
-        Ok(finish_page(entries, page.limit))
+        Ok(finish_page(entries, page.limit, |entry| {
+            encode_cursor(CursorKind::Ledger, &[&entry.seq.to_string()])
+        }))
     }
 
     pub(crate) async fn verify_run_ledger(&self, run: &RunKey) -> Result<LedgerReport, AdminError> {

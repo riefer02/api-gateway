@@ -165,6 +165,7 @@ impl Actor {
 
 #[derive(Debug)]
 pub(crate) struct AuditEntry {
+    id: i64,
     pub(crate) occurred_at: OffsetDateTime,
     pub(crate) actor: String,
     pub(crate) action: String,
@@ -362,25 +363,17 @@ pub(crate) fn decode_timestamp_cursor(
     Ok((at, parts[1].clone()))
 }
 
-/// Trims the extra row fetched to detect a next page and returns the cursor of
-/// the last row that is actually part of this page.
-fn finish_page<T>(mut entries: Vec<(T, String)>, limit: u32) -> Page<T> {
-    let next_cursor = if entries.len() > limit as usize {
-        entries.truncate(limit as usize);
-        entries
-            .last()
-            .map(|(_, cursor)| cursor.clone())
+/// The extra row signals a next page. Encode that page's cursor from the
+/// last item returned to the caller.
+fn finish_page<T>(mut items: Vec<T>, limit: u32, encode: impl FnOnce(&T) -> String) -> Page<T> {
+    let next_cursor = if items.len() > limit as usize {
+        items.truncate(limit as usize);
+        items.last().map(encode)
     } else {
         None
     };
 
-    Page {
-        items: entries
-            .into_iter()
-            .map(|(item, _)| item)
-            .collect(),
-        next_cursor,
-    }
+    Page { items, next_cursor }
 }
 
 /// The control plane. One implementation, shared by the HTTP and CLI adapters.

@@ -85,38 +85,35 @@ impl AdminService {
         let entries = rows
             .into_iter()
             .map(|row| {
-                let occurred_at: OffsetDateTime = row
-                    .try_get("occurred_at")
-                    .map_err(AdminError::Store)?;
-                let id: i64 = row
-                    .try_get("id")
-                    .map_err(AdminError::Store)?;
-
-                Ok((
-                    AuditEntry {
-                        occurred_at,
-                        actor: row
-                            .try_get("actor")
-                            .map_err(AdminError::Store)?,
-                        action: row
-                            .try_get("action")
-                            .map_err(AdminError::Store)?,
-                        subject: row
-                            .try_get("subject")
-                            .map_err(AdminError::Store)?,
-                        source_ip: row
-                            .try_get("source_ip")
-                            .map_err(AdminError::Store)?,
-                        request_id: row
-                            .try_get("request_id")
-                            .map_err(AdminError::Store)?,
-                    },
-                    encode_timestamp_cursor(CursorKind::Audit, occurred_at, &id.to_string()),
-                ))
+                Ok(AuditEntry {
+                    occurred_at: row
+                        .try_get("occurred_at")
+                        .map_err(AdminError::Store)?,
+                    id: row
+                        .try_get("id")
+                        .map_err(AdminError::Store)?,
+                    actor: row
+                        .try_get("actor")
+                        .map_err(AdminError::Store)?,
+                    action: row
+                        .try_get("action")
+                        .map_err(AdminError::Store)?,
+                    subject: row
+                        .try_get("subject")
+                        .map_err(AdminError::Store)?,
+                    source_ip: row
+                        .try_get("source_ip")
+                        .map_err(AdminError::Store)?,
+                    request_id: row
+                        .try_get("request_id")
+                        .map_err(AdminError::Store)?,
+                })
             })
             .collect::<Result<Vec<_>, AdminError>>()?;
 
-        Ok(finish_page(entries, page.limit))
+        Ok(finish_page(entries, page.limit, |entry| {
+            encode_timestamp_cursor(CursorKind::Audit, entry.occurred_at, &entry.id.to_string())
+        }))
     }
 
     pub(crate) async fn list_data_audit(
@@ -158,18 +155,15 @@ impl AdminService {
 
         let entries = rows
             .into_iter()
-            .map(|row| {
-                let entry = DataAuditEntry::from_row(row).map_err(AdminError::Store)?;
-                let cursor = encode_timestamp_cursor(
-                    CursorKind::DataAudit,
-                    entry.event.occurred_at,
-                    &entry.id.to_string(),
-                );
-
-                Ok((entry, cursor))
-            })
+            .map(|row| DataAuditEntry::from_row(row).map_err(AdminError::Store))
             .collect::<Result<Vec<_>, AdminError>>()?;
 
-        Ok(finish_page(entries, page.limit))
+        Ok(finish_page(entries, page.limit, |entry| {
+            encode_timestamp_cursor(
+                CursorKind::DataAudit,
+                entry.event.occurred_at,
+                &entry.id.to_string(),
+            )
+        }))
     }
 }

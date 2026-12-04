@@ -12,6 +12,25 @@ use crate::domain::{RiskClass, job_type_is_valid};
 pub(crate) const DEFAULT_TENANT_JOB_LIMIT: u32 = 1_000;
 pub(crate) const DEFAULT_TENANT_RUNNING_LIMIT: u32 = 4;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AppEnvironment {
+    Development,
+    Production,
+}
+
+impl AppEnvironment {
+    fn is_production(self) -> bool {
+        matches!(self, Self::Production)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Development => "development",
+            Self::Production => "production",
+        }
+    }
+}
+
 /// A database URL that redacts itself in `Debug`, so a `?` or a log line
 /// cannot leak the credential it carries.
 
@@ -96,7 +115,7 @@ pub struct Config {
     pub approver_role: String,
     pub required_scopes: Vec<String>,
     pub provenance: Option<crate::domain::job::Provenance>,
-    pub environment: String,
+    pub environment: AppEnvironment,
     pub connector: Option<ConnectorConfig>,
     pub connector_partition: Option<(String, String)>,
     pub worker_id: String,
@@ -149,16 +168,16 @@ impl Config {
 
     pub fn migration_database_url() -> Result<DatabaseUrl, ConfigError> {
         let get = |key: &str| std::env::var(key).ok();
-        database_url(&get, &environment(&get)?)
+        database_url(&get, environment(&get)?)
     }
 
     pub fn from_source(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let environment = environment(&get)?;
-        let database_url = database_url(&get, &environment)?;
+        let database_url = database_url(&get, environment)?;
         let migrate_on_startup = parse_or(
             &get,
             "RUNTIME_DB_MIGRATE_ON_STARTUP",
-            environment != "production",
+            !environment.is_production(),
         )?;
 
         let bind = get("RUNTIME_BIND")
@@ -172,7 +191,7 @@ impl Config {
                     .map_err(|_| ConfigError::Invalid("RUNTIME_OPS_BIND"))
             })
             .transpose()?;
-        if ops_bind == Some(bind) || (environment == "production" && ops_bind.is_none()) {
+        if ops_bind == Some(bind) || (environment.is_production() && ops_bind.is_none()) {
             return Err(ConfigError::Invalid("RUNTIME_OPS_BIND"));
         }
 
@@ -242,8 +261,8 @@ impl Config {
         }
 
         let provenance = provenance(&get)?;
-        let connector = connector_config(&get, &environment)?;
-        if environment == "production" && connector.is_none() {
+        let connector = connector_config(&get, environment)?;
+        if environment.is_production() && connector.is_none() {
             return Err(ConfigError::Missing("RUNTIME_CONNECTOR_BASE_URL"));
         }
         let connector_partition = if connector.is_some() {
@@ -259,7 +278,7 @@ impl Config {
                 (Some(tenant), Some(customer)) if valid(&tenant) && valid(&customer) => {
                     Some((tenant, customer))
                 }
-                (None, None) if environment != "production" => None,
+                (None, None) if !environment.is_production() => None,
                 _ => {
                     return Err(ConfigError::Invalid(
                         "RUNTIME_CONNECTOR_TENANT / RUNTIME_CONNECTOR_CUSTOMER",
@@ -270,7 +289,7 @@ impl Config {
             None
         };
 
-        if environment == "production"
+        if environment.is_production()
             && (!jwks_url.starts_with("https://") || !issuer.starts_with("https://"))
         {
             // A plaintext JWKS can be substituted by anyone on the path,
@@ -424,17 +443,17 @@ impl Config {
     }
 }
 
-fn environment(get: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigError> {
+fn environment(get: &impl Fn(&str) -> Option<String>) -> Result<AppEnvironment, ConfigError> {
     match get("APP_ENV").as_deref().map(str::trim) {
-        None | Some("development") => Ok("development".to_owned()),
-        Some("production") => Ok("production".to_owned()),
+        None | Some("development") => Ok(AppEnvironment::Development),
+        Some("production") => Ok(AppEnvironment::Production),
         _ => Err(ConfigError::Invalid("APP_ENV")),
     }
 }
 
 fn database_url(
     get: &impl Fn(&str) -> Option<String>,
-    environment: &str,
+    environment: AppEnvironment,
 ) -> Result<DatabaseUrl, ConfigError> {
     // Keep the migration command and server tied to the runtime database name.
     let raw = required(get, "RUNTIME_DATABASE_URL")?;
@@ -444,7 +463,7 @@ fn database_url(
     let options = raw
         .parse::<sqlx::postgres::PgConnectOptions>()
         .map_err(|_| ConfigError::Invalid("RUNTIME_DATABASE_URL"))?;
-    if environment == "production"
+    if environment.is_production()
         && !matches!(
             options.get_ssl_mode(),
             sqlx::postgres::PgSslMode::VerifyFull
@@ -543,7 +562,7 @@ fn duration_ms(
 
 fn connector_config(
     get: &impl Fn(&str) -> Option<String>,
-    environment: &str,
+    environment: AppEnvironment,
 ) -> Result<Option<ConnectorConfig>, ConfigError> {
     let Some(raw) = get("RUNTIME_CONNECTOR_BASE_URL") else {
         return Ok(None);
@@ -561,7 +580,7 @@ fn connector_config(
     {
         return Err(ConfigError::Invalid("RUNTIME_CONNECTOR_BASE_URL"));
     }
-    if environment == "production" && url.scheme() != "https" {
+    if environment.is_production() && url.scheme() != "https" {
         let loopback = url
             .host_str()
             .is_some_and(|host| matches!(host, "127.0.0.1" | "localhost" | "::1"));
@@ -595,7 +614,7 @@ fn connector_config(
     }) {
         return Err(ConfigError::Invalid("RUNTIME_CONNECTOR_TOKEN"));
     }
-    if environment == "production"
+    if environment.is_production()
         && token.is_some()
         && get("RUNTIME_CONNECTOR_ALLOW_STATIC_TOKEN").as_deref() != Some("true")
     {

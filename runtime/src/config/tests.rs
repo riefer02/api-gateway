@@ -42,7 +42,8 @@ fn a_minimal_configuration_is_accepted() {
     assert_eq!(config.bind.port(), 8081);
     assert_eq!(config.ops_bind, None);
     assert_eq!(config.runtime_audience, "runtime");
-    assert_eq!(config.environment, "development");
+    assert_eq!(config.environment, AppEnvironment::Development);
+    assert_eq!(config.environment.as_str(), "development");
     assert!(config.connector.is_none());
     assert_eq!(config.worker_idle, Duration::from_secs(1));
     assert_eq!(config.issuer, "https://issuer.test");
@@ -308,7 +309,8 @@ fn surrounding_whitespace_in_required_settings_is_trimmed() {
     let config = Config::from_source(source(&pairs)).expect("config");
     assert_eq!(config.runtime_audience, "runtime");
     assert_eq!(config.tenant_claim, "tenant");
-    assert_eq!(config.environment, "production");
+    assert_eq!(config.environment, AppEnvironment::Production);
+    assert_eq!(config.environment.as_str(), "production");
     assert!(!config.migrate_on_startup);
 }
 

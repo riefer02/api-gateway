@@ -186,21 +186,20 @@ impl AdminService {
         let entries = rows
             .into_iter()
             .map(|row| {
-                let summary = TenantSummary {
+                Ok(TenantSummary {
                     id: row
                         .try_get("id")
                         .map_err(AdminError::Store)?,
                     status: row
                         .try_get("status")
                         .map_err(AdminError::Store)?,
-                };
-                let cursor = encode_cursor(CursorKind::Tenants, &[summary.id.as_str()]);
-
-                Ok((summary, cursor))
+                })
             })
             .collect::<Result<Vec<_>, AdminError>>()?;
 
-        Ok(finish_page(entries, page.limit))
+        Ok(finish_page(entries, page.limit, |tenant| {
+            encode_cursor(CursorKind::Tenants, &[tenant.id.as_str()])
+        }))
     }
 
     pub(crate) async fn list_clients(
@@ -230,7 +229,7 @@ impl AdminService {
         let entries = rows
             .into_iter()
             .map(|row| {
-                let summary = ClientSummary {
+                Ok(ClientSummary {
                     id: row
                         .try_get("id")
                         .map_err(AdminError::Store)?,
@@ -240,14 +239,13 @@ impl AdminService {
                     status: row
                         .try_get("status")
                         .map_err(AdminError::Store)?,
-                };
-                let cursor = encode_cursor(CursorKind::Clients, &[summary.id.as_str()]);
-
-                Ok((summary, cursor))
+                })
             })
             .collect::<Result<Vec<_>, AdminError>>()?;
 
-        Ok(finish_page(entries, page.limit))
+        Ok(finish_page(entries, page.limit, |client| {
+            encode_cursor(CursorKind::Clients, &[client.id.as_str()])
+        }))
     }
 
     pub(crate) async fn get_tenant(&self, id: &str) -> Result<TenantSummary, AdminError> {

@@ -533,7 +533,7 @@ pub(crate) const MAX_METHOD_LEN: usize = 32;
 pub(crate) const MAX_SCOPES: usize = 256;
 pub(crate) const MAX_SCOPE_LEN: usize = 128;
 pub(crate) const MAX_UPSTREAM_URL_LEN: usize = 2_048;
-pub(crate) const MAX_AUDIENCE_LEN: usize = 512;
+const MAX_AUDIENCE_LEN: usize = 512;
 pub(crate) const MAX_EXCHANGE_SCOPE_LEN: usize = 1_024;
 
 /// `0` means unlimited. Any other value must be in the accepted range.
@@ -595,7 +595,7 @@ pub(crate) fn validate_path_prefix(prefix: &str) -> Result<(), String> {
 ///
 /// `EgressResolver` runs only when a name is resolved; `http://169.254.169.254/`
 /// is connected to directly and would otherwise skip the policy entirely.
-pub(crate) fn reject_literal_egress(url: &Url, egress: crate::net::Egress) -> Result<(), String> {
+fn reject_literal_egress(url: &Url, egress: crate::net::Egress) -> Result<(), String> {
     let Some(host) = url.host_str() else {
         return Ok(());
     };
@@ -617,7 +617,17 @@ pub(crate) fn reject_literal_egress(url: &Url, egress: crate::net::Egress) -> Re
     }
 }
 
-pub(crate) fn validate_upstream_url(
+pub(crate) fn validate_upstream_origin(
+    raw: &str,
+    routing: &crate::config::RoutingConfig,
+) -> Result<Url, String> {
+    let url = validate_upstream_url(raw, &routing.allow_hosts, routing.require_https)?;
+    // A literal address never reaches the resolver.
+    reject_literal_egress(&url, routing.egress)?;
+    Ok(url)
+}
+
+fn validate_upstream_url(
     raw: &str,
     allow_hosts: &[String],
     require_https: bool,
@@ -701,8 +711,33 @@ pub(crate) fn validate_scope(scope: &str) -> Result<(), String> {
 
 /// The upstream exchange scope is a request parameter, not a list: bound it and
 /// keep it to printable text.
-pub(crate) fn validate_exchange_scope(scope: &str) -> Result<(), String> {
+fn validate_exchange_scope(scope: &str) -> Result<(), String> {
     validate_token("exchange_scope", scope, MAX_EXCHANGE_SCOPE_LEN)
+}
+
+pub(crate) fn validate_upstream_exchange(
+    audience: Option<&str>,
+    exchange_scope: Option<&str>,
+    token_exchange_enabled: bool,
+) -> Result<(), String> {
+    if let Some(audience) = audience {
+        if audience.is_empty() || audience.len() > MAX_AUDIENCE_LEN {
+            return Err(format!(
+                "upstream audience must be 1-{MAX_AUDIENCE_LEN} bytes"
+            ));
+        }
+        if !token_exchange_enabled {
+            return Err(
+                "an upstream audience requires OAUTH_TOKEN_ENDPOINT and its client credentials"
+                    .to_owned(),
+            );
+        }
+    }
+
+    if let Some(scope) = exchange_scope {
+        validate_exchange_scope(scope)?;
+    }
+    Ok(())
 }
 
 fn validate_token(kind: &str, value: &str, max: usize) -> Result<(), String> {
@@ -771,45 +806,22 @@ fn compile_upstream(
         problems.push(format!("route `{}`: {message}", row.id));
     };
 
-    let base_url =
-        match validate_upstream_url(&row.base_url, &routing.allow_hosts, routing.require_https) {
-            Ok(url) => url,
-            Err(message) => {
-                problem(problems, message);
-                return None;
-            }
-        };
+    let base_url = match validate_upstream_origin(&row.base_url, routing) {
+        Ok(url) => url,
+        Err(message) => {
+            problem(problems, message);
+            return None;
+        }
+    };
 
-    // A literal address never reaches the resolver, so the egress policy has
-    // to be applied here as well. Without this, the only protection is the
-    // allowlist — and a development deployment has none.
-    if let Err(message) = reject_literal_egress(&base_url, routing.egress) {
+    // Reload can retain a legacy scope without an audience. Requests skip
+    // token exchange for that upstream.
+    if let Err(message) = validate_upstream_exchange(
+        row.audience.as_deref(),
+        row.exchange_scope.as_deref(),
+        token_exchange_enabled,
+    ) {
         problem(problems, message);
-        return None;
-    }
-
-    if let Some(audience) = row.audience.as_deref()
-        && (audience.is_empty() || audience.len() > MAX_AUDIENCE_LEN)
-    {
-        problem(
-            problems,
-            format!("upstream audience must be 1-{MAX_AUDIENCE_LEN} bytes"),
-        );
-        return None;
-    }
-
-    if let Some(scope) = row.exchange_scope.as_deref()
-        && let Err(message) = validate_exchange_scope(scope)
-    {
-        problem(problems, message);
-        return None;
-    }
-
-    if row.audience.is_some() && !token_exchange_enabled {
-        problem(
-            problems,
-            "upstream has an audience but token exchange is not configured".to_owned(),
-        );
         return None;
     }
 
@@ -1344,6 +1356,23 @@ mod tests {
         let mut row = row("api", "/api", &["GET"]);
         row.base_url = "http://10.1.2.3:8080".to_owned();
         assert!(RouteTable::compile(1, vec![row], &routing, false).is_ok());
+    }
+
+    #[test]
+    fn upstream_reload_keeps_legacy_scopes_and_names_the_missing_exchange_config() {
+        let mut legacy = row("api", "/api", &["GET"]);
+        legacy.exchange_scope = Some("read".to_owned());
+        assert!(RouteTable::compile(1, vec![legacy], &test_routing(), false).is_ok());
+
+        let mut upstream = row("api", "/api", &["GET"]);
+        upstream.audience = Some("https://example.test".to_owned());
+        let problems = RouteTable::compile(1, vec![upstream], &test_routing(), false)
+            .expect_err("an audience requires token exchange");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("OAUTH_TOKEN_ENDPOINT"))
+        );
     }
 
     #[test]

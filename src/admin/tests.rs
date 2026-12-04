@@ -1520,13 +1520,10 @@ async fn route_listing_pages_and_ends() {
 /// to encode and read one.
 #[test]
 fn a_cursor_past_a_legacy_empty_id_is_nonempty_and_steps_over_it() {
-    let page = finish_page(
-        vec![
-            ((), encode_cursor(CursorKind::Routes, &[""])),
-            ((), encode_cursor(CursorKind::Routes, &["next"])),
-        ],
-        1,
-    );
+    let page = finish_page(vec!["", "next"], 1, |id| {
+        encode_cursor(CursorKind::Routes, &[*id])
+    });
+    assert_eq!(page.items, [""]);
 
     assert_eq!(page.next_cursor.as_deref(), Some("routes."));
 
@@ -1536,6 +1533,9 @@ fn a_cursor_past_a_legacy_empty_id_is_nonempty_and_steps_over_it() {
 
     // `WHERE id > ''` matches every non-blank id, so the listing advances.
     assert_eq!(after, vec![String::new()]);
+
+    let last = finish_page(vec!["next"], 1, |_| panic!("last page needs no cursor"));
+    assert!(last.next_cursor.is_none());
 }
 
 /// The migration is the second boundary: a writer that bypasses the service

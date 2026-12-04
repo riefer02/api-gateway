@@ -207,15 +207,9 @@ impl AdminService {
             .await
             .map_err(store_error)?;
 
-        let entries = keys
-            .into_iter()
-            .map(|key| {
-                let cursor = encode_timestamp_cursor(CursorKind::Keys, key.created_at, &key.key_id);
-                (key, cursor)
-            })
-            .collect();
-
-        Ok(finish_page(entries, page.limit))
+        Ok(finish_page(keys, page.limit, |key| {
+            encode_timestamp_cursor(CursorKind::Keys, key.created_at, &key.key_id)
+        }))
     }
 
     /// Development convenience: provisions the local tenant/client and seeds

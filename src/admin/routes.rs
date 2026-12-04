@@ -134,36 +134,12 @@ impl AdminService {
         audience: Option<&str>,
         exchange_scope: Option<&str>,
     ) -> Result<(), AdminError> {
-        let url = routing::validate_upstream_url(
-            base_url,
-            &self.routing.allow_hosts,
-            self.routing.require_https,
-        )
-        .map_err(AdminError::Invalid)?;
-        // The same verdict the compiler will reach, applied at write time so a
-        // stored row cannot fail every subsequent reload.
-        routing::reject_literal_egress(&url, self.routing.egress).map_err(AdminError::Invalid)?;
+        routing::validate_upstream_origin(base_url, &self.routing).map_err(AdminError::Invalid)?;
 
         if !(1..=300_000).contains(&timeout_ms) {
             return Err(AdminError::Invalid(
                 "timeout_ms must be between 1 and 300000".to_owned(),
             ));
-        }
-
-        if let Some(audience) = audience {
-            if audience.len() > routing::MAX_AUDIENCE_LEN {
-                return Err(AdminError::Invalid(format!(
-                    "audience must be at most {} characters",
-                    routing::MAX_AUDIENCE_LEN
-                )));
-            }
-
-            if !self.token_exchange_enabled {
-                return Err(AdminError::Invalid(
-                    "an upstream audience requires OAUTH_TOKEN_ENDPOINT and its client credentials"
-                        .to_owned(),
-                ));
-            }
         }
 
         if audience.is_none() && exchange_scope.is_some() {
@@ -172,9 +148,8 @@ impl AdminService {
             ));
         }
 
-        if let Some(scope) = exchange_scope {
-            routing::validate_exchange_scope(scope).map_err(AdminError::Invalid)?;
-        }
+        routing::validate_upstream_exchange(audience, exchange_scope, self.token_exchange_enabled)
+            .map_err(AdminError::Invalid)?;
 
         // A per-upstream timeout longer than the hard request deadline can
         // never fire: the request is cancelled first and counts as a failure.
@@ -558,15 +533,9 @@ impl AdminService {
             })
             .collect::<Result<_, AdminError>>()?;
 
-        let entries = summaries
-            .into_iter()
-            .map(|route| {
-                let cursor = encode_cursor(CursorKind::Routes, &[route.id.as_str()]);
-                (route, cursor)
-            })
-            .collect();
-
-        Ok(finish_page(entries, page.limit))
+        Ok(finish_page(summaries, page.limit, |route| {
+            encode_cursor(CursorKind::Routes, &[route.id.as_str()])
+        }))
     }
 
     pub(crate) async fn list_upstreams(
@@ -616,15 +585,9 @@ impl AdminService {
             })
             .collect::<Result<_, AdminError>>()?;
 
-        let entries = summaries
-            .into_iter()
-            .map(|upstream| {
-                let cursor = encode_cursor(CursorKind::Upstreams, &[upstream.id.as_str()]);
-                (upstream, cursor)
-            })
-            .collect();
-
-        Ok(finish_page(entries, page.limit))
+        Ok(finish_page(summaries, page.limit, |upstream| {
+            encode_cursor(CursorKind::Upstreams, &[upstream.id.as_str()])
+        }))
     }
 
     pub(crate) async fn delete_upstream(&self, actor: &Actor, id: &str) -> Result<(), AdminError> {
