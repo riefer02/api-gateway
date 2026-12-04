@@ -260,6 +260,39 @@ async fn ready_checks_the_store() {
 }
 
 #[tokio::test]
+async fn readiness_returns_unavailable_when_the_database_probe_stalls() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a listener that never completes a database handshake");
+    let database = format!(
+        "postgres://test@{}/test?sslmode=disable",
+        listener
+            .local_addr()
+            .expect("listener address")
+    );
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_lazy(&database)
+        .expect("build a pool for the stalled database");
+    let (mut state, _) = state_with_sink();
+    state.store = Arc::new(crate::store::postgres::PgJobStore::new(pool));
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        router(state).oneshot(
+            Request::get("/ready")
+                .body(Body::empty())
+                .expect("request"),
+        ),
+    )
+    .await
+    .expect("readiness has its own deadline")
+    .expect("response");
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
 async fn metrics_endpoint_renders_runtime_counters() {
     let (app, _) = app_with_sink();
     let created = app

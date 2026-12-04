@@ -40,6 +40,8 @@ use crate::{
     worker::Heartbeat,
 };
 
+const READINESS_DB_TIMEOUT: Duration = Duration::from_millis(500);
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<dyn JobStore>,
@@ -215,7 +217,9 @@ async fn health() -> Json<serde_json::Value> {
 }
 
 async fn ready(State(state): State<AppState>) -> StatusCode {
-    let database = state.store.ping().await.is_ok();
+    let database = tokio::time::timeout(READINESS_DB_TIMEOUT, state.store.ping())
+        .await
+        .is_ok_and(|result| result.is_ok());
     let workers = state.heartbeat.age() <= state.worker_stale;
     let tokens = state.tokens.ready();
     let status = if database && workers && tokens {
