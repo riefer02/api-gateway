@@ -7,6 +7,8 @@ invoice_window AS (
     FROM dates
     WHERE isfinite(starts) AND isfinite(ends) AND isfinite(invoiced)
       AND starts <= ends AND ends <= invoiced AND invoiced < (now() AT TIME ZONE 'UTC')::date
+      AND ($2 <> 'call' OR $6::bigint = 0
+           OR starts::timestamp AT TIME ZONE 'UTC' >= now() - ($6::bigint * interval '1 second'))
 ),
 agreement AS (
     SELECT p.currency, p.price_micros, p.effective_day

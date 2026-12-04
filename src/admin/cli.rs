@@ -494,7 +494,7 @@ async fn dispatch(
         AdminCommand::Ledger { command } => run_ledger_command(&service, command).await?,
         AdminCommand::Accounting { command } => {
             service
-                .run_accounting(&actor, command)
+                .run_accounting(&actor, command, config.data_audit.retention)
                 .await?
         }
         AdminCommand::Quality { command } => {

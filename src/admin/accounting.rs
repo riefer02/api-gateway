@@ -30,6 +30,20 @@ pub(crate) enum UnitKind {
     Artifact,
 }
 
+#[derive(Args, Debug)]
+pub(crate) struct InvoicePeriod {
+    #[arg(long)]
+    tenant: String,
+    #[arg(long)]
+    unit: UnitKind,
+    #[arg(long)]
+    from: String,
+    #[arg(long)]
+    through: String,
+    #[arg(long)]
+    invoice_day: String,
+}
+
 impl UnitKind {
     fn as_str(self) -> &'static str {
         match self {
@@ -101,18 +115,13 @@ pub(crate) enum AccountingCommand {
         #[arg(long)]
         price_micros: i64,
     },
-    /// Reproduce one unit kind's invoice from retained facts and a closed invoice day.
+    /// Read a closed invoice or preview a period whose facts are still retained.
     Invoice {
+        #[command(flatten)]
+        period: InvoicePeriod,
+        /// Save the result and record an audit event. A repeated close returns the original.
         #[arg(long)]
-        tenant: String,
-        #[arg(long)]
-        unit: UnitKind,
-        #[arg(long)]
-        from: String,
-        #[arg(long)]
-        through: String,
-        #[arg(long)]
-        invoice_day: String,
+        close: bool,
     },
 }
 
@@ -121,6 +130,7 @@ impl AdminService {
         &self,
         actor: &Actor,
         command: AccountingCommand,
+        ledger_retention: std::time::Duration,
     ) -> Result<(), AdminError> {
         let output = match command {
             AccountingCommand::Artifact {
@@ -203,14 +213,8 @@ impl AdminService {
                     .map_err(AdminError::Store)?;
                 json!({"recorded": true})
             }
-            AccountingCommand::Invoice {
-                tenant,
-                unit,
-                from,
-                through,
-                invoice_day,
-            } => {
-                self.invoice(&tenant, unit, &from, &through, &invoice_day)
+            AccountingCommand::Invoice { period, close } => {
+                self.invoice(&period, close.then_some(actor), ledger_retention)
                     .await?
             }
         };
@@ -320,25 +324,89 @@ impl AdminService {
 
     async fn invoice(
         &self,
-        tenant: &str,
-        unit: UnitKind,
-        from: &str,
-        through: &str,
-        invoice_day: &str,
+        period: &InvoicePeriod,
+        close: Option<&Actor>,
+        retention: std::time::Duration,
     ) -> Result<Value, AdminError> {
-        sqlx::query_scalar(include_str!("accounting-invoice.sql"))
-            .bind(tenant)
-            .bind(unit.as_str())
-            .bind(from)
-            .bind(through)
-            .bind(invoice_day)
-            .fetch_optional(&self.pool)
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(AdminError::Store)?;
+        let stored = sqlx::query_scalar::<_, Value>(LOOKUP_INVOICE)
+            .bind(&period.tenant)
+            .bind(period.unit.as_str())
+            .bind(&period.from)
+            .bind(&period.through)
+            .bind(&period.invoice_day)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(AdminError::Store)?;
+        if let Some(stored) = stored {
+            return Ok(stored);
+        }
+        let retention_secs = i64::try_from(retention.as_secs())
+            .unwrap_or(i64::MAX)
+            .min(100 * 365 * 86_400);
+        let invoice: Value = sqlx::query_scalar(include_str!("accounting-invoice.sql"))
+            .bind(&period.tenant)
+            .bind(period.unit.as_str())
+            .bind(&period.from)
+            .bind(&period.through)
+            .bind(&period.invoice_day)
+            .bind(retention_secs)
+            .fetch_optional(&mut *transaction)
             .await
             .map_err(AdminError::Store)?
             .ok_or_else(|| {
                 AdminError::Invalid(
-                    "no effective price or invalid closed invoice window".to_owned(),
+                    "no effective price, invalid invoice window, or ledger facts past retention"
+                        .to_owned(),
                 )
-            })
+            })?;
+        let Some(actor) = close else {
+            return Ok(invoice);
+        };
+        let inserted = sqlx::query_scalar::<_, Value>(
+            "INSERT INTO closed_invoices (tenant_id, unit_kind, first_day, last_day, invoice_day, invoice)
+             VALUES ($1, $2, $3::text::date, $4::text::date, $5::text::date, $6)
+             ON CONFLICT DO NOTHING RETURNING invoice",
+        ).bind(&period.tenant).bind(period.unit.as_str()).bind(&period.from)
+         .bind(&period.through).bind(&period.invoice_day).bind(&invoice)
+         .fetch_optional(&mut *transaction).await.map_err(AdminError::Store)?;
+        let snapshot = if let Some(inserted) = inserted {
+            audit::insert(
+                &mut transaction,
+                actor,
+                "invoice.close",
+                &period.tenant,
+                &json!({
+                    "unit_kind": period.unit.as_str(), "from": period.from,
+                    "through": period.through, "invoice_day": period.invoice_day,
+                }),
+            )
+            .await
+            .map_err(AdminError::Store)?;
+            inserted
+        } else {
+            sqlx::query_scalar(LOOKUP_INVOICE)
+                .bind(&period.tenant)
+                .bind(period.unit.as_str())
+                .bind(&period.from)
+                .bind(&period.through)
+                .bind(&period.invoice_day)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(AdminError::Store)?
+        };
+        transaction
+            .commit()
+            .await
+            .map_err(AdminError::Store)?;
+        Ok(snapshot)
     }
 }
+
+const LOOKUP_INVOICE: &str = "SELECT invoice FROM closed_invoices
+    WHERE tenant_id = $1 AND unit_kind = $2 AND first_day = $3::text::date
+      AND last_day = $4::text::date AND invoice_day = $5::text::date";

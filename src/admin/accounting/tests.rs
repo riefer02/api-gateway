@@ -219,6 +219,13 @@ async fn adding_an_effective_price_keeps_closed_invoices_and_chains_reproducible
         .unwrap()
         .verified;
     let day = "2026-01-02";
+    let mut period = InvoicePeriod {
+        tenant: key.tenant.clone(),
+        unit: UnitKind::Artifact,
+        from: day.to_owned(),
+        through: day.to_owned(),
+        invoice_day: day.to_owned(),
+    };
     sqlx::query(
         "INSERT INTO artifacts (tenant_id, principal, batch_id, kind, status, produced_at)
                  VALUES ($1, $2, 'fixture', 'summary', 'produced', '2026-01-02T12:00:00Z')",
@@ -231,23 +238,24 @@ async fn adding_an_effective_price_keeps_closed_invoices_and_chains_reproducible
     sqlx::query("INSERT INTO unit_prices VALUES ($1,'artifact','2026-01-01','USD',18,'2026-01-01T00:00:00Z')")
         .bind(&key.tenant).execute(&pool).await.unwrap();
     let prior = service
-        .invoice(&key.tenant, UnitKind::Artifact, day, day, day)
+        .invoice(&period, None, std::time::Duration::ZERO)
         .await
         .unwrap();
     sqlx::query("INSERT INTO unit_prices VALUES ($1,'artifact','2026-01-03','USD',25,'2026-01-03T00:00:00Z')")
         .bind(&key.tenant).execute(&pool).await.unwrap();
     assert_eq!(
         service
-            .invoice(&key.tenant, UnitKind::Artifact, day, day, day)
+            .invoice(&period, None, std::time::Duration::ZERO)
             .await
             .unwrap(),
         prior
     );
     assert_eq!(prior["units"], "1");
     assert_eq!(prior["total_micros"], "18");
+    period.invoice_day = "2026-01-03".to_owned();
     assert_eq!(
         service
-            .invoice(&key.tenant, UnitKind::Artifact, day, day, "2026-01-03")
+            .invoice(&period, None, std::time::Duration::ZERO)
             .await
             .unwrap()["total_micros"],
         "25"
@@ -257,4 +265,59 @@ async fn adding_an_effective_price_keeps_closed_invoices_and_chains_reproducible
         .unwrap();
     assert_eq!(after.verified, before);
     assert!(after.broken.is_none());
+}
+
+#[tokio::test]
+async fn a_closed_call_invoice_survives_pruned_facts() {
+    let Some((pool, service, actor, key)) = fixture().await else {
+        return;
+    };
+    let context = call_context(&key, "invoice-run");
+    ledger::record_calls(&pool, &SequencePolicy::default(), &context, &[call(1)])
+        .await
+        .unwrap();
+    let day: String = sqlx::query_scalar("SELECT ((now() AT TIME ZONE 'UTC')::date - 2)::text")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE call_ledger SET occurred_at = $2::text::date::timestamp AT TIME ZONE 'UTC' WHERE tenant_id = $1")
+        .bind(&key.tenant).bind(&day).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO unit_prices VALUES ($1, 'call', $2::text::date, 'USD', 7, $2::text::date::timestamp AT TIME ZONE 'UTC')")
+        .bind(&key.tenant).bind(&day).execute(&pool).await.unwrap();
+    let mut period = InvoicePeriod {
+        tenant: key.tenant,
+        unit: UnitKind::Call,
+        from: day.clone(),
+        through: day.clone(),
+        invoice_day: day,
+    };
+    let retained = std::time::Duration::from_secs(90 * 86_400);
+    let (first, replay) = tokio::join!(
+        service.invoice(&period, Some(&actor), retained),
+        service.invoice(&period, Some(&actor), retained),
+    );
+    let closed = first.unwrap();
+    assert_eq!(closed, replay.unwrap());
+    assert_eq!(closed["total_micros"], "7");
+    sqlx::query("DELETE FROM call_ledger WHERE tenant_id = $1")
+        .bind(&period.tenant)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let expired = std::time::Duration::from_secs(86_400);
+    assert_eq!(
+        service
+            .invoice(&period, None, expired)
+            .await
+            .unwrap(),
+        closed
+    );
+    period.through = "2000-01-02".to_owned();
+    period.from = period.through.clone();
+    assert!(
+        service
+            .invoice(&period, None, expired)
+            .await
+            .is_err()
+    );
 }
