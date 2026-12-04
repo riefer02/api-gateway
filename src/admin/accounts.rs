@@ -1,6 +1,20 @@
 use super::*;
 use crate::auth::AccountStatus;
 
+enum AccountKind {
+    Tenant,
+    Client,
+}
+
+impl AccountKind {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Tenant => "tenant",
+            Self::Client => "client",
+        }
+    }
+}
+
 impl AdminService {
     pub(crate) async fn create_tenant(&self, actor: &Actor, id: &str) -> Result<(), AdminError> {
         validate_id("tenant", id)?;
@@ -27,21 +41,8 @@ impl AdminService {
         .await
         .map_err(AdminError::Store)?;
 
-        // A recreated id may still have a suspended status cached from its
-        // previous life. Clear it locally and tell the other replicas.
-        notify_account_change(&mut transaction, &format!("tenant:{id}")).await?;
-        self.store
-            .invalidate_account(Some(id), None);
-
-        transaction
-            .commit()
+        self.commit_account_change(transaction, AccountKind::Tenant, id)
             .await
-            .map_err(AdminError::Store)?;
-
-        self.store
-            .invalidate_account(Some(id), None);
-
-        Ok(())
     }
 
     pub(crate) async fn create_client(
@@ -85,32 +86,17 @@ impl AdminService {
         .await
         .map_err(AdminError::Store)?;
 
-        // A recreated id may still have a suspended status cached from its
-        // previous life. Clear it locally and tell the other replicas.
-        notify_account_change(&mut transaction, &format!("client:{id}")).await?;
-        self.store
-            .invalidate_account(None, Some(id));
-
-        transaction
-            .commit()
+        self.commit_account_change(transaction, AccountKind::Client, id)
             .await
-            .map_err(AdminError::Store)?;
-
-        self.store
-            .invalidate_account(None, Some(id));
-
-        Ok(())
     }
 
     pub(crate) async fn delete_tenant(&self, actor: &Actor, id: &str) -> Result<(), AdminError> {
         self.delete_account_row(
             actor,
-            "tenant",
+            AccountKind::Tenant,
             "tenant.delete",
             id,
             "DELETE FROM tenants WHERE id = $1",
-            Some(id),
-            None,
         )
         .await
     }
@@ -118,12 +104,10 @@ impl AdminService {
     pub(crate) async fn delete_client(&self, actor: &Actor, id: &str) -> Result<(), AdminError> {
         self.delete_account_row(
             actor,
-            "client",
+            AccountKind::Client,
             "client.delete",
             id,
             "DELETE FROM clients WHERE id = $1",
-            None,
-            Some(id),
         )
         .await
     }
@@ -132,17 +116,15 @@ impl AdminService {
     /// this, a status cached before the delete outlives the row, and a
     /// recreated id can be denied (or a suspended one re-admitted) until the
     /// TTL. The notification is transactional with the delete.
-    #[allow(clippy::too_many_arguments)] // One delete shape, kept explicit.
     async fn delete_account_row(
         &self,
         actor: &Actor,
-        entity: &'static str,
+        kind: AccountKind,
         action: &'static str,
         id: &str,
         statement: &'static str,
-        tenant_id: Option<&str>,
-        client_id: Option<&str>,
     ) -> Result<(), AdminError> {
+        let entity = kind.as_str();
         let mut transaction = self
             .pool
             .begin()
@@ -176,29 +158,8 @@ impl AdminService {
             .await
             .map_err(AdminError::Store)?;
 
-        let payload = match (tenant_id, client_id) {
-            (Some(tenant), _) => format!("tenant:{tenant}"),
-            (_, Some(client)) => format!("client:{client}"),
-            _ => {
-                return Err(AdminError::Invalid(
-                    "account delete requires a tenant or client".to_owned(),
-                ));
-            }
-        };
-
-        notify_account_change(&mut transaction, &payload).await?;
-        self.store
-            .invalidate_account(tenant_id, client_id);
-
-        transaction
-            .commit()
+        self.commit_account_change(transaction, kind, id)
             .await
-            .map_err(AdminError::Store)?;
-
-        self.store
-            .invalidate_account(tenant_id, client_id);
-
-        Ok(())
     }
 
     pub(crate) async fn list_tenants(
@@ -381,21 +342,8 @@ impl AdminService {
         .await
         .map_err(AdminError::Store)?;
 
-        notify_account_change(&mut transaction, &format!("tenant:{id}")).await?;
-
-        // Clear before the commit so no stale entry survives the write, then
-        // clear again after it: a concurrent lookup can read the pre-commit
-        // row and repopulate the cache between the first clear and the commit.
-        self.store
-            .invalidate_account(Some(id), None);
-
-        transaction
-            .commit()
-            .await
-            .map_err(AdminError::Store)?;
-
-        self.store
-            .invalidate_account(Some(id), None);
+        self.commit_account_change(transaction, AccountKind::Tenant, id)
+            .await?;
 
         Ok(summary)
     }
@@ -450,45 +398,48 @@ impl AdminService {
         .await
         .map_err(AdminError::Store)?;
 
-        notify_account_change(&mut transaction, &format!("client:{id}")).await?;
+        self.commit_account_change(transaction, AccountKind::Client, id)
+            .await?;
 
-        // Clear before the commit so no stale entry survives the write, then
-        // clear again after it: a concurrent lookup can read the pre-commit
-        // row and repopulate the cache between the first clear and the commit.
+        Ok(summary)
+    }
+
+    async fn commit_account_change(
+        &self,
+        mut transaction: sqlx::Transaction<'_, sqlx::Postgres>,
+        kind: AccountKind,
+        id: &str,
+    ) -> Result<(), AdminError> {
+        // The notification commits with the mutation. An oversized id falls
+        // back to the wildcard so the change still reaches every replica.
+        let account = format!("{}:{id}", kind.as_str());
+        let payload = if account.len() <= 7_900 {
+            account.as_str()
+        } else {
+            "*"
+        };
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(crate::auth::cache::REVOCATION_CHANNEL)
+            .bind(payload)
+            .execute(&mut *transaction)
+            .await
+            .map_err(AdminError::Store)?;
+
+        let (tenant_id, client_id) = match kind {
+            AccountKind::Tenant => (Some(id), None),
+            AccountKind::Client => (None, Some(id)),
+        };
         self.store
-            .invalidate_account(None, Some(id));
-
+            .invalidate_account(tenant_id, client_id);
         transaction
             .commit()
             .await
             .map_err(AdminError::Store)?;
-
+        // A concurrent lookup may have repopulated the cache with the old row.
         self.store
-            .invalidate_account(None, Some(id));
-
-        Ok(summary)
+            .invalidate_account(tenant_id, client_id);
+        Ok(())
     }
-}
-
-/// The status change and the cross-replica cache invalidation commit together,
-/// so a crash cannot leave other replicas serving the old status until TTL.
-/// A forged payload can only cause a re-read, never a denial.
-async fn notify_account_change(
-    transaction: &mut sqlx::PgConnection,
-    account: &str,
-) -> Result<(), AdminError> {
-    // pg_notify caps the payload at 8 kB. A pathological id falls back to the
-    // wildcard so the status change still commits and every cache is cleared.
-    let payload = if account.len() <= 7_900 { account } else { "*" };
-
-    sqlx::query("SELECT pg_notify($1, $2)")
-        .bind(crate::auth::cache::REVOCATION_CHANNEL)
-        .bind(payload)
-        .execute(&mut *transaction)
-        .await
-        .map_err(AdminError::Store)?;
-
-    Ok(())
 }
 
 fn conflict_or_store(error: sqlx::Error, entity: &'static str, id: &str) -> AdminError {

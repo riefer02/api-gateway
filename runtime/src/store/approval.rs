@@ -465,26 +465,6 @@ fn item_decision_from_row(
     Ok(record)
 }
 
-async fn item_decisions_for(
-    transaction: &mut Transaction<'_, Postgres>,
-    approval_id: Uuid,
-) -> Result<Vec<ApprovalItemDecision>, ApprovalStoreError> {
-    let rows = sqlx::query(
-        "SELECT id, approval_id, action_id, approver_sub, approver_iss, decision,
-                reason, decided_at, decision_hash
-         FROM approval_item_decisions
-         WHERE approval_id = $1
-         ORDER BY decided_at, id",
-    )
-    .bind(approval_id)
-    .fetch_all(&mut **transaction)
-    .await?;
-
-    rows.iter()
-        .map(item_decision_from_row)
-        .collect()
-}
-
 fn event_from_row(row: &sqlx::postgres::PgRow) -> Result<ApprovalEvent, ApprovalStoreError> {
     let kind: String = row.try_get("kind")?;
     let kind = ApprovalEventKind::parse(&kind)
@@ -522,26 +502,6 @@ fn event_from_row(row: &sqlx::postgres::PgRow) -> Result<ApprovalEvent, Approval
     }
 
     Ok(event)
-}
-
-async fn events_for(
-    transaction: &mut Transaction<'_, Postgres>,
-    approval_id: Uuid,
-) -> Result<Vec<ApprovalEvent>, ApprovalStoreError> {
-    let rows = sqlx::query(
-        "SELECT id, approval_id, action_id, kind, actor_sub, actor_iss, reason,
-                error_code, attempt, happened_at, event_hash
-         FROM approval_events
-         WHERE approval_id = $1
-         ORDER BY happened_at, id",
-    )
-    .bind(approval_id)
-    .fetch_all(&mut **transaction)
-    .await?;
-
-    rows.iter()
-        .map(event_from_row)
-        .collect()
 }
 
 async fn blocking_event(
@@ -611,74 +571,184 @@ fn consumption_from_row(
     })
 }
 
-async fn items_for(
-    transaction: &mut Transaction<'_, Postgres>,
-    approval_id: Uuid,
-) -> Result<Vec<ApprovalItem>, ApprovalStoreError> {
-    let rows = sqlx::query(
-        "SELECT i.item_index, a.id, a.job_id, a.step_id, a.action_index, a.tool_name,
-                a.arguments, a.target, a.risk_classes, a.scopes, a.payload_hash,
-                a.policy_version, a.created_at
-         FROM approval_request_items i
-         JOIN action_intents a ON a.id = i.action_id
-         WHERE i.approval_id = $1
-         ORDER BY i.item_index",
-    )
-    .bind(approval_id)
-    .fetch_all(&mut **transaction)
-    .await?;
-
-    rows.iter()
-        .map(|row| {
-            Ok(ApprovalItem {
-                action: action_from_row(row)?,
-                item_index: row.try_get::<i32, _>("item_index")? as u32,
-            })
-        })
-        .collect()
-}
-
 async fn record_for(
     transaction: &mut Transaction<'_, Postgres>,
     request: ApprovalRequest,
 ) -> Result<ApprovalRecord, ApprovalStoreError> {
-    let items = items_for(transaction, request.id).await?;
-    let decision = sqlx::query(
+    records_for(transaction, vec![request])
+        .await?
+        .pop()
+        .ok_or(ApprovalStoreError::Corrupt("missing approval record"))
+}
+
+async fn records_for(
+    transaction: &mut Transaction<'_, Postgres>,
+    requests: Vec<ApprovalRequest>,
+) -> Result<Vec<ApprovalRecord>, ApprovalStoreError> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let ids: Vec<Uuid> = requests
+        .iter()
+        .map(|request| request.id)
+        .collect();
+
+    let item_rows = sqlx::query(
+        "SELECT i.approval_id, i.item_index, a.id, a.job_id, a.step_id,
+                a.action_index, a.tool_name, a.arguments, a.target,
+                a.risk_classes, a.scopes, a.payload_hash, a.policy_version,
+                a.created_at
+         FROM approval_request_items i
+         JOIN action_intents a ON a.id = i.action_id
+         WHERE i.approval_id = ANY($1)
+         ORDER BY i.approval_id, i.item_index",
+    )
+    .bind(&ids)
+    .fetch_all(&mut **transaction)
+    .await?;
+    let mut items: HashMap<Uuid, Vec<ApprovalItem>> = HashMap::new();
+    for row in item_rows {
+        items
+            .entry(row.try_get("approval_id")?)
+            .or_default()
+            .push(ApprovalItem {
+                action: action_from_row(&row)?,
+                item_index: row.try_get::<i32, _>("item_index")? as u32,
+            });
+    }
+
+    let decision_rows = sqlx::query(
         "SELECT id, approval_id, approver_sub, approver_iss, decision, reason,
                 decided_at, decision_hash
-         FROM approval_decisions WHERE approval_id = $1",
+         FROM approval_decisions
+         WHERE approval_id = ANY($1)",
     )
-    .bind(request.id)
-    .fetch_optional(&mut **transaction)
-    .await?
-    .map(|row| decision_from_row(&row))
-    .transpose()?;
+    .bind(&ids)
+    .fetch_all(&mut **transaction)
+    .await?;
+    let mut decisions = HashMap::new();
+    for row in decision_rows {
+        let decision = decision_from_row(&row)?;
+        decisions.insert(decision.approval_id, decision);
+    }
+
     let consumption_rows = sqlx::query(
         "SELECT c.approval_id, c.action_id, c.attempt, c.consumed_at,
                 a.job_id, a.step_id, a.action_index, a.payload_hash
          FROM approval_consumptions c
          JOIN action_intents a ON a.id = c.action_id
-         WHERE c.approval_id = $1
-         ORDER BY c.consumed_at, c.attempt",
+         WHERE c.approval_id = ANY($1)
+         ORDER BY c.approval_id, c.consumed_at, c.attempt",
     )
-    .bind(request.id)
+    .bind(&ids)
     .fetch_all(&mut **transaction)
     .await?;
-    let consumptions = consumption_rows
-        .iter()
-        .map(consumption_from_row)
-        .collect::<Result<Vec<_>, _>>()?;
-    let item_decisions = item_decisions_for(transaction, request.id).await?;
-    let events = events_for(transaction, request.id).await?;
+    let mut consumptions: HashMap<Uuid, Vec<ApprovalConsumption>> = HashMap::new();
+    for row in consumption_rows {
+        let consumption = consumption_from_row(&row)?;
+        consumptions
+            .entry(consumption.approval_id)
+            .or_default()
+            .push(consumption);
+    }
 
-    ApprovalRecord::from_parts(
-        request,
-        items,
-        decision,
-        item_decisions,
-        consumptions,
-        events,
+    let item_decision_rows = sqlx::query(
+        "SELECT id, approval_id, action_id, approver_sub, approver_iss, decision,
+                reason, decided_at, decision_hash
+         FROM approval_item_decisions
+         WHERE approval_id = ANY($1)
+         ORDER BY approval_id, decided_at, id",
     )
+    .bind(&ids)
+    .fetch_all(&mut **transaction)
+    .await?;
+    let mut item_decisions: HashMap<Uuid, Vec<ApprovalItemDecision>> = HashMap::new();
+    for row in item_decision_rows {
+        let decision = item_decision_from_row(&row)?;
+        item_decisions
+            .entry(decision.approval_id)
+            .or_default()
+            .push(decision);
+    }
+
+    let event_rows = sqlx::query(
+        "SELECT id, approval_id, action_id, kind, actor_sub, actor_iss, reason,
+                error_code, attempt, happened_at, event_hash
+         FROM approval_events
+         WHERE approval_id = ANY($1)
+         ORDER BY approval_id, happened_at, id",
+    )
+    .bind(&ids)
+    .fetch_all(&mut **transaction)
+    .await?;
+    let mut events: HashMap<Uuid, Vec<ApprovalEvent>> = HashMap::new();
+    for row in event_rows {
+        let event = event_from_row(&row)?;
+        events
+            .entry(event.approval_id)
+            .or_default()
+            .push(event);
+    }
+
+    requests
+        .into_iter()
+        .map(|request| {
+            let id = request.id;
+            ApprovalRecord::from_parts(
+                request,
+                items.remove(&id).unwrap_or_default(),
+                decisions.remove(&id),
+                item_decisions
+                    .remove(&id)
+                    .unwrap_or_default(),
+                consumptions
+                    .remove(&id)
+                    .unwrap_or_default(),
+                events.remove(&id).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+async fn insert_decision(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &ApprovalRequest,
+    now: OffsetDateTime,
+    approver: Actor,
+    decision: Decision,
+    reason: Option<String>,
+) -> Result<(), ApprovalStoreError> {
+    if approver.sub == request.requested_by.sub {
+        return Err(ApprovalStoreError::SelfApproval);
+    }
+    let already: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM approval_decisions WHERE approval_id = $1")
+            .bind(request.id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    if already.is_some() {
+        return Err(ApprovalError::AlreadyDecided.into());
+    }
+
+    let decision = ApprovalDecision::new(request.id, approver, decision, reason, now)?;
+    sqlx::query(
+        "INSERT INTO approval_decisions
+         (id, approval_id, approver_sub, approver_iss, decision, reason,
+          decided_at, decision_hash)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(decision.id)
+    .bind(decision.approval_id)
+    .bind(&decision.approver.sub)
+    .bind(&decision.approver.iss)
+    .bind(decision.decision.as_str())
+    .bind(&decision.reason)
+    .bind(decision.decided_at)
+    .bind(decision.decision_hash.to_vec())
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
 }
 
 async fn insert_approval_records(
@@ -947,35 +1017,7 @@ impl ApprovalStore for PgApprovalStore {
                 _ => ApprovalStoreError::Corrupt("blocking event kind"),
             });
         }
-        if approver.sub == request.requested_by.sub {
-            return Err(ApprovalStoreError::SelfApproval);
-        }
-        let already: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM approval_decisions WHERE approval_id = $1")
-                .bind(id)
-                .fetch_optional(&mut *transaction)
-                .await?;
-        if already.is_some() {
-            return Err(ApprovalError::AlreadyDecided.into());
-        }
-
-        let decision = ApprovalDecision::new(id, approver, decision, reason, now)?;
-        sqlx::query(
-            "INSERT INTO approval_decisions
-             (id, approval_id, approver_sub, approver_iss, decision, reason,
-              decided_at, decision_hash)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
-        .bind(decision.id)
-        .bind(decision.approval_id)
-        .bind(&decision.approver.sub)
-        .bind(&decision.approver.iss)
-        .bind(decision.decision.as_str())
-        .bind(&decision.reason)
-        .bind(decision.decided_at)
-        .bind(decision.decision_hash.to_vec())
-        .execute(&mut *transaction)
-        .await?;
+        insert_decision(&mut transaction, &request, now, approver, decision, reason).await?;
 
         let record = record_for(&mut transaction, request).await?;
         transaction.commit().await?;
@@ -1247,133 +1289,7 @@ impl ApprovalStore for PgApprovalStore {
             .iter()
             .map(request_from_row)
             .collect::<Result<Vec<_>, _>>()?;
-        if requests.is_empty() {
-            transaction.commit().await?;
-            return Ok(Vec::new());
-        }
-        let ids: Vec<Uuid> = requests
-            .iter()
-            .map(|request| request.id)
-            .collect();
-
-        let item_rows = sqlx::query(
-            "SELECT i.approval_id, i.item_index, a.id, a.job_id, a.step_id,
-                    a.action_index, a.tool_name, a.arguments, a.target,
-                    a.risk_classes, a.scopes, a.payload_hash, a.policy_version,
-                    a.created_at
-             FROM approval_request_items i
-             JOIN action_intents a ON a.id = i.action_id
-             WHERE i.approval_id = ANY($1)
-             ORDER BY i.approval_id, i.item_index",
-        )
-        .bind(&ids)
-        .fetch_all(&mut *transaction)
-        .await?;
-        let mut items: HashMap<Uuid, Vec<ApprovalItem>> = HashMap::new();
-        for row in &item_rows {
-            items
-                .entry(row.try_get("approval_id")?)
-                .or_default()
-                .push(ApprovalItem {
-                    action: action_from_row(row)?,
-                    item_index: row.try_get::<i32, _>("item_index")? as u32,
-                });
-        }
-
-        let decision_rows = sqlx::query(
-            "SELECT id, approval_id, approver_sub, approver_iss, decision, reason,
-                    decided_at, decision_hash
-             FROM approval_decisions
-             WHERE approval_id = ANY($1)",
-        )
-        .bind(&ids)
-        .fetch_all(&mut *transaction)
-        .await?;
-        let mut decisions = HashMap::new();
-        for row in &decision_rows {
-            let decision = decision_from_row(row)?;
-            decisions.insert(decision.approval_id, decision);
-        }
-
-        let consumption_rows = sqlx::query(
-            "SELECT c.approval_id, c.action_id, c.attempt, c.consumed_at,
-                    a.job_id, a.step_id, a.action_index, a.payload_hash
-             FROM approval_consumptions c
-             JOIN action_intents a ON a.id = c.action_id
-             WHERE c.approval_id = ANY($1)
-             ORDER BY c.approval_id, c.consumed_at, c.attempt",
-        )
-        .bind(&ids)
-        .fetch_all(&mut *transaction)
-        .await?;
-        let mut consumptions: HashMap<Uuid, Vec<ApprovalConsumption>> = HashMap::new();
-        for row in &consumption_rows {
-            let consumption = consumption_from_row(row)?;
-            consumptions
-                .entry(consumption.approval_id)
-                .or_default()
-                .push(consumption);
-        }
-
-        let item_decision_rows = sqlx::query(
-            "SELECT id, approval_id, action_id, approver_sub, approver_iss, decision,
-                    reason, decided_at, decision_hash
-             FROM approval_item_decisions
-             WHERE approval_id = ANY($1)
-             ORDER BY approval_id, decided_at, id",
-        )
-        .bind(&ids)
-        .fetch_all(&mut *transaction)
-        .await?;
-        let mut item_decisions: HashMap<Uuid, Vec<ApprovalItemDecision>> = HashMap::new();
-        for row in &item_decision_rows {
-            let decision = item_decision_from_row(row)?;
-            item_decisions
-                .entry(decision.approval_id)
-                .or_default()
-                .push(decision);
-        }
-
-        let event_rows = sqlx::query(
-            "SELECT id, approval_id, action_id, kind, actor_sub, actor_iss, reason,
-                    error_code, attempt, happened_at, event_hash
-             FROM approval_events
-             WHERE approval_id = ANY($1)
-             ORDER BY approval_id, happened_at, id",
-        )
-        .bind(&ids)
-        .fetch_all(&mut *transaction)
-        .await?;
-        let mut events: HashMap<Uuid, Vec<ApprovalEvent>> = HashMap::new();
-        for row in &event_rows {
-            let event = event_from_row(row)?;
-            events
-                .entry(event.approval_id)
-                .or_default()
-                .push(event);
-        }
-
-        let records = requests
-            .into_iter()
-            .map(|request| {
-                ApprovalRecord::from_parts(
-                    request.clone(),
-                    items
-                        .remove(&request.id)
-                        .unwrap_or_default(),
-                    decisions.remove(&request.id),
-                    item_decisions
-                        .remove(&request.id)
-                        .unwrap_or_default(),
-                    consumptions
-                        .remove(&request.id)
-                        .unwrap_or_default(),
-                    events
-                        .remove(&request.id)
-                        .unwrap_or_default(),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let records = records_for(&mut transaction, requests).await?;
         transaction.commit().await?;
 
         Ok(records)
@@ -1389,7 +1305,10 @@ impl ApprovalStore for PgApprovalStore {
         let limit = i64::from(limit.clamp(1, 500));
         let mut transaction = self.pool.begin().await?;
         let rows = sqlx::query(
-            "SELECT id FROM approval_requests
+            "SELECT id, job_id, tenant_id, customer_id, mode, manifest_hash,
+                    request_hash, requested_by_sub, requested_by_iss,
+                    created_at, expires_at
+             FROM approval_requests
              WHERE tenant_id = $1
                AND ($2::timestamptz IS NULL
                     OR created_at > $2
@@ -1403,12 +1322,11 @@ impl ApprovalStore for PgApprovalStore {
         .bind(limit)
         .fetch_all(&mut *transaction)
         .await?;
-        let mut records = Vec::with_capacity(rows.len());
-        for row in rows {
-            let id: Uuid = row.try_get("id")?;
-            let request = request_by_id(&mut transaction, tenant_id, id, false).await?;
-            records.push(record_for(&mut transaction, request).await?);
-        }
+        let requests = rows
+            .iter()
+            .map(request_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        let records = records_for(&mut transaction, requests).await?;
         transaction.commit().await?;
 
         Ok(records)
@@ -1593,35 +1511,14 @@ impl AdmissionStore for PgApprovalStore {
                 _ => AdmissionError::Approval(ApprovalStoreError::Corrupt("blocking event kind")),
             });
         }
-        if approver.sub == request.requested_by.sub {
-            return Err(AdmissionError::SelfApproval);
-        }
-        let already: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM approval_decisions WHERE approval_id = $1")
-                .bind(approval_id)
-                .fetch_optional(&mut *transaction)
-                .await?;
-        if already.is_some() {
-            return Err(ApprovalError::AlreadyDecided.into());
-        }
-
-        let decision_record = ApprovalDecision::new(approval_id, approver, decision, reason, now)?;
-        sqlx::query(
-            "INSERT INTO approval_decisions
-             (id, approval_id, approver_sub, approver_iss, decision, reason,
-              decided_at, decision_hash)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
-        .bind(decision_record.id)
-        .bind(decision_record.approval_id)
-        .bind(&decision_record.approver.sub)
-        .bind(&decision_record.approver.iss)
-        .bind(decision_record.decision.as_str())
-        .bind(&decision_record.reason)
-        .bind(decision_record.decided_at)
-        .bind(decision_record.decision_hash.to_vec())
-        .execute(&mut *transaction)
-        .await?;
+        insert_decision(&mut transaction, &request, now, approver, decision, reason)
+            .await
+            .map_err(|error| match error {
+                ApprovalStoreError::SelfApproval => AdmissionError::SelfApproval,
+                ApprovalStoreError::Approval(error) => AdmissionError::Domain(error),
+                ApprovalStoreError::Store(error) => AdmissionError::Database(error),
+                error => AdmissionError::Approval(error),
+            })?;
 
         let row = match decision {
             Decision::Allow => {
