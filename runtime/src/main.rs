@@ -3,7 +3,10 @@
 //! The binary owns composition only: configuration, database, token validator,
 //! connector, worker, and the HTTP server. Logic lives in the modules.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+
+use axum::Router;
+use tokio::{net::TcpListener, sync::watch, time::Instant};
 
 use api_runtime::{
     api, auth,
@@ -241,97 +244,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         heartbeat,
         worker_stale: config.worker_stale,
     };
-    let (api_app, ops_app) = match config.ops_bind {
-        Some(_) => (api::api_router(state.clone()), Some(api::ops_router(state))),
+    let api_listener = TcpListener::bind(config.bind).await?;
+    tracing::info!(bind = %config.bind, "runtime API listening");
+
+    let (api_app, ops_server) = match config.ops_bind {
+        Some(bind) => {
+            let listener = TcpListener::bind(bind).await?;
+            tracing::info!(%bind, "runtime operations listening");
+            (
+                api::api_router(state.clone()),
+                Some((listener, api::ops_router(state))),
+            )
+        }
         None => (api::router(state), None),
     };
 
-    let api_listener = tokio::net::TcpListener::bind(config.bind).await?;
-    tracing::info!(bind = %config.bind, "runtime API listening");
+    let drain_budget = config.shutdown_drain;
+    let (stop_tx, stop_rx) = watch::channel(None);
 
-    let shutdown_at = std::sync::Arc::new(std::sync::OnceLock::new());
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-
-    // Record the signal instant and stop the workers and the listener at once.
-    // The HTTP drain must not delay the worker signal, or workers keep taking
-    // jobs they cannot finish.
+    // Stop claiming work as soon as the listeners start draining. Both use
+    // the deadline established at the signal.
     let signal_task = {
-        let shutdown_at = std::sync::Arc::clone(&shutdown_at);
         let stop_tx = stop_tx.clone();
         let workers = shutdown_tx.clone();
 
         tokio::spawn(async move {
             wait_for_shutdown_signal().await;
-            let _ = shutdown_at.set(std::time::Instant::now());
-            let _ = stop_tx.send(true);
+            let _ = stop_tx.send(Some(Instant::now() + drain_budget));
             let _ = workers.send(true);
         })
     };
 
-    let mut stop_rx = stop_rx;
-    let api_server = axum::serve(api_listener, api_app).with_graceful_shutdown(async move {
-        let _ = stop_rx.wait_for(|stop| *stop).await;
-    });
-
-    // The drain clock starts on the signal, not at startup. A stuck client must
-    // not hold the process open forever.
-    let drain = config.shutdown_drain;
-    let mut deadline_rx = stop_tx.subscribe();
-    let drain_deadline = async move {
-        let _ = deadline_rx.wait_for(|stop| *stop).await;
-        tokio::time::sleep(drain).await;
-    };
-
-    match (config.ops_bind, ops_app) {
-        (Some(ops_bind), Some(ops_app)) => {
-            let ops_listener = tokio::net::TcpListener::bind(ops_bind).await?;
-            tracing::info!(bind = %ops_bind, "runtime operations listening");
-            let mut ops_stop = stop_tx.subscribe();
-            let ops_server =
-                axum::serve(ops_listener, ops_app).with_graceful_shutdown(async move {
-                    let _ = ops_stop.wait_for(|stop| *stop).await;
-                });
-
-            tokio::select! {
-                result = api_server => match result {
-                    Ok(()) => {}
-                    Err(error) => tracing::error!(%error, "runtime API server stopped with an error"),
-                },
-                result = ops_server => match result {
-                    Ok(()) => {}
-                    Err(error) => tracing::error!(%error, "runtime operations server stopped with an error"),
-                },
-                _ = drain_deadline => tracing::warn!(
-                    "runtime HTTP drain timed out after {} ms; closing open connections",
-                    config.shutdown_drain.as_millis()
-                ),
-            }
-        }
-        _ => {
-            tokio::select! {
-                result = api_server => match result {
-                    Ok(()) => {}
-                    Err(error) => tracing::error!(%error, "runtime HTTP server stopped with an error"),
-                },
-                _ = drain_deadline => tracing::warn!(
-                    "runtime HTTP drain timed out after {} ms; closing open connections",
-                    config.shutdown_drain.as_millis()
-                ),
-            }
-        }
-    }
+    serve_http((api_listener, api_app), ops_server, stop_rx, drain_budget).await;
     // Also covers a serve error before any signal arrived.
     let _ = shutdown_tx.send(true);
     signal_task.abort();
 
-    // HTTP, workers, and the background loops share one budget: independent
-    // timeouts add up and outlive an orchestrator's grace period.
-    let deadline = shutdown_at
-        .get()
-        .copied()
-        .unwrap_or_else(std::time::Instant::now)
-        + config.shutdown_drain;
-    let drain = tokio::time::timeout(remaining(deadline), async {
+    let deadline = stop_tx
+        .borrow()
+        .unwrap_or_else(|| Instant::now() + drain_budget);
+    let drain = tokio::time::timeout_at(deadline, async {
         for handle in workers {
             let _ = handle.await;
         }
@@ -359,9 +311,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The part of the shutdown budget that is still available.
-fn remaining(deadline: std::time::Instant) -> std::time::Duration {
-    deadline.saturating_duration_since(std::time::Instant::now())
+async fn serve_http(
+    api: (TcpListener, Router),
+    ops: Option<(TcpListener, Router)>,
+    shutdown: watch::Receiver<Option<Instant>>,
+    drain_budget: Duration,
+) {
+    let api = serve_listener("api", api, shutdown.clone());
+    let ops = async {
+        if let Some(ops) = ops {
+            serve_listener("ops", ops, shutdown.clone()).await?;
+        }
+        Ok(())
+    };
+    let listeners = async { tokio::try_join!(api, ops) };
+    let drain_deadline = async {
+        if let Some(deadline) = wait_for_http_shutdown(shutdown.clone()).await {
+            tokio::time::sleep_until(deadline).await;
+        }
+    };
+
+    tokio::select! {
+        _ = listeners => {}
+        _ = drain_deadline => tracing::warn!(
+            "runtime HTTP drain timed out after {} ms; closing open connections",
+            drain_budget.as_millis()
+        ),
+    }
+}
+
+async fn serve_listener(
+    name: &'static str,
+    (listener, app): (TcpListener, Router),
+    shutdown: watch::Receiver<Option<Instant>>,
+) -> std::io::Result<()> {
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = wait_for_http_shutdown(shutdown).await;
+        })
+        .await;
+    if let Err(error) = &result {
+        tracing::error!(%error, listener = name, "runtime HTTP server stopped with an error");
+    }
+    result
+}
+
+async fn wait_for_http_shutdown(mut shutdown: watch::Receiver<Option<Instant>>) -> Option<Instant> {
+    shutdown
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|deadline| *deadline)
 }
 
 async fn wait_for_shutdown_signal() {
@@ -388,5 +388,99 @@ async fn wait_for_shutdown_signal() {
         // Containers and orchestrators terminate with SIGTERM; on non-Unix
         // platforms Ctrl-C is the only portable signal.
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{extract::State, routing::get};
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct RequestGate {
+        started: Notify,
+        finish: Notify,
+    }
+
+    async fn gated_listener() -> (
+        (TcpListener, Router),
+        std::net::SocketAddr,
+        Arc<RequestGate>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let address = listener
+            .local_addr()
+            .expect("listener address");
+        let gate = Arc::new(RequestGate::default());
+        let app = Router::new()
+            .route(
+                "/",
+                get(|State(gate): State<Arc<RequestGate>>| async move {
+                    gate.started.notify_one();
+                    gate.finish.notified().await;
+                    "finished"
+                }),
+            )
+            .with_state(Arc::clone(&gate));
+        ((listener, app), address, gate)
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_requests_on_both_http_listeners() {
+        let (api, api_address, api_gate) = gated_listener().await;
+        let (ops, ops_address, ops_gate) = gated_listener().await;
+        let (stop, shutdown) = watch::channel(None);
+        let budget = Duration::from_secs(5);
+        let mut serving = tokio::spawn(serve_http(api, Some(ops), shutdown, budget));
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let request = |address| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .get(format!("http://{address}/"))
+                    .send()
+                    .await
+                    .expect("response")
+                    .text()
+                    .await
+                    .expect("response body")
+            })
+        };
+        let api_response = request(api_address);
+        let ops_response = request(ops_address);
+
+        tokio::time::timeout(budget, async {
+            tokio::join!(api_gate.started.notified(), ops_gate.started.notified());
+            stop.send(Some(Instant::now() + budget))
+                .expect("signal shutdown");
+            api_gate.finish.notify_one();
+            assert_eq!(api_response.await.expect("API request"), "finished");
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), &mut serving)
+                    .await
+                    .is_err(),
+                "server returned while the operations listener still had an in-flight request",
+            );
+
+            ops_gate.finish.notify_one();
+            assert_eq!(
+                ops_response
+                    .await
+                    .expect("operations request"),
+                "finished"
+            );
+            serving.await.expect("HTTP drain");
+        })
+        .await
+        .expect("both requests drained within budget");
     }
 }

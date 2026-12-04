@@ -18,7 +18,7 @@ use crate::{
         Transition, approval::permits_scopes,
     },
     engine::{ConnectorError, ConnectorOutcome, Engine, PlannedAction},
-    evidence::EvidenceSink,
+    evidence::{EvidenceSink, emit_approval_requested},
     metric_names,
     store::{
         AdmissionStore, ApprovalStore, ApprovalStoreError, Claim, JobStore, ParkSpec, StoreError,
@@ -827,19 +827,7 @@ async fn park_for_approval(
         .await
         .map_err(|error| error.to_string())?;
 
-    for item in &record.items {
-        evidence.emit(&JobEvidence::for_approval(
-            "runtime.job.approval_requested",
-            &config.environment,
-            job,
-            "requested",
-            job.actor.clone(),
-            record.request.id,
-            &item.action,
-            0,
-        ));
-    }
-    metrics::counter!(metric_names::APPROVALS_REQUESTED_TOTAL).increment(record.items.len() as u64);
+    emit_approval_requested(evidence, &config.environment, job, &record);
 
     Ok(())
 }

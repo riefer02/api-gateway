@@ -7,10 +7,36 @@
 #[cfg(test)]
 use std::sync::Mutex;
 
-use crate::contract::JobEvidence;
+use crate::{
+    contract::JobEvidence,
+    domain::{ApprovalRecord, Job},
+    metric_names,
+};
 
 pub trait EvidenceSink: Send + Sync {
     fn emit(&self, event: &JobEvidence);
+}
+
+/// Call after a new approval request commits. Each action gets its own event.
+pub(crate) fn emit_approval_requested(
+    sink: &dyn EvidenceSink,
+    environment: &str,
+    job: &Job,
+    record: &ApprovalRecord,
+) {
+    for item in &record.items {
+        sink.emit(&JobEvidence::for_approval(
+            "runtime.job.approval_requested",
+            environment,
+            job,
+            "requested",
+            job.actor.clone(),
+            record.request.id,
+            &item.action,
+            0,
+        ));
+    }
+    metrics::counter!(metric_names::APPROVALS_REQUESTED_TOTAL).increment(record.items.len() as u64);
 }
 
 /// One raw JSON line per event on stdout. Identifiers only.

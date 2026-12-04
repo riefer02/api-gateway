@@ -31,7 +31,7 @@ use crate::{
         approval::{APPROVAL_POLICY_VERSION, permits_scopes},
         job_type_is_valid,
     },
-    evidence::EvidenceSink,
+    evidence::{EvidenceSink, emit_approval_requested},
     metric_names,
     store::{
         AdmissionError, AdmissionStore, ApprovalSpec, ApprovalStore, ApprovalStoreError, JobStore,
@@ -307,16 +307,12 @@ async fn create_job(
             .create_with_approval_status(new, spec)
             .await?;
         if let Some(approval) = approval {
-            emit_approval(
-                &state,
+            emit_approval_requested(
+                state.evidence.as_ref(),
+                &state.environment,
                 &creation.job,
                 &approval,
-                "requested",
-                "runtime.job.approval_requested",
-                creation.job.actor.clone(),
-                0,
             );
-            metrics::counter!(metric_names::APPROVALS_REQUESTED_TOTAL).increment(1);
         }
         creation
     } else {

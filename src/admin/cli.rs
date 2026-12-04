@@ -1,10 +1,14 @@
-use std::sync::Arc;
+use std::{
+    io::{self, Write},
+    sync::Arc,
+};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use time::{Duration, OffsetDateTime};
 
 use crate::{
-    admin::{Actor, AdminService, IssuedKey, KeySummary, PageRequest, RouteSpec},
+    admin::{Actor, AdminService, IssuedKey, KeySummary, Page, PageRequest, RouteSpec},
+    audit::DataAuditEntry,
     auth::{AccountStatus, KeyVerifier, store::ApiKeyStore},
     config::Config,
     db,
@@ -608,74 +612,86 @@ async fn run_audit_command(
                 .list_data_audit(page, since, tenant.as_deref())
                 .await?;
 
-            if entries.items.is_empty() {
-                println!("no data audit events");
-                return Ok(());
-            }
-
-            if format == AuditFormat::Evidence {
-                for entry in &entries.items {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&EvidenceView::from_entry(entry, environment))?
-                    );
-                }
-
-                if let Some(cursor) = &entries.next_cursor {
-                    eprintln!("more: --cursor {cursor}");
-                }
-
-                return Ok(());
-            }
-
-            for entry in &entries.items {
-                let event = &entry.event;
-
-                println!(
-                    "{:<32} {:<12} {:<20} {:<18} {:<8} {}",
-                    event.occurred_at.to_string(),
-                    event.tenant_id,
-                    event.subject.as_deref().unwrap_or("-"),
-                    event
-                        .tool_name
-                        .as_deref()
-                        .or(event.mcp_method.as_deref())
-                        .unwrap_or("-"),
-                    event.decision,
-                    event
-                        .status
-                        .map(|status| status.to_string())
-                        .unwrap_or_else(|| "-".to_owned())
-                );
-
-                // Claims and the caller's run id are the point of recording
-                // them; printing them only when present keeps the common line
-                // readable. Envelope metadata alone is not worth a line.
-                let has_detail = event
-                    .detail
-                    .as_object()
-                    .is_some_and(|detail| {
-                        detail.keys().any(|key| {
-                            !matches!(
-                                key.as_str(),
-                                "event_id"
-                                    | "trace_id"
-                                    | "span_id"
-                                    | "environment"
-                                    | "service_version"
-                            )
-                        })
-                    });
-
-                if has_detail {
-                    println!("  {}", event.detail);
-                }
-            }
-
-            if let Some(cursor) = &entries.next_cursor {
-                println!("\nmore: --cursor {cursor}");
-            }
+            write_data_audit_page(
+                &entries,
+                format,
+                environment,
+                io::stdout().lock(),
+                io::stderr().lock(),
+            )?;
         }
+    }
+
+    Ok(())
+}
+
+fn write_data_audit_page(
+    entries: &Page<DataAuditEntry>,
+    format: AuditFormat,
+    environment: &str,
+    mut output: impl Write,
+    mut diagnostics: impl Write,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if format == AuditFormat::Evidence {
+        for entry in &entries.items {
+            serde_json::to_writer(&mut output, &EvidenceView::from_entry(entry, environment))?;
+            writeln!(output)?;
+        }
+
+        if let Some(cursor) = &entries.next_cursor {
+            writeln!(diagnostics, "more: --cursor {cursor}")?;
+        }
+        return Ok(());
+    }
+
+    if entries.items.is_empty() {
+        writeln!(output, "no data audit events")?;
+        return Ok(());
+    }
+
+    for entry in &entries.items {
+        let event = &entry.event;
+
+        writeln!(
+            output,
+            "{:<32} {:<12} {:<20} {:<18} {:<8} {}",
+            event.occurred_at.to_string(),
+            event.tenant_id,
+            event.subject.as_deref().unwrap_or("-"),
+            event
+                .tool_name
+                .as_deref()
+                .or(event.mcp_method.as_deref())
+                .unwrap_or("-"),
+            event.decision,
+            event
+                .status
+                .map(|status| status.to_string())
+                .unwrap_or_else(|| "-".to_owned())
+        )?;
+
+        // Claims and the caller's run id are the point of recording
+        // them; printing them only when present keeps the common line
+        // readable. Envelope metadata alone is not worth a line.
+        let has_detail = event
+            .detail
+            .as_object()
+            .is_some_and(|detail| {
+                detail.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "event_id" | "trace_id" | "span_id" | "environment" | "service_version"
+                    )
+                })
+            });
+
+        if has_detail {
+            writeln!(output, "  {}", event.detail)?;
+        }
+    }
+
+    if let Some(cursor) = &entries.next_cursor {
+        writeln!(output, "\nmore: --cursor {cursor}")?;
     }
 
     Ok(())
@@ -1075,5 +1091,42 @@ fn join_or_none(values: &[String]) -> String {
         "-".to_owned()
     } else {
         values.join(",")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_data_audit_export_only_prints_a_message_in_table_mode() {
+        let page = Page {
+            items: Vec::new(),
+            next_cursor: None,
+        };
+        let mut output = Vec::new();
+        let mut diagnostics = Vec::new();
+
+        write_data_audit_page(
+            &page,
+            AuditFormat::Evidence,
+            "test",
+            &mut output,
+            &mut diagnostics,
+        )
+        .expect("write evidence page");
+        assert!(output.is_empty());
+        assert!(diagnostics.is_empty());
+
+        write_data_audit_page(
+            &page,
+            AuditFormat::Table,
+            "test",
+            &mut output,
+            &mut diagnostics,
+        )
+        .expect("write table page");
+        assert_eq!(output, b"no data audit events\n");
+        assert!(diagnostics.is_empty());
     }
 }
