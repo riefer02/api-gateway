@@ -236,6 +236,8 @@ def scenario(name, fn):
 
 def start_stack(mode: str) -> None:
     services = ["db", "runtime-db-init", "mock-idp", "chaos-upstream", "runtime"]
+    if mode == "queue":
+        compose("stop", "runtime-expiry")
     if mode in {"queue", "full"}:
         services.append("runtime-b")
     if mode in {"release", "full"}:
@@ -430,6 +432,7 @@ def queue_measurement() -> None:
 
     small = token("queue-probe", "runtime")
     busy = token("user-1", "runtime")
+    probe_tenant = os.environ["CHAOS_PROBE_TENANT"]
     submitted = []
 
     def time_to_start(job_name: str, budget: float) -> tuple[float, str]:
@@ -438,7 +441,7 @@ def queue_measurement() -> None:
         deadline = started + budget
         while time.monotonic() < deadline:
             job = get_job(small, job_id)
-            assert job["tenant_id"] == "queue-secondary", "queue probe used the busy tenant"
+            assert job["tenant_id"] == probe_tenant, "queue probe used the busy tenant"
             if job["state"] in {"running", "succeeded"}:
                 return time.monotonic() - started, job_id
             assert job["state"] == "queued", f"queue probe ended in {job['state']}"
@@ -734,6 +737,9 @@ def main() -> int:
     os.environ["DB_HOST_PORT"] = "15433"
     if mode == "queue":
         os.environ["CHAOS_TENANT_JOB_LIMIT"] = "1000"
+        fixture = uuid.uuid4().hex
+        os.environ["CHAOS_LOAD_TENANT"] = f"queue-load-{fixture}"
+        os.environ["CHAOS_PROBE_TENANT"] = f"queue-probe-{fixture}"
     try:
         start_stack(mode)
     except subprocess.CalledProcessError as error:

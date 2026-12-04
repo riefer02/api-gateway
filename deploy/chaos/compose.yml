@@ -53,8 +53,8 @@ services:
       MOCK_IDP_GATEWAY_AUDIENCE: http://gateway:8080/mcp
       MOCK_IDP_SCOPE: "runtime:jobs data:read"
       MOCK_IDP_ROLES: approver
-      MOCK_IDP_TENANT: acme
-      MOCK_IDP_QUEUE_PROBE_TENANT: queue-secondary
+      MOCK_IDP_TENANT: ${CHAOS_LOAD_TENANT:-acme}
+      MOCK_IDP_QUEUE_PROBE_TENANT: ${CHAOS_PROBE_TENANT:-queue-secondary}
       MOCK_IDP_CUSTOMER: customer-1
     ports:
       - "127.0.0.1:8099:8099"

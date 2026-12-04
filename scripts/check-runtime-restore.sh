@@ -83,6 +83,21 @@ if [[ "$(psql_db "$restored_db" -tA -c "SELECT string_agg(kind, ',' ORDER BY id)
     exit 1
 fi
 
+# An independently exported event can account for a commit newer than the
+# recovery point. Keep the archive comparison ahead of any restored writes.
+psql_db "$source_db" <<'SQL'
+INSERT INTO jobs (id, tenant_id, job_type, state, input)
+VALUES ('30000000-0000-4000-8000-000000000002', 'after-backup', 'read', 'queued', '{}');
+SQL
+archive_id=$(psql_db "$source_db" -tA -c "SELECT event_id FROM job_lifecycle_evidence WHERE tenant_id = 'after-backup'")
+ids="SELECT event_id FROM runtime_evidence"
+missing=$(LC_ALL=C comm -23 <(psql_db "$source_db" -tA -c "$ids" | LC_ALL=C sort) \
+                   <(psql_db "$restored_db" -tA -c "$ids" | LC_ALL=C sort))
+if [[ -z "$archive_id" || "$missing" != "$archive_id" ]]; then
+    echo 'restore drill: the independent archive did not identify the missing commit'
+    exit 1
+fi
+
 psql_db "$restored_db" -tA <<'SQL'
 SELECT writer_xid AS last_xid, id AS last_id
 FROM approval_feed ORDER BY writer_xid DESC, id DESC LIMIT 1 \gset
@@ -102,4 +117,4 @@ WHERE (writer_xid, id) > (:'last_xid'::xid8, :last_id)
 \endif
 SQL
 
-echo "restore drill ok: 130 replayable events, 16 preserved unresolved attempts, and a working resume cursor"
+echo "restore drill ok: 130 replayable events, 16 preserved unresolved attempts, a working resume cursor, and one identified post-backup commit"
