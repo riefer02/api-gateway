@@ -17,6 +17,9 @@ use uuid::Uuid;
 
 use super::Actor;
 
+/// Policy version written on runtime-generated action intents.
+pub const APPROVAL_POLICY_VERSION: &str = "runtime-v1";
+
 /// Bump when the canonical hash material changes. A stored hash is only
 /// comparable to another hash from the same version.
 pub const HASH_VERSION: u8 = 1;
@@ -28,6 +31,12 @@ const MAX_SUBJECT: usize = 512;
 const MAX_REASON: usize = 1024;
 const MAX_ARGUMENTS_BYTES: usize = 256 * 1024;
 const MAX_ACTIONS: usize = 256;
+
+pub(crate) fn permits_scopes(granted: &[String], required: &[String]) -> bool {
+    required
+        .iter()
+        .all(|scope| granted.contains(scope))
+}
 
 mod hash_serde {
     use serde::{Deserialize as _, Deserializer, Serializer};

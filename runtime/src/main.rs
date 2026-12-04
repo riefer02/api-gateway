@@ -8,7 +8,9 @@ use std::sync::Arc;
 use api_runtime::{
     api, auth,
     config::{self, Config},
-    connector, credentials, engine, evidence, observability, store, worker,
+    connector, credentials,
+    domain::approval::APPROVAL_POLICY_VERSION,
+    engine, evidence, observability, store, worker,
 };
 
 #[tokio::main]
@@ -163,7 +165,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_attempts: config.max_attempts,
         approval_ttl: config.approval_ttl,
         approval_types: config.approval_types.clone(),
-        policy_version: "runtime-v1".to_owned(),
+        policy_version: APPROVAL_POLICY_VERSION.to_owned(),
         action_scopes: config.action_scopes.clone(),
         required_scopes: config.required_scopes.clone(),
         provenance: config.provenance.clone(),

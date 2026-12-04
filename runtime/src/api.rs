@@ -28,6 +28,7 @@ use crate::{
     contract::{CreateJob, ErrorView, JobEvidence, JobView},
     domain::{
         Actor, ApprovalError, ApprovalMode, Decision, Idempotency, Job, NewJob, RiskClass,
+        approval::{APPROVAL_POLICY_VERSION, permits_scopes},
         job_type_is_valid,
     },
     evidence::EvidenceSink,
@@ -100,14 +101,7 @@ impl ApprovalPolicy {
     }
 
     pub fn scopes_ok(&self, claims: &Claims) -> bool {
-        self.required_scopes
-            .iter()
-            .all(|scope| {
-                claims
-                    .scopes
-                    .iter()
-                    .any(|granted| granted == scope)
-            })
+        permits_scopes(&claims.scopes, &self.required_scopes)
     }
 
     pub fn action_scopes_for(&self, job_type: &str) -> &[String] {
@@ -118,14 +112,7 @@ impl ApprovalPolicy {
     }
 
     pub fn action_scopes_ok(&self, job_type: &str, claims: &Claims) -> bool {
-        self.action_scopes_for(job_type)
-            .iter()
-            .all(|scope| {
-                claims
-                    .scopes
-                    .iter()
-                    .any(|granted| granted == scope)
-            })
+        permits_scopes(&claims.scopes, self.action_scopes_for(job_type))
     }
 
     pub fn is_approver(&self, claims: &Claims) -> bool {
@@ -311,7 +298,7 @@ async fn create_job(
                 sub: claims.subject.clone(),
                 iss: Some(claims.issuer.clone()),
             },
-            policy_version: "runtime-v1".to_owned(),
+            policy_version: APPROVAL_POLICY_VERSION.to_owned(),
             step_id: "job".to_owned(),
             expires_at: time::OffsetDateTime::now_utc()
                 + time::Duration::seconds(crate::config::duration_seconds(state.policy.ttl)),

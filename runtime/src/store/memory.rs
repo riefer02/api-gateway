@@ -16,7 +16,40 @@ struct StoredJob {
     job: Job,
     claimed_by: Option<String>,
     lease_expires_at: Option<OffsetDateTime>,
+    retry_at: Option<OffsetDateTime>,
     idempotency: Option<Idempotency>,
+}
+
+impl StoredJob {
+    fn release_claim(&mut self) {
+        self.claimed_by = None;
+        self.lease_expires_at = None;
+    }
+
+    fn is_runnable(&self, now: OffsetDateTime, running: &HashMap<&str, u32>) -> bool {
+        self.job.state == JobState::Queued
+            && self
+                .retry_at
+                .is_none_or(|retry_at| retry_at <= now)
+            && running
+                .get(self.job.tenant_id.as_str())
+                .copied()
+                .unwrap_or(0)
+                < crate::config::DEFAULT_TENANT_RUNNING_LIMIT
+    }
+}
+
+fn running_jobs_by_tenant(jobs: &HashMap<Uuid, StoredJob>) -> HashMap<&str, u32> {
+    let mut running = HashMap::new();
+    for stored in jobs
+        .values()
+        .filter(|stored| stored.job.state == JobState::Running)
+    {
+        *running
+            .entry(stored.job.tenant_id.as_str())
+            .or_default() += 1;
+    }
+    running
 }
 
 #[derive(Clone)]
@@ -128,6 +161,7 @@ impl JobStore for InMemoryJobStore {
                 job: job.clone(),
                 claimed_by: None,
                 lease_expires_at: None,
+                retry_at: None,
                 idempotency: new.idempotency,
             },
         );
@@ -166,8 +200,8 @@ impl JobStore for InMemoryJobStore {
                 progress: None,
             },
         )?;
-        stored.claimed_by = None;
-        stored.lease_expires_at = None;
+        stored.release_claim();
+        stored.retry_at = None;
 
         Ok(Cancellation {
             job: stored.job.clone(),
@@ -180,31 +214,12 @@ impl JobStore for InMemoryJobStore {
         worker_id: &str,
         lease: Duration,
     ) -> Result<Option<Job>, StoreError> {
-        let lease_expires_at = OffsetDateTime::now_utc()
-            + time::Duration::milliseconds(i64::try_from(lease.as_millis()).unwrap_or(i64::MAX));
         let mut jobs = self.jobs.lock().await;
-        let mut running = HashMap::new();
-        for stored in jobs
-            .values()
-            .filter(|stored| stored.job.state == JobState::Running)
-        {
-            *running
-                .entry(stored.job.tenant_id.as_str())
-                .or_insert(0) += 1;
-        }
+        let now = OffsetDateTime::now_utc();
+        let running = running_jobs_by_tenant(&jobs);
         let next = jobs
             .values()
-            .filter(|stored| {
-                stored.job.state == JobState::Queued
-                    && running
-                        .get(stored.job.tenant_id.as_str())
-                        .copied()
-                        .unwrap_or(0)
-                        < crate::config::DEFAULT_TENANT_RUNNING_LIMIT
-                    && stored
-                        .lease_expires_at
-                        .is_none_or(|retry_at| retry_at <= OffsetDateTime::now_utc())
-            })
+            .filter(|stored| stored.is_runnable(now, &running))
             .min_by_key(|stored| (stored.job.created_at, stored.job.id))
             .map(|stored| stored.job.id);
 
@@ -227,7 +242,12 @@ impl JobStore for InMemoryJobStore {
         stored.job.attempts = stored.job.attempts.saturating_add(1);
         stored.job.lease_id = stored.job.lease_id.saturating_add(1);
         stored.claimed_by = Some(worker_id.to_owned());
-        stored.lease_expires_at = Some(lease_expires_at);
+        stored.lease_expires_at = Some(
+            now + time::Duration::milliseconds(
+                i64::try_from(lease.as_millis()).unwrap_or(i64::MAX),
+            ),
+        );
+        stored.retry_at = None;
 
         Ok(Some(stored.job.clone()))
     }
@@ -257,8 +277,7 @@ impl JobStore for InMemoryJobStore {
                     progress: None,
                 },
             )?;
-            stored.claimed_by = None;
-            stored.lease_expires_at = None;
+            stored.release_claim();
             requeued += 1;
         }
 
@@ -327,8 +346,8 @@ impl JobStore for InMemoryJobStore {
         stored.job.state = JobState::Queued;
         stored.job.error = Some(error);
         stored.job.updated_at = OffsetDateTime::now_utc();
-        stored.claimed_by = None;
-        stored.lease_expires_at = Some(OffsetDateTime::now_utc() + delay);
+        stored.release_claim();
+        stored.retry_at = Some(stored.job.updated_at + delay);
         Ok(stored.job.clone())
     }
 
@@ -395,15 +414,7 @@ impl JobStore for InMemoryJobStore {
     async fn queue_ages(&self) -> Result<QueueAges, StoreError> {
         let jobs = self.jobs.lock().await;
         let now = OffsetDateTime::now_utc();
-        let mut running = HashMap::new();
-        for stored in jobs
-            .values()
-            .filter(|stored| stored.job.state == JobState::Running)
-        {
-            *running
-                .entry(stored.job.tenant_id.as_str())
-                .or_insert(0) += 1;
-        }
+        let running = running_jobs_by_tenant(&jobs);
         let mut ages = QueueAges {
             queued_seconds: 0.0,
             runnable_seconds: 0.0,
@@ -415,17 +426,11 @@ impl JobStore for InMemoryJobStore {
             ages.queued_seconds = ages
                 .queued_seconds
                 .max((now - stored.job.created_at).as_seconds_f64());
-            let ready_at = stored
-                .lease_expires_at
-                .unwrap_or(stored.job.created_at)
-                .max(stored.job.created_at);
-            if ready_at <= now
-                && running
-                    .get(stored.job.tenant_id.as_str())
-                    .copied()
-                    .unwrap_or(0)
-                    < crate::config::DEFAULT_TENANT_RUNNING_LIMIT
-            {
+            if stored.is_runnable(now, &running) {
+                let ready_at = stored
+                    .retry_at
+                    .unwrap_or(stored.job.created_at)
+                    .max(stored.job.created_at);
                 ages.runnable_seconds = ages
                     .runnable_seconds
                     .max((now - ready_at).as_seconds_f64());
@@ -463,8 +468,8 @@ impl InMemoryJobStore {
         apply(&mut stored.job, next)?;
 
         if stored.job.state.is_terminal() || stored.job.state == JobState::Queued {
-            stored.claimed_by = None;
-            stored.lease_expires_at = None;
+            stored.release_claim();
+            stored.retry_at = None;
         }
 
         Ok(stored.job.clone())
@@ -578,6 +583,58 @@ mod tests {
                 .await,
             Err(StoreError::LeaseLost)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_delayed_retry_releases_the_lease_and_is_not_runnable() {
+        let store = InMemoryJobStore::new();
+        let job = store
+            .create(new_job("tenant-1"))
+            .await
+            .expect("create");
+        let claimed = claim(&store).await;
+        store
+            .retry_claimed(
+                &job.tenant_id,
+                job.id,
+                Duration::from_secs(60),
+                crate::domain::JobError {
+                    code: "transient".to_owned(),
+                    message: "retry later".to_owned(),
+                },
+                &Claim {
+                    worker_id: "worker-1".to_owned(),
+                    lease_id: claimed.lease_id,
+                },
+            )
+            .await
+            .expect("schedule retry");
+
+        assert!(
+            store.jobs.lock().await[&job.id]
+                .lease_expires_at
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .requeue_expired()
+                .await
+                .expect("sweep"),
+            0
+        );
+        assert!(
+            store
+                .claim_next("worker-2", Duration::from_secs(30))
+                .await
+                .expect("claim")
+                .is_none()
+        );
+        let ages = store
+            .queue_ages()
+            .await
+            .expect("queue ages");
+        assert!(ages.queued_seconds > 0.0);
+        assert_eq!(ages.runnable_seconds, 0.0);
     }
 
     #[tokio::test]

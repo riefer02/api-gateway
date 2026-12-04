@@ -15,7 +15,7 @@ use crate::{
     contract::JobEvidence,
     domain::{
         ActionId, ActionIntent, Actor, ApprovalEventKind, Decision, Job, JobError, JobState,
-        Transition,
+        Transition, approval::permits_scopes,
     },
     engine::{ConnectorError, ConnectorOutcome, Engine, PlannedAction},
     evidence::EvidenceSink,
@@ -352,11 +352,12 @@ pub async fn process_one(
             &claim,
             config,
             &mut renewal,
-            std::panic::AssertUnwindSafe(tokio::time::timeout(
+            execute_connector(
+                engine,
+                &job,
+                active.as_ref().map(|used| &used.action),
                 remaining,
-                engine.execute(&job, active.as_ref().map(|used| &used.action)),
-            ))
-            .catch_unwind()
+            )
             .instrument(crate::observability::job_span(&job)),
         )
         .await
@@ -369,10 +370,9 @@ pub async fn process_one(
         if let Some(used) = &active
             && !engine.approved_replay_safe()
             && !matches!(
-                execution,
-                Ok(Ok(
-                    Ok(ConnectorOutcome::Completed(_)) | Err(ConnectorError::Failed(_))
-                ))
+                &execution,
+                ConnectorExecution::Outcome(ConnectorOutcome::Completed(_))
+                    | ConnectorExecution::Error(ConnectorError::Failed(_))
             )
         {
             record_outcome(
@@ -390,7 +390,7 @@ pub async fn process_one(
         }
 
         match execution {
-            Ok(Ok(Ok(ConnectorOutcome::Completed(outcome)))) => {
+            ConnectorExecution::Outcome(ConnectorOutcome::Completed(outcome)) => {
                 if let Some(used) = active.take() {
                     record_outcome(
                         approvals,
@@ -420,10 +420,10 @@ pub async fn process_one(
                 .await?;
                 break;
             }
-            Ok(Ok(Ok(ConnectorOutcome::Progress {
+            ConnectorExecution::Outcome(ConnectorOutcome::Progress {
                 progress,
                 checkpoint,
-            }))) => {
+            }) => {
                 if !allow_progress {
                     finish(
                         store,
@@ -454,7 +454,7 @@ pub async fn process_one(
                     Err(error) => return Err(error),
                 }
             }
-            Ok(Ok(Ok(ConnectorOutcome::NeedsApproval(plan)))) => {
+            ConnectorExecution::Outcome(ConnectorOutcome::NeedsApproval(plan)) => {
                 if gated {
                     finish(
                         store,
@@ -501,7 +501,7 @@ pub async fn process_one(
                     }
                 }
             }
-            Ok(Ok(Err(ConnectorError::Transient(error)))) => {
+            ConnectorExecution::Error(ConnectorError::Transient(error)) => {
                 let message = error.to_string();
                 retry_claimed(
                     store,
@@ -515,7 +515,7 @@ pub async fn process_one(
                 .await?;
                 break;
             }
-            Ok(Ok(Err(ConnectorError::Failed(error)))) => {
+            ConnectorExecution::Error(ConnectorError::Failed(error)) => {
                 if let Some(used) = active.take() {
                     record_outcome(
                         approvals,
@@ -539,7 +539,7 @@ pub async fn process_one(
                 .await?;
                 break;
             }
-            Ok(Err(_)) => {
+            ConnectorExecution::TimedOut => {
                 finish(
                     store,
                     evidence,
@@ -554,7 +554,7 @@ pub async fn process_one(
                 .await?;
                 break;
             }
-            Err(_) => {
+            ConnectorExecution::Panicked => {
                 finish(
                     store,
                     evidence,
@@ -571,6 +571,29 @@ pub async fn process_one(
 
     metrics::histogram!(metric_names::JOB_DURATION_SECONDS).record(started.elapsed().as_secs_f64());
     Ok(true)
+}
+
+enum ConnectorExecution {
+    Outcome(ConnectorOutcome),
+    Error(ConnectorError),
+    TimedOut,
+    Panicked,
+}
+
+fn execute_connector(
+    engine: &Engine,
+    job: &Job,
+    action: Option<&ActionIntent>,
+    remaining: Duration,
+) -> impl std::future::Future<Output = ConnectorExecution> {
+    std::panic::AssertUnwindSafe(tokio::time::timeout(remaining, engine.execute(job, action)))
+        .catch_unwind()
+        .map(|execution| match execution {
+            Ok(Ok(Ok(outcome))) => ConnectorExecution::Outcome(outcome),
+            Ok(Ok(Err(error))) => ConnectorExecution::Error(error),
+            Ok(Err(_)) => ConnectorExecution::TimedOut,
+            Err(_) => ConnectorExecution::Panicked,
+        })
 }
 
 enum ApprovedWork {
@@ -751,12 +774,6 @@ async fn handle_approval_error(
         }
     }
     Ok(())
-}
-
-fn permits_scopes(ceiling: &[String], required: &[String]) -> bool {
-    required
-        .iter()
-        .all(|scope| ceiling.contains(scope))
 }
 
 async fn park_for_approval(
