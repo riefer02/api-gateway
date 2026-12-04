@@ -18,7 +18,7 @@ futures-util = "0.3.34"
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 reqwest = { version = "0.13.5", features = ["json"] }
 metrics = "0.24.6"
-metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 opentelemetry = "0.33.1"
 opentelemetry-otlp = { version = "0.33.1", features = ["trace", "grpc-tonic"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["trace"] }
