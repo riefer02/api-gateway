@@ -5,6 +5,19 @@ from score_runtime_quality import observations
 
 
 class ReconciliationTest(unittest.TestCase):
+    def test_response_job_id_joins_without_a_parent_claim_and_replays_are_expected(self):
+        start = timestamp("2026-01-03T00:00:00Z")
+        end = timestamp("2026-01-04T00:00:00Z")
+        row = {"tenant_id": "test", "timestamp": start.isoformat()}
+        original = {**row, "runtime_job_id": "job", "request_id": "first", "created": True}
+        replay = {**original, "request_id": "second", "created": False}
+        job = {**row, "request_id": None, "job_id": "job", "state": "succeeded"}
+        report = reconcile([original, replay], [job], start, end, start, start, {})
+        self.assertEqual(report["matched_job_states"], {"succeeded": 1})
+        self.assertEqual(report["counts"], {"unexplained": 0, "idempotent_replay": 1})
+        missing = reconcile([replay], [job], start, end, start, start, {})
+        self.assertEqual(missing["counts"], {"unexplained": 1, "idempotent_replay": 1})
+
     def test_connection_keeps_tls_and_decodes_credentials(self):
         result = postgres_environment("postgresql://report:p%2Bass@db.example:5433/audit?sslmode=verify-full")
         self.assertEqual(result, {

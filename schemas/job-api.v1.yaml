@@ -54,6 +54,15 @@ paths:
               schema:
                 type: string
                 format: uri-reference
+            X-Runtime-Job-Id:
+              description: Durable job identifier returned for both creation and replay.
+              schema:
+                type: string
+                format: uuid
+            X-Runtime-Job-Created:
+              description: Whether this request created the job.
+              schema:
+                type: boolean
           content:
             application/json:
               schema:

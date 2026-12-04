@@ -36,6 +36,9 @@ pub(crate) async fn dispatch(State(state): State<AppState>, request: Request) ->
     };
 
     let status = response.status().as_u16();
+    if method == axum::http::Method::POST && status == 202 {
+        audit.runtime_admission(response.headers());
+    }
     let bodyless = method == axum::http::Method::HEAD
         || status == 204
         || status == 304

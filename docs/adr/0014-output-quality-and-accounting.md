@@ -71,11 +71,11 @@ agreement. Conversion, settlement, and margin calculations remain external.
 
 ## 6. Service reconciliation
 
-Read the two databases separately and match within tenant by the persisted
-parent request ID. The admission feed requires a route dedicated to job
-creation, a retained successful `202` audit row, and an issuer or integration
-that supplies the matching parent claim. The existing reference deployment
-does not populate that claim automatically. Shared identifiers can be ambiguous,
+Read the two databases separately and match within tenant. The admission feed
+requires a route dedicated to job creation and a retained successful `202`
+audit row. Current deployments join on the job ID returned by the runtime and
+classify a replay separately. Older rows can use a matching issuer-supplied
+parent claim. Shared identifiers can be ambiguous,
 and two independent snapshots plus asynchronous audit delivery can briefly
 produce apparent gaps. Use closed reporting windows and review the report
 before enabling alarms. The report reads one day on either side of the

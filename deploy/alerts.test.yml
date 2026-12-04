@@ -4,6 +4,23 @@ evaluation_interval: 1m
 tests:
   - interval: 1m
     input_series:
+      - series: 'up{job="api-runtime",instance="runtime-a"}'
+        values: '1 1 1 1'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: GatewayTargetsMissing
+        exp_alerts:
+          - exp_labels:
+              job: api-gateway
+              severity: critical
+            exp_annotations:
+              summary: "No gateway scrape targets discovered"
+              description: "Check service discovery and routing from an independent edge probe."
+      - eval_time: 3m
+        alertname: RuntimeTargetsMissing
+        exp_alerts: []
+  - interval: 1m
+    input_series:
       - series: 'runtime_oldest_queued_seconds{instance="runtime-a"}'
         values: '0 0 40+0x7 0'
       - series: 'runtime_oldest_queued_seconds{instance="runtime-b"}'

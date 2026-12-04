@@ -17,10 +17,11 @@ just alerts-check
 `just release-smoke` builds and boots the gateway and runtime images. It admits
 an approval-gated single-page read through the gateway, confirms the downstream
 request waits for a decision, and checks the persisted action result through the
-approval feed. It also matches a gateway audit row to the persisted runtime
-job using a correlation ID carried in the fixture's signed token. The Stack
-integration workflow runs this after merges to main, nightly, and on manual
-dispatch. Nightly and extended manual runs also cover recovery, mixed-tenant
+approval feed. It also matches a gateway audit row to a persisted runtime
+job by its response job ID and checks that a retry is classified as a replay.
+The main-branch publish job runs this before publishing its images. Stack
+integration repeats it nightly and on manual dispatch. Nightly and extended
+manual runs also cover recovery, mixed-tenant
 queueing, the old-to-new runtime rollout, logical restore, and the
 [read-only staging proof](../deploy/staging/README.md).
 
@@ -30,13 +31,13 @@ architecture, dependency, schema, manifest, and alert checks. Fresh database
 tests apply the forward migrations. Migration round-trips and held-out
 evaluation run nightly and on manual CI dispatch.
 
-`just queue-smoke` uses a disposable test tenant for the small workload. It
-reports p50 and p95 from eight client-observed samples with an idle first
-tenant and with that tenant at the stack's 16-job cap. Both samples use the
-same connector delay. The measurements include request admission and polling.
-Use them to detect contention and set a deployment SLO using representative
-load. The queue-age alert warns when the oldest queued job exceeds 30 seconds
-for five minutes. `just alerts-check` exercises its firing and clearing.
+`just queue-smoke` measures a quiet baseline and submits 1,024 requests to a
+single tenant with a 1,000-job cap and a slow connector. Both replicas are
+up. The test requires admission backpressure and two other-tenant jobs to
+start within five seconds. The timing includes request admission and polling.
+This is a fixture budget. Set a deployment SLO from representative load.
+The queue-age alert warns when the oldest queued job exceeds 30 seconds for
+five minutes. `just alerts-check` exercises its firing and clearing.
 
 ## Covered by the smoke suite
 

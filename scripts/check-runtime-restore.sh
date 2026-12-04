@@ -53,10 +53,16 @@ SQL
     psql_db "$source_db" -1 < "$migration"
 done
 
+psql_db "$source_db" <<'SQL'
+INSERT INTO jobs (id, tenant_id, job_type, state, input)
+VALUES ('30000000-0000-4000-8000-000000000001', 'restore-job', 'read', 'queued', '{}');
+UPDATE jobs SET state = 'cancelled' WHERE tenant_id = 'restore-job';
+SQL
+
 docker exec "$source_db" pg_dump -U postgres -d runtime --no-owner --no-privileges |
     psql_db "$restored_db" -1
 
-visible="SELECT count(*) FROM approval_feed WHERE writer_xid < pg_snapshot_xmin(pg_current_snapshot())"
+visible="SELECT count(*) FROM runtime_evidence WHERE writer_xid < pg_snapshot_xmin(pg_current_snapshot())"
 if [[ "$(psql_db "$restored_db" -tA -c "$visible")" != 0 ]]; then
     echo "restore drill: source transaction IDs were unexpectedly visible on the destination" >&2
     exit 1
@@ -64,11 +70,16 @@ fi
 psql_db "$restored_db" < scripts/rebase-runtime-approval-feed.sql
 
 history="SELECT id, event_id, approval_id, job_id, kind, occurred_at, detail
-         FROM approval_feed WHERE writer_xid < pg_snapshot_xmin(pg_current_snapshot()) ORDER BY id"
-if [[ "$(psql_db "$restored_db" -tA -c "$visible")" != 128 ]] ||
+         FROM runtime_evidence WHERE writer_xid < pg_snapshot_xmin(pg_current_snapshot()) ORDER BY id"
+if [[ "$(psql_db "$restored_db" -tA -c "$visible")" != 130 ]] ||
    [[ "$(psql_db "$restored_db" -tA -c "$history")" != "$(psql_db "$source_db" -tA -c "$history")" ]] ||
    [[ "$(psql_db "$restored_db" -tA -c "SELECT count(*) FROM unresolved_approval_consumptions")" != 16 ]]; then
     echo "restore drill: restored approval history or unresolved attempts differ" >&2
+    exit 1
+fi
+
+if [[ "$(psql_db "$restored_db" -tA -c "SELECT string_agg(kind, ',' ORDER BY id) FROM job_lifecycle_evidence WHERE tenant_id = 'restore-job'")" != job_admitted,job_cancelled ]]; then
+    echo 'restore drill: committed job lifecycle could not be replayed'
     exit 1
 fi
 
@@ -91,4 +102,4 @@ WHERE (writer_xid, id) > (:'last_xid'::xid8, :last_id)
 \endif
 SQL
 
-echo "restore drill ok: 128 replayable events, 16 preserved unresolved attempts, and a working resume cursor"
+echo "restore drill ok: 130 replayable events, 16 preserved unresolved attempts, and a working resume cursor"

@@ -449,7 +449,7 @@ jobs or approvals, and vice versa.
   `run_state`, and `run_tools` must be in the same snapshot. A ledger restored without its
   `run_state` cannot verify the chain.
 - Runtime: restore jobs, approvals, events, consumptions, checkpoints, and the
-  approval feed from the same snapshot. With physical recovery, start archiving
+  runtime evidence journal from the same snapshot. With physical recovery, start archiving
   from an empty cursor if the archive was ahead of the recovery point. Deduplicate
   by `event_id`.
 - After a restore, run `api-gateway admin ledger verify --tenant <id>` for every tenant
@@ -472,6 +472,26 @@ Before starting a runtime that can write to a target, use target-side history
 to account for actions that may have executed after the recovery point. Once
 the runtime is up, verify archive pagination and check the reconciliation queue.
 Run `just test-runtime-restore` to rehearse this on fresh clusters.
+
+For a deployment recovery drill, record a probe job's ID, submission time,
+terminal state, journal event IDs, and target receipt in an independent archive.
+After a fault or point-in-time restore, stop writes, compare both restored
+databases and the target with that archive, and classify missing events by
+recovery point. Measure time until the configured-target canary passes and
+the newest transaction recovered on each database. Compare those results with
+the deployment's chosen recovery targets before enabling write connectors.
+
+To replay retained job lifecycle events without using stdout, grant a private
+export role `SELECT` on `job_lifecycle_evidence` and run:
+
+```bash
+python3 scripts/export_job_evidence.py --tenant <tenant> --after <cursor>
+```
+
+Start at `0:0`. Append by `event_id` and advance the saved cursor only after the
+archive confirms the page. Comparisons should allow for a running transaction
+and gateway audit delivery. Retention removes journal rows with the job, so
+schedule export and check cursor progress before those rows expire.
 
 ## Rotate an admin token
 
@@ -547,6 +567,10 @@ finish. If a revision changes while jobs are queued, the worker reports
 Use `admin accounting spend-limit` to schedule a principal cap for tomorrow
 UTC. Use `admin accounting price` for a dated agreement and
 `admin accounting invoice` with one unit kind and a closed UTC period.
+Use `--close` to save the priced units and total while the underlying facts
+are retained. Later reads with the same period and invoice day return the
+saved invoice. If the retention window has passed and no snapshot exists,
+recover the facts from an archive before issuing an invoice.
 For an erroneous ledger sequence, submit a correction to
 `POST /v1/ledger/corrections` with a named operator token granted
 `ledger:correct`. Use the existing ledger read endpoint to obtain the
@@ -627,16 +651,17 @@ run, leave `RUNTIME_OPS_BIND` unset.
   latency before raising the cap.
 - **Leases.** The default lease is 60 s and the worker renews it every 20 s while a
   connector runs; the sweep runs every 30 s. A crashed worker is recovered after the
-  lease expires, so recovery is bounded by lease + sweep. `RUNTIME_JOB_LEASE_MS` and
+  lease expires. Under a healthy database and available workers, the sweep can
+  release the claim within lease + sweep. `RUNTIME_JOB_LEASE_MS` and
   `RUNTIME_LEASE_SWEEP_MS` tune that SLO.
 - **Shutdown.** `SIGTERM` stops the listener, signals workers immediately, and shares one
   `RUNTIME_SHUTDOWN_DRAIN_MS` budget across HTTP drain and in-flight jobs. A job that
   outlives it recovers by lease; its next claim increments `attempts`. A deploy can
   therefore consume one attempt, and `runtime_jobs_failed_total{code="max_attempts"}`
   means a job survived too many deploys without completing.
-- **Evidence.** One raw JSON envelope per stdout line, independent of `RUST_LOG`. A log
-  pipeline that drops stdout loses evidence; watch `runtime_evidence_emitted_total` against
-  expected job volume.
+- **Evidence.** One raw JSON envelope per stdout line, independent of `RUST_LOG`.
+  Export committed job and approval evidence from Postgres for recovery. Use
+  `runtime_evidence_emitted_total` to monitor the separate live stdout stream.
 - **Retention.** `RUNTIME_JOB_RETENTION_DAYS` deletes terminal jobs and their idempotency
   keys. A replay after retention starts a new job by design.
 - **Cancellation.** The job owner with the original customer grant or a tenant
@@ -647,19 +672,20 @@ run, leave `RUNTIME_OPS_BIND` unset.
   expiry sweep, append-only outcomes, dashboard, worker consumption, per-item decisions,
   approval retention, and the connector checkpoint are in place. A real write connector
   still needs the deployment scope policy and audit review (ADR 0012).
-- **Migration.** Runtime migrations apply on boot from `runtime/migrations`; the runtime
-  never reads the gateway database.
+- **Migration.** The runtime uses its own database. Production startup verifies
+  the schema history. Run `api-runtime migrate` with the candidate runtime image
+  and a separate migration credential first.
 
 ## Deploy checklist
 
 1. `just check-all` is green (gateway, runtime, and schemas).
-2. Migrations run on `serve` boot, or explicitly with `api-gateway admin migrate`;
-   a failed migration aborts startup. Other admin commands do not migrate.
+2. Use the [release procedure](#publish-and-promote-a-release). Apply migrations
+   separately, then verify schema history with the serving roles.
 3. `AUTH_PEPPER`, `ADMIN_TOKENS`, and `METRICS_TOKEN` come from the secret store, never
    from the image. Production rejects a short admin token and a missing metrics token.
 4. `UPSTREAM_ALLOW_HOSTS` is non-empty in production. `UPSTREAM_REQUIRE_HTTPS` stays true
-   unless the upstream is internal and the network is the boundary. `DATABASE_URL` uses
-   `sslmode=require` or `verify-full`, not `prefer` or `disable`.
+   unless the upstream is internal and the network is the boundary. Both production
+   database URLs use `sslmode=verify-full` and a trusted CA.
 5. `ADMIN_BIND` is loopback or private. A wildcard/public bind requires
    `ADMIN_ALLOW_PUBLIC_BIND=true` and a NetworkPolicy or mesh in front of it.
 6. `/ready` is in the load balancer; `/health` is the liveness probe.
@@ -694,3 +720,37 @@ run, leave `RUNTIME_OPS_BIND` unset.
     `RUNTIME_CONNECTOR_TENANT` and `RUNTIME_CONNECTOR_CUSTOMER`. If a static read
     credential is explicitly enabled, bind its origin and permissions to that
     partition. Use delegated credentials for writes.
+
+## Publish and promote a release
+
+Merging to `main` runs CI and publishes a commit-tagged pair after both Rust
+gates and image smoke tests pass. The publish job scans the same images and
+creates signed provenance and SBOM attestations. Its step summary records the
+gateway and runtime digest references. Use those references as the release
+manifest. A GitHub Release can link a version tag to the same tested commit.
+
+Configure a `main` ruleset in GitHub to require a pull request and the fast CI
+checks. Keep extended stack and source scanning workflows on their nightly
+schedule. Set each package's intended registry visibility when it first exists.
+
+1. Record the running digest pair, database recovery points, and configuration
+   versions. Verify the candidate digest attestations against the repository.
+2. Restore a recent snapshot in the target's rehearsal environment. Measure
+   lock waits while applying migrations from the candidate images. Verify
+   old and new API behavior across the transition. Record whether the prior
+   binary starts against the resulting schema and measure recovery if it cannot.
+3. Pause producers and drain incompatible work when changing admitted scopes,
+   provenance, connector permissions, or claim policy. Keep the previous
+   serving workloads running only if the rehearsal proved compatibility.
+4. Run `api-gateway admin migrate` and `api-runtime migrate` as one-off jobs
+   with schema-owner database credentials. Serving credentials need read access
+   to `_sqlx_migrations` and the appropriate table privileges. Check the
+   post-migration schema from the new images with those serving credentials.
+5. In the deployment pipeline, run the configured-target canary against the
+   candidate route before promoting traffic. Check edge client attribution,
+   private operations endpoints, and queue age. Record the digest pair and
+   canary output in the deployment log.
+6. If the canary fails, halt promotion. Use the recorded rollback when the
+   previous schema and image pair are compatible. Otherwise pause writes,
+   recover forward or restore to the rehearsed recovery point, and reconcile
+   against the archive and target receipts before reopening submissions.

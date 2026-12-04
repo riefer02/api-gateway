@@ -17,6 +17,7 @@ pub(crate) const OAUTH_JWKS_AGE_SECONDS: &str = "gateway_oauth_jwks_age_seconds"
 pub(crate) const OAUTH_JWKS_READY: &str = "gateway_oauth_jwks_ready";
 
 pub(crate) const UPSTREAM_REQUESTS_TOTAL: &str = "gateway_upstream_requests_total";
+pub(crate) const RESPONSE_STREAMS_TOTAL: &str = "gateway_response_streams_total";
 pub(crate) const UPSTREAM_AUTH_FAILURES_TOTAL: &str = "gateway_upstream_auth_failures_total";
 pub(crate) const UPSTREAM_RETRIES_TOTAL: &str = "gateway_upstream_retries_total";
 pub(crate) const UPSTREAM_SATURATED_TOTAL: &str = "gateway_upstream_saturated_total";
@@ -63,6 +64,7 @@ pub(crate) const ALL: &[&str] = &[
     OAUTH_JWKS_READY,
     OAUTH_JWKS_AGE_SECONDS,
     UPSTREAM_REQUESTS_TOTAL,
+    RESPONSE_STREAMS_TOTAL,
     UPSTREAM_AUTH_FAILURES_TOTAL,
     UPSTREAM_RETRIES_TOTAL,
     UPSTREAM_SATURATED_TOTAL,

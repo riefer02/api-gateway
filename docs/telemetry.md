@@ -174,9 +174,10 @@ child of the admission trace; `runtime.job` spans are exported over OTLP when
 configured, while evidence remains a raw JSON line on stdout. `event_id` is a UUID per emission, so
 a retry does not reuse an id. `detail` carries identifiers only.
 
-An `Idempotency-Key` replay returns the original job and emits another
-`accepted` event for the replay request, with a new `event_id`; consumers join
-on `job_id`. A `DELETE` on a job that is already terminal does not emit a
+An `Idempotency-Key` replay returns the original job and identifies the replay
+in response metadata. It emits no new admission event. The gateway records
+the job ID returned by the runtime on a job submission, which the report can
+join without an issuer-specific claim. A `DELETE` on a job that is already terminal does not emit a
 `cancelled` event or increment the cancellation counter.
 
 ### Retention
@@ -230,7 +231,8 @@ archive.
 - Runtime evidence is one raw JSON envelope per stdout line, not a tracing
   field and not OTLP, so `RUST_LOG` cannot silence it. Job spans are OTLP when
   `OTEL_EXPORTER_OTLP_ENDPOINT` is set; the example collector still needs a
-  filelog receiver for evidence.
+  filelog receiver for live evidence. Committed job state transitions and
+  approvals can be exported from Postgres independently of that collector.
 - `runtime.job.progress` is emitted when the connector checkpoints.
 - The job state `expired` is reserved; approval expiry emits
   `runtime.job.approval_expired`.

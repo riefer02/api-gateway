@@ -52,7 +52,13 @@ const HOP_BY_HOP: &[&str] = &[
 ];
 
 /// Gateway credentials and framing headers: never forwarded upstream.
-const GATEWAY_OWNED_REQUEST: &[&str] = &["host", "authorization", "cookie"];
+const GATEWAY_OWNED_REQUEST: &[&str] = &[
+    "host",
+    "authorization",
+    "cookie",
+    "x-runtime-job-id",
+    "x-runtime-job-created",
+];
 
 /// Trace context belongs to the gateway. A caller-supplied one would let it
 /// claim parentage for spans it did not create, and it must never outlive the

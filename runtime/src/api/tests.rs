@@ -1023,6 +1023,8 @@ async fn a_replayed_idempotency_key_returns_the_same_job() {
         .await
         .expect("first");
     assert_eq!(first.status(), StatusCode::ACCEPTED);
+    assert_eq!(first.headers()["x-runtime-job-created"], "true");
+    let first_id = first.headers()["x-runtime-job-id"].clone();
     let first_body = to_bytes(first.into_body(), 16_384)
         .await
         .expect("body");
@@ -1033,6 +1035,8 @@ async fn a_replayed_idempotency_key_returns_the_same_job() {
         .await
         .expect("replay");
     assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(replay.headers()["x-runtime-job-created"], "false");
+    assert_eq!(replay.headers()["x-runtime-job-id"], first_id);
     let replay_body = to_bytes(replay.into_body(), 16_384)
         .await
         .expect("body");

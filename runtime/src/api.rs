@@ -353,10 +353,21 @@ async fn create_job(
     }
 
     let location = format!("/jobs/{}", job.id);
+    let created = if creation.created { "true" } else { "false" };
 
     Ok((
         StatusCode::ACCEPTED,
-        [(axum::http::header::LOCATION, location)],
+        [
+            (axum::http::header::LOCATION, location),
+            (
+                axum::http::HeaderName::from_static("x-runtime-job-id"),
+                job.id.to_string(),
+            ),
+            (
+                axum::http::HeaderName::from_static("x-runtime-job-created"),
+                created.to_owned(),
+            ),
+        ],
         Json(JobView::from(job)),
     )
         .into_response())

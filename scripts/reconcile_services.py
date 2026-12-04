@@ -12,7 +12,8 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 ADMISSIONS_SQL = """
     SELECT jsonb_build_object('admission_id', id, 'tenant_id', tenant_id,
-        'request_id', request_id, 'timestamp', occurred_at)
+        'request_id', request_id, 'timestamp', occurred_at,
+        'runtime_job_id', detail->>'runtime_job_id', 'created', detail->'runtime_job_created')
     FROM data_audit_events
     WHERE route_id = :'route' AND decision = 'allow' AND status = 202
       AND occurred_at >= :'lower' AND occurred_at < :'upper'
@@ -77,44 +78,62 @@ def load_rows(database, statement, parameters):
 
 
 def reconcile(admissions, jobs, start, end, gateway_retained, runtime_retained, dispositions):
+    created = [row for row in admissions if row.get("created") is not False]
+    direct = {(row["tenant_id"], row["runtime_job_id"]) for row in created if row.get("runtime_job_id")}
+
+    def key(row):
+        tenant = row["tenant_id"]
+        if row.get("runtime_job_id"):
+            return (tenant, "job", row["runtime_job_id"])
+        if row.get("job_id") and (tenant, row["job_id"]) in direct:
+            return (tenant, "job", row["job_id"])
+        if row["request_id"]:
+            return (tenant, "request", row["request_id"])
+        return None
+
     def group(rows):
         groups = defaultdict(list)
         for row in rows:
-            if row["request_id"]:
-                groups[row["tenant_id"], row["request_id"]].append(row)
+            if join_key := key(row):
+                groups[join_key].append(row)
         return groups
 
     by_job = group(jobs)
-    by_admission = group(admissions)
+    by_admission = group(created)
     missing_jobs, missing_admissions = [], []
     matched = set()
     counts = Counter({"unexplained": 0})
+    replays = sum(1 for row in admissions if row.get("created") is False
+                  and start <= timestamp(row["timestamp"]) < end)
+    if replays:
+        counts["idempotent_replay"] = replays
 
     def report(rows, opposite, retained, target):
         for row in rows:
             at = timestamp(row["timestamp"])
             if not start <= at < end:
                 continue
-            key = (row["tenant_id"], row["request_id"])
-            counterparts = opposite.get(key, [])
-            if len(counterparts) == 1 and len(by_job.get(key, [])) == len(by_admission.get(key, [])):
+            join_key = key(row)
+            disposition = (row["tenant_id"], row["request_id"])
+            counterparts = opposite.get(join_key, [])
+            if len(counterparts) == 1 and len(by_job.get(join_key, [])) == len(by_admission.get(join_key, [])):
                 other_at = timestamp(counterparts[0]["timestamp"])
                 if start <= other_at < end:
-                    matched.add(key)
+                    matched.add(join_key)
                     continue
                 reason = "different_billing_window"
             elif counterparts:
                 reason = "unexplained"  # correlation IDs are not unique business identifiers
-            elif key in dispositions and row["request_id"]:
-                reason = dispositions[key]
-            elif row["request_id"] and at < retained:
+            elif row["request_id"] and disposition in dispositions:
+                reason = dispositions[disposition]
+            elif (join_key or row.get("job_id")) and at < retained:
                 reason = "aged_out"
             else:
                 reason = "unexplained"
             counts[reason] += 1
             target.append({**row, "category": reason})
 
-    report(admissions, by_job, runtime_retained, missing_jobs)
+    report(created, by_job, runtime_retained, missing_jobs)
     report(jobs, by_admission, gateway_retained, missing_admissions)
     return {
         "matched": len(matched), "counts": dict(counts),

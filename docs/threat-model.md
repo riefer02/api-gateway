@@ -13,10 +13,10 @@ never reads the gateway database. It inherits these risks:
 | Risk | Control | Residual |
 |---|---|---|
 | Forged runtime token | JWKS signature/issuer/audience/expiry, configurable claims, HTTPS JWKS in production | An IdP that mints a shared audience defeats this |
-| Cross-tenant job access | Every read/cancel filters on `tenant_id` | Reads are tenant-wide, not subject-wide; any user in the tenant who knows a job id can read or cancel it. One-org deployments accept this; customer-scoped reads need a new dimension |
+| Cross-tenant job access | Reads and cancellation require the tenant plus the original subject and customer grant, or a tenant approver | The IdP controls the tenant approver role |
 | Token/key substitution | No forwarded identity is believed; the runtime validates the token itself | `RUNTIME_JWKS_URL` over plaintext HTTP is a deployment error, not blocked outside production |
-| Unbounded work | `RUNTIME_*` queue/worker limits, body ceiling, lease + max attempts | No per-tenant job quota yet; the ingress rate limits are the backstop |
-| Evidence loss | Raw JSON evidence on stdout, `runtime_evidence_emitted_total`, dead-letter-free job log | stdout is at-most-once; a crash between commit and emit loses an event |
+| Unbounded work | Shared per-tenant admission and running-claim limits, body ceiling, lease and max attempts | A tenant can accumulate backlog up to its configured admission cap |
+| Evidence loss | Transactional job lifecycle and approval journal with a resumable export | Live stdout and gateway access audit remain best effort. Retention and unarchived database loss can remove evidence |
 | Approval bypass | Write tools are not shipped; the runtime gates configured job types, binds scopes and payload hashes to each action, records immutable request/item decisions, revocation, and outcome, and the worker consumes the exact payload under its lease before executing. A connector checkpoint parks a running job for a newly planned action | A real write connector still needs the deployment scope policy and audit review (ADR 0012) |
 
 ## Trust boundaries

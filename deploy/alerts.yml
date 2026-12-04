@@ -6,6 +6,15 @@
 groups:
   - name: gateway-availability
     rules:
+      - alert: GatewayTargetsMissing
+        expr: absent(up{job="api-gateway"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No gateway scrape targets discovered"
+          description: "Check service discovery and routing from an independent edge probe."
+
       - alert: GatewayDown
         expr: up{job="api-gateway"} == 0
         for: 2m
@@ -26,6 +35,15 @@ groups:
 
   - name: gateway-errors
     rules:
+      - alert: GatewayResponseStreamsFailing
+        expr: increase(gateway_response_streams_total{outcome="stream_error"}[5m]) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway responses are failing after headers"
+          description: "Check upstream resets, stream idle timeouts, and response size limits."
+
       - alert: HighServerErrorRate
         expr: |
           sum(rate(gateway_requests_total{status=~"5.."}[5m]))
@@ -215,6 +233,15 @@ groups:
   # Scrape the runtime on its own listener with `job="api-runtime"`.
   - name: runtime-availability
     rules:
+      - alert: RuntimeTargetsMissing
+        expr: absent(up{job="api-runtime"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No runtime scrape targets discovered"
+          description: "Check service discovery, deployment endpoints, and runtime probes."
+
       - alert: RuntimeDown
         expr: up{job="api-runtime"} == 0
         for: 2m

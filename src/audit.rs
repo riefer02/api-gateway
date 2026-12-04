@@ -111,6 +111,7 @@ pub(crate) struct AuditDraft {
     token_id: Option<String>,
     asserted: std::collections::BTreeMap<String, String>,
     run_id: Option<String>,
+    runtime_admission: Option<(uuid::Uuid, bool)>,
     /// The first sequence rule that denied a call in this request. Absent for
     /// routes without a sequence policy, which keeps their audit rows
     /// byte-identical to the previous release.
@@ -163,6 +164,24 @@ impl AuditDraft {
         self.sequence_rule = Some(rule.to_owned());
     }
 
+    pub(crate) fn runtime_admission(&mut self, headers: &axum::http::HeaderMap) {
+        let Some(id) = headers
+            .get("x-runtime-job-id")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+        else {
+            return;
+        };
+        let Some(created) = headers
+            .get("x-runtime-job-created")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<bool>().ok())
+        else {
+            return;
+        };
+        self.runtime_admission = Some((id, created));
+    }
+
     /// The remaining free-form detail: configured claims only. Run, rule,
     /// and trace ids are typed fields on the event and the ledger row.
     pub(crate) fn detail(&self) -> serde_json::Value {
@@ -172,6 +191,16 @@ impl AuditDraft {
             detail.insert(
                 "claims".to_owned(),
                 serde_json::to_value(&self.asserted).unwrap_or_default(),
+            );
+        }
+        if let Some((job_id, created)) = self.runtime_admission {
+            detail.insert(
+                "runtime_job_id".to_owned(),
+                serde_json::Value::String(job_id.to_string()),
+            );
+            detail.insert(
+                "runtime_job_created".to_owned(),
+                serde_json::Value::Bool(created),
             );
         }
 
@@ -345,6 +374,14 @@ impl CompletionAudit {
         let Some(mut event) = self.event.take() else {
             return;
         };
+
+        let outcome = match completion {
+            Completion::Complete => "completed",
+            Completion::StreamError => "stream_error",
+            Completion::Incomplete => "client_incomplete",
+        };
+        metrics::counter!(crate::metric_names::RESPONSE_STREAMS_TOTAL, "outcome" => outcome)
+            .increment(1);
 
         match completion {
             Completion::Complete => {}

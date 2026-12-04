@@ -71,6 +71,7 @@ def http(
     form: dict | None = None,
     *,
     request_id: str | None = None,
+    idempotency_key: str | None = None,
 ) -> tuple[int, object]:
     data = None
     headers = {"accept": "application/json"}
@@ -84,6 +85,8 @@ def http(
         headers["authorization"] = f"Bearer {token}"
     if request_id:
         headers["x-request-id"] = request_id
+    if idempotency_key:
+        headers["idempotency-key"] = idempotency_key
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
@@ -243,6 +246,8 @@ def start_stack(mode: str) -> None:
     wait_for(f"{IDP}/jwks")
     wait_for(f"{UPSTREAM}/__stats")
     wait_for(f"{RUNTIME_OPS}/ready")
+    if mode in {"queue", "full"}:
+        wait_for("http://127.0.0.1:18084/ready")
     if mode in {"release", "full"}:
         wait_for(f"{GATEWAY}/ready", timeout=120)
     if mode == "full":
@@ -296,7 +301,7 @@ def approval_events(bearer: str, job_id: str) -> list[dict]:
 def release_smoke() -> None:
     audience = configure_gateway_route()
     request_id = str(uuid.uuid4())
-    owner = token("user-1", audience, parent_request_id=request_id)
+    owner = token("user-1", audience)
     approver = token("user-2", audience)
     base = f"{GATEWAY}/agent"
     reset()
@@ -313,13 +318,15 @@ def release_smoke() -> None:
             break
         assert status == 404 and time.monotonic() < deadline, "job admission route did not converge"
         time.sleep(0.25)
-    status, job = http(
-        "POST", f"{GATEWAY}/submit",
-        {"type": "invoice.update", "input": {"tool": "list", "limit": 2}},
-        token=owner, request_id=request_id,
-    )
-    assert status == 202 and job["parent_request_id"] == request_id, "admission lost its request ID"
+    body = {"type": "invoice.update", "input": {"tool": "list", "limit": 2}}
+    status, job = http("POST", f"{GATEWAY}/submit", body, token=owner,
+                       request_id=request_id, idempotency_key=request_id)
+    assert status == 202, (status, job)
+    assert job.get("parent_request_id") != request_id, "fixture unexpectedly supplied the matching parent claim"
     job_id = job["id"]
+    replay_status, replay = http("POST", f"{GATEWAY}/submit", body, token=owner,
+                                 request_id=str(uuid.uuid4()), idempotency_key=request_id)
+    assert replay_status == 202 and replay["id"] == job_id, "replay created another job"
     wait_job(owner, job_id, {"awaiting_approval"}, base=base)
     assert stats()["stats"]["requests"] == 0, "approval-gated job dispatched early"
 
@@ -343,13 +350,13 @@ def release_smoke() -> None:
             assert len({event["event_id"] for event in events}) == len(expected)
             assert events[-1]["detail"]["action_id"] == events[-2]["detail"]["action_id"]
             reconcile_cancelled_job(base, token("user-1", audience), approver)
-            reconcile_admission(job_id, request_id)
+            reconcile_admission(job_id)
             return
         time.sleep(0.25)
     raise AssertionError("approval feed did not contain the complete lifecycle")
 
 
-def reconcile_admission(job_id: str, request_id: str) -> None:
+def reconcile_admission(job_id: str) -> None:
     now = datetime.now(timezone.utc)
     start, end = now - timedelta(hours=1), now + timedelta(hours=1)
 
@@ -362,21 +369,22 @@ def reconcile_admission(job_id: str, request_id: str) -> None:
             input="BEGIN READ ONLY;\n" + query + "\nCOMMIT;",
         ).stdout
         return [row for line in output.splitlines()
-                if (row := json.loads(line))["request_id"] == request_id]
+                if (row := json.loads(line)).get("job_id", row.get("runtime_job_id")) == job_id]
 
     jobs = rows("api_runtime", JOBS_SQL)
     assert len(jobs) == 1 and jobs[0]["job_id"] == job_id, "missing runtime lifecycle row"
     deadline = time.monotonic() + 10
     while True:
         admissions = rows("", ADMISSIONS_SQL)
-        if admissions:
+        if len(admissions) == 2:
             break
         assert time.monotonic() < deadline, "gateway audit did not flush the job admission"
         time.sleep(0.25)
     report = reconcile(admissions, jobs, start, end, start, start, {})
     assert report["matched_job_states"] == {"succeeded": 1}, report
     assert report["counts"]["unexplained"] == 0, report
-    print("Gateway audit and runtime job matched by request ID", flush=True)
+    assert report["counts"]["idempotent_replay"] == 1, report
+    print("Gateway audit matched the committed job and classified its replay", flush=True)
 
 
 def reconcile_cancelled_job(base: str, owner: str, approver: str) -> None:
@@ -424,22 +432,22 @@ def queue_measurement() -> None:
     busy = token("user-1", "runtime")
     submitted = []
 
-    def time_to_start(bearer: str, job_name: str) -> tuple[float, str]:
+    def time_to_start(job_name: str, budget: float) -> tuple[float, str]:
         started = time.monotonic()
-        job_id = create_job(bearer, "report.generate", {"tool": "get", "id": job_name})
-        deadline = started + 25
+        job_id = create_job(small, "report.generate", {"tool": "get", "id": job_name})
+        deadline = started + budget
         while time.monotonic() < deadline:
-            job = get_job(bearer, job_id)
+            job = get_job(small, job_id)
             assert job["tenant_id"] == "queue-secondary", "queue probe used the busy tenant"
             if job["state"] in {"running", "succeeded"}:
                 return time.monotonic() - started, job_id
             assert job["state"] == "queued", f"queue probe ended in {job['state']}"
             time.sleep(0.05)
-        raise AssertionError("queue probe did not start within 25 seconds")
+        raise AssertionError(f"queue probe did not start within {budget} seconds")
 
     def sample(pool: ThreadPoolExecutor, label: str) -> None:
         observations = list(pool.map(
-            lambda i: time_to_start(small, f"{label}-{i}"), range(8)
+            lambda i: time_to_start(f"{label}-{i}", 25), range(8)
         ))
         values = sorted(seconds for seconds, _ in observations)
         p95 = values[math.ceil(0.95 * len(values)) - 1]
@@ -452,25 +460,37 @@ def queue_measurement() -> None:
     chaos("slow", delay_ms=900)
     with ThreadPoolExecutor(max_workers=8) as pool:
         sample(pool, "quiet")
+        chaos("slow", delay_ms=9000)
+
+        def submit(index):
+            return http(
+                "POST", f"{RUNTIME}/jobs",
+                {"type": "report.generate", "input": {"tool": "get", "id": f"busy-{index}"}},
+                token=busy,
+            )
+
+        def cancel(job_id):
+            status, _ = http("DELETE", f"{RUNTIME}/jobs/{job_id}", token=busy)
+            assert status == 202, status
+
         try:
-            for index in range(64):
-                status, job = http(
-                    "POST", f"{RUNTIME}/jobs",
-                    {"type": "report.generate", "input": {"tool": "get", "id": f"busy-{index}"}},
-                    token=busy,
-                )
+            rejected = 0
+            for status, job in pool.map(submit, range(1024)):
                 if status == 429:
                     assert job["code"] == "tenant_job_limit", job
-                    break
-                assert status == 202, (status, job)
-                submitted.append(job["id"])
-            else:
-                raise AssertionError("busy tenant never hit the configured job cap")
-            print(f"Busy tenant received 429 after {len(submitted)} admissions", flush=True)
-            sample(pool, "loaded")
+                    rejected += 1
+                else:
+                    assert status == 202, (status, job)
+                    submitted.append(job["id"])
+            assert len(submitted) >= 1000 and rejected, (len(submitted), rejected)
+            print(f"Busy tenant: {len(submitted)} admissions, {rejected} capacity rejections", flush=True)
+            with ThreadPoolExecutor(max_workers=2) as probes:
+                loaded = list(probes.map(lambda i: time_to_start(f"loaded-{i}", 5), range(2)))
+            for elapsed, job_id in loaded:
+                print(f"Loaded tenant probe started in {elapsed:.3f}s (limit 5s)", flush=True)
+                assert wait_job(small, job_id, {"succeeded", "failed"}, timeout=20)["state"] == "succeeded"
         finally:
-            for job_id in submitted:
-                http("DELETE", f"{RUNTIME}/jobs/{job_id}", token=busy)
+            list(pool.map(cancel, submitted))
 
 
 def full_smoke() -> int:
@@ -712,6 +732,8 @@ def main() -> int:
     mode = parser.parse_args().mode
     # Isolate the chaos Postgres host port from the normal dev stack.
     os.environ["DB_HOST_PORT"] = "15433"
+    if mode == "queue":
+        os.environ["CHAOS_TENANT_JOB_LIMIT"] = "1000"
     try:
         start_stack(mode)
     except subprocess.CalledProcessError as error:

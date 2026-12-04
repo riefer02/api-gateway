@@ -608,6 +608,7 @@ defaults; `cargo run -- serve --check-config` prints resolved values with secret
 | `OAUTH_TOKEN_ENDPOINT` / `OAUTH_CLIENT_ID` / `OAUTH_CLIENT_SECRET` | unset | RFC 8693 exchange; required for an upstream audience |
 | `OAUTH_CLIENT_AUTH` | `basic` | `basic` or `post` for the token endpoint |
 | `DB_MAX_CONNECTIONS` / `DB_MIN_CONNECTIONS` / `DB_ACQUIRE_TIMEOUT_SECS` | `10` / `1` / `5` | Pool sizing |
+| `DB_MIGRATE_ON_STARTUP` | `true` in development, `false` in production | Apply migrations at boot or verify an explicitly migrated schema |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC; logs only when unset |
 | `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG` | `parent_based_always_on` / — | `always_on`, `always_off`, `parent_based_always_on`, `traceidratio`, or `parent_based_traceidratio`; the ratio variants require an argument in `0..=1` |
 
