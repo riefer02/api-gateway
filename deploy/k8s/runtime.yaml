@@ -18,8 +18,7 @@ data:
   RUNTIME_APPROVAL_RETENTION_DAYS: "90"
   RUNTIME_ACTION_SCOPES: ""
   RUNTIME_REQUIRED_SCOPES: ""
-  # Reference connector. Leave the base URL unset to run the honest failing
-  # stub. When set, the token belongs in the Secret below.
+  # Production requires a connector. Configure its approved origin and partition.
   # RUNTIME_CONNECTOR_BASE_URL: https://api.example.com
   # RUNTIME_CONNECTOR_COLLECTION_PATH: /records
   # RUNTIME_CONNECTOR_MAX_RESPONSE_BYTES: "1048576"
@@ -27,7 +26,9 @@ data:
   # A static token is not job-scoped; leave this false for a real deployment.
   # RUNTIME_CONNECTOR_ALLOW_STATIC_TOKEN: "false"
   RUNTIME_WORKER_CONCURRENCY: "4"
+  RUNTIME_TENANT_RUNNING_LIMIT: "4"
   RUNTIME_DB_MAX_CONNECTIONS: "10"
+  RUNTIME_DB_MIGRATE_ON_STARTUP: "false"
   RUNTIME_JOB_RETENTION_DAYS: "30"
 ---
 apiVersion: v1
@@ -36,7 +37,7 @@ metadata:
   name: api-runtime
 type: Opaque
 stringData:
-  RUNTIME_DATABASE_URL: postgres://api_runtime:CHANGE_ME@postgres.data:5432/api_runtime?sslmode=require
+  RUNTIME_DATABASE_URL: postgres://api_runtime:CHANGE_ME@postgres.data:5432/api_runtime?sslmode=verify-full
   # RUNTIME_CONNECTOR_TOKEN: CHANGE_ME_READ_ONLY_TOKEN
 ---
 apiVersion: apps/v1
@@ -61,6 +62,14 @@ spec:
         app.kubernetes.io/name: api-runtime
     spec:
       terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          minDomains: 2
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: api-runtime
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -86,8 +95,7 @@ spec:
               path: /health
               port: ops
             periodSeconds: 5
-            # Startup includes database migrations with a five-minute statement deadline.
-            failureThreshold: 84
+            failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /ready

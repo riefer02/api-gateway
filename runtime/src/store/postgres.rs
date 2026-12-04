@@ -4,12 +4,19 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sqlx::{PgPool, Postgres, Row, postgres::PgRow, types::Json};
+use sqlx::{
+    Executor as _, PgPool, Postgres, Row,
+    migrate::{Migrate as _, MigrateError, Migrator},
+    postgres::PgRow,
+    types::Json,
+};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{Cancellation, Claim, JobCreation, JobStore, StoreError};
+use super::{Cancellation, Claim, JobCreation, JobStore, QueueAges, StoreError};
 use crate::domain::{Actor, Job, JobError, JobState, NewJob, Progress, Transition};
+
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 pub(crate) const COLUMNS: &str = "id, tenant_id, job_type, state, customer_id, subject, actor, \
      parent_request_id, parent_trace_id, parent_span_id, parent_trace_flags, input, \
@@ -20,6 +27,7 @@ pub(crate) const COLUMNS: &str = "id, tenant_id, job_type, state, customer_id, s
 pub struct PgJobStore {
     pool: PgPool,
     tenant_job_limit: u32,
+    tenant_running_limit: u32,
 }
 
 impl PgJobStore {
@@ -31,20 +39,58 @@ impl PgJobStore {
         Self {
             pool,
             tenant_job_limit,
+            tenant_running_limit: crate::config::DEFAULT_TENANT_RUNNING_LIMIT.min(tenant_job_limit),
         }
     }
 
+    pub fn with_tenant_running_limit(mut self, limit: u32) -> Self {
+        self.tenant_running_limit = limit;
+        self
+    }
+
     /// Embeds `runtime/migrations` at build time and applies what is pending.
-    pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
         // Backfills have a larger statement budget than API requests. Closing
         // this session keeps the migration settings out of the serving pool.
         let mut connection = pool.acquire().await?.detach();
         sqlx::raw_sql("SET statement_timeout = '5min'; SET lock_timeout = '5s'")
             .execute(&mut connection)
             .await?;
-        sqlx::migrate!("./migrations")
-            .run(&mut connection)
-            .await
+        MIGRATOR.run(&mut connection).await
+    }
+
+    pub async fn verify_schema(pool: &PgPool) -> Result<(), MigrateError> {
+        let mut transaction = pool.begin().await?;
+        transaction
+            .execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let connection = &mut *transaction;
+        if let Some(dirty) = connection
+            .dirty_version("_sqlx_migrations")
+            .await?
+        {
+            return Err(MigrateError::Dirty(dirty));
+        }
+        let applied = connection
+            .list_applied_migrations("_sqlx_migrations")
+            .await?;
+        let mut expected = MIGRATOR
+            .iter()
+            .filter(|entry| entry.migration_type.is_up_migration());
+        for actual in applied {
+            let entry = expected
+                .next()
+                .filter(|entry| entry.version == actual.version)
+                .ok_or(MigrateError::VersionMissing(actual.version))?;
+            if entry.checksum != actual.checksum {
+                return Err(MigrateError::VersionMismatch(actual.version));
+            }
+        }
+        if let Some(entry) = expected.next() {
+            return Err(MigrateError::VersionNotPresent(entry.version));
+        }
+        transaction.commit().await?;
+        Ok(())
     }
 }
 
@@ -246,8 +292,39 @@ impl JobStore for PgJobStore {
         worker_id: &str,
         lease: Duration,
     ) -> Result<Option<Job>, StoreError> {
-        // One statement, so the row is selected and moved under the same lock.
-        // `SKIP LOCKED` lets replicas claim different jobs instead of queueing.
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        // Skip saturated tenants before walking the globally ordered queue.
+        // The candidate is advisory. The final count must use a fresh snapshot
+        // after acquiring its per-tenant lock because another claim may commit.
+        let tenant: Option<String> = sqlx::query_scalar(
+            "WITH saturated AS MATERIALIZED (
+                 SELECT tenant_id FROM jobs WHERE state = 'running'
+                 GROUP BY tenant_id HAVING count(*) >= $1
+             )
+             SELECT q.tenant_id FROM jobs q
+             WHERE q.state = 'queued' AND (q.retry_at IS NULL OR q.retry_at <= now())
+               AND NOT EXISTS (SELECT 1 FROM saturated s WHERE s.tenant_id = q.tenant_id)
+             ORDER BY q.created_at, q.id LIMIT 1",
+        )
+        .bind(i64::from(self.tenant_running_limit))
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let Some(tenant) = tenant else {
+            transaction.commit().await?;
+            return Ok(None);
+        };
+        let acquired: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 371846980))")
+                .bind(&tenant)
+                .fetch_one(&mut *transaction)
+                .await?;
+        if !acquired {
+            transaction.commit().await?;
+            return Ok(None);
+        }
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE jobs
              SET state = 'running', claimed_by = $1,
@@ -258,8 +335,12 @@ impl JobStore for PgJobStore {
                  updated_at = now()
              WHERE id = (
                  SELECT id FROM jobs
-                 WHERE state = 'queued'
+                 WHERE tenant_id = $3 AND state = 'queued'
                    AND (retry_at IS NULL OR retry_at <= now())
+                   AND NOT EXISTS (
+                       SELECT 1 FROM jobs WHERE tenant_id = $3 AND state = 'running'
+                       OFFSET $4 LIMIT 1
+                   )
                  ORDER BY created_at, id
                  LIMIT 1
                  FOR UPDATE SKIP LOCKED
@@ -268,13 +349,20 @@ impl JobStore for PgJobStore {
         )))
         .bind(worker_id)
         .bind(i64::try_from(lease.as_millis()).unwrap_or(i64::MAX))
-        .fetch_optional(&self.pool)
+        .bind(tenant)
+        .bind(i64::from(
+            self.tenant_running_limit
+                .saturating_sub(1),
+        ))
+        .fetch_optional(&mut *transaction)
         .await?;
-
-        row.as_ref()
+        let job = row
+            .as_ref()
             .map(row_to_job)
             .transpose()
-            .map_err(StoreError::from)
+            .map_err(StoreError::from)?;
+        transaction.commit().await?;
+        Ok(job)
     }
 
     async fn requeue_expired(&self) -> Result<u64, StoreError> {
@@ -424,9 +512,18 @@ impl JobStore for PgJobStore {
                     .min(100 * 365 * 86_400)
             })
             .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX));
+        let mut transaction = self.pool.begin().await?;
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(43521986311500)")
+            .fetch_one(&mut *transaction)
+            .await?;
+        if !acquired {
+            transaction.commit().await?;
+            return Ok(0);
+        }
         let result = sqlx::query(
-            "DELETE FROM jobs
-             WHERE state IN ('succeeded', 'failed', 'cancelled', 'expired')
+            "WITH expired AS (
+              SELECT id FROM jobs
+              WHERE state IN ('succeeded', 'failed', 'cancelled', 'expired')
                AND updated_at < now() - ($1::bigint * interval '1 second')
                AND NOT EXISTS (
                    SELECT 1 FROM unresolved_approval_consumptions u WHERE u.job_id = jobs.id
@@ -446,24 +543,35 @@ impl JobStore for PgJobStore {
                               COALESCE((SELECT max(consumed_at) FROM approval_consumptions
                                         WHERE approval_id = r.id), r.created_at)
                           ) > now() - ($2::bigint * interval '1 second'))
-               )",
+               )
+              ORDER BY updated_at, id LIMIT $3 FOR UPDATE SKIP LOCKED
+             )
+             DELETE FROM jobs USING expired WHERE jobs.id = expired.id",
         )
         .bind(i64::try_from(seconds).unwrap_or(i64::MAX))
         .bind(approval_seconds)
-        .execute(&self.pool)
+        .bind(super::RETENTION_BATCH as i64)
+        .execute(&mut *transaction)
         .await?;
-
+        transaction.commit().await?;
         Ok(result.rows_affected())
     }
 
-    async fn oldest_queued_seconds(&self) -> Result<f64, StoreError> {
-        let seconds = sqlx::query_scalar(
-            "SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at)), 0)::double precision
-             FROM jobs WHERE state = 'queued'",
+    async fn queue_ages(&self) -> Result<QueueAges, StoreError> {
+        let ages = sqlx::query_as(
+            "WITH saturated AS (
+                SELECT tenant_id FROM jobs WHERE state = 'running'
+                GROUP BY tenant_id HAVING count(*) >= $1
+             )
+             SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(q.created_at)), 0)::float8 AS queued_seconds,
+                    COALESCE(EXTRACT(EPOCH FROM now() - min(greatest(q.created_at, q.retry_at))
+                        FILTER (WHERE s.tenant_id IS NULL AND (q.retry_at IS NULL OR q.retry_at <= now()))), 0)::float8 AS runnable_seconds
+             FROM jobs q LEFT JOIN saturated s USING (tenant_id) WHERE q.state = 'queued'",
         )
+        .bind(i64::from(self.tenant_running_limit))
         .fetch_one(&self.pool)
         .await?;
-        Ok(seconds)
+        Ok(ages)
     }
 
     async fn ping(&self) -> Result<(), StoreError> {
@@ -725,6 +833,112 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(revisions, ["revision-1", "revision-2"]);
+    }
+
+    #[tokio::test]
+    async fn a_busy_tenant_cannot_claim_every_worker() {
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let store = PgJobStore::new(pool.clone());
+        for _ in 0..12 {
+            store
+                .create(new_job("busy"))
+                .await
+                .unwrap();
+        }
+        let quiet = store
+            .create(new_job("quiet"))
+            .await
+            .unwrap();
+        let workers = (0..12).map(|i| {
+            let replica = PgJobStore::new(pool.clone());
+            tokio::spawn(async move {
+                replica
+                    .claim_next(&format!("worker-{i}"), Duration::from_secs(60))
+                    .await
+                    .unwrap()
+            })
+        });
+        for worker in workers.collect::<Vec<_>>() {
+            worker.await.unwrap();
+        }
+        // A claim that races the final busy slot can retry on the next poll.
+        for _ in 0..5 {
+            store
+                .claim_next("poll", Duration::from_secs(60))
+                .await
+                .unwrap();
+        }
+        let busy: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE tenant_id = 'busy' AND state = 'running'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(busy, 4);
+        assert_eq!(
+            store
+                .get("quiet", quiet.id)
+                .await
+                .unwrap()
+                .state,
+            JobState::Running
+        );
+        let ages = store.queue_ages().await.unwrap();
+        assert!(ages.queued_seconds > 0.0);
+        assert_eq!(
+            ages.runnable_seconds, 0.0,
+            "the only backlog belongs to a saturated tenant"
+        );
+    }
+
+    #[tokio::test]
+    async fn retention_releases_the_lock_between_bounded_batches() {
+        let _guard = claim_guard().await;
+        let Some(pool) = pool().await else {
+            return;
+        };
+        PgJobStore::verify_schema(&pool)
+            .await
+            .unwrap();
+        let store = PgJobStore::new(pool.clone());
+        sqlx::query(
+            "INSERT INTO jobs (id, tenant_id, job_type, state, input, updated_at)
+             SELECT gen_random_uuid(), 'prune', 'read', 'cancelled', '{}'::jsonb, now() - interval '2 days'
+             FROM generate_series(1, $1)",
+        )
+        .bind((super::super::RETENTION_BATCH + 1) as i32)
+        .execute(&pool).await.unwrap();
+        let mut lock = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(43521986311500)")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let day = Duration::from_secs(86_400);
+        assert_eq!(
+            store
+                .prune_terminal(day, None)
+                .await
+                .unwrap(),
+            0
+        );
+        lock.commit().await.unwrap();
+        assert_eq!(
+            store
+                .prune_terminal(day, None)
+                .await
+                .unwrap(),
+            super::super::RETENTION_BATCH
+        );
+        assert_eq!(
+            store
+                .prune_terminal(day, None)
+                .await
+                .unwrap(),
+            1
+        );
     }
 
     #[tokio::test]

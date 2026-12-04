@@ -21,6 +21,14 @@ use uuid::Uuid;
 
 use crate::domain::{Job, JobState, Transition};
 
+pub(crate) const RETENTION_BATCH: u64 = 100;
+
+#[derive(sqlx::FromRow)]
+pub struct QueueAges {
+    pub queued_seconds: f64,
+    pub runnable_seconds: f64,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("job not found")]
@@ -129,7 +137,7 @@ pub trait JobStore: Send + Sync {
         claim: &Claim,
     ) -> Result<Job, StoreError>;
 
-    /// Deletes terminal jobs older than `retention` and returns how many rows
+    /// Deletes one batch of terminal jobs older than `retention` and returns how many rows
     /// were removed. A job with an approval is kept until its approval is older
     /// than `approval_retention`; `None` keeps such jobs forever. Non-terminal
     /// jobs are never deleted. The Postgres store compares against the database
@@ -140,8 +148,8 @@ pub trait JobStore: Send + Sync {
         approval_retention: Option<Duration>,
     ) -> Result<u64, StoreError>;
 
-    /// Age of the oldest queued job, including backoff, in seconds.
-    async fn oldest_queued_seconds(&self) -> Result<f64, StoreError>;
+    /// Queue age for all jobs and for jobs ready to claim with tenant capacity.
+    async fn queue_ages(&self) -> Result<QueueAges, StoreError>;
 
     /// A cheap liveness check for `/ready`.
     async fn ping(&self) -> Result<(), StoreError>;

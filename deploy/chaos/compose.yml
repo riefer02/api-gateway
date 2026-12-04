@@ -25,7 +25,8 @@ x-runtime-env: &runtime-env
   RUNTIME_APPROVAL_TTL_SECS: "3600"
   RUNTIME_WORKER_IDLE_MS: "200"
   RUNTIME_WORKER_CONCURRENCY: "2"
-  RUNTIME_TENANT_JOB_LIMIT: "16"
+  RUNTIME_TENANT_JOB_LIMIT: ${CHAOS_TENANT_JOB_LIMIT:-16}
+  RUNTIME_TENANT_RUNNING_LIMIT: "2"
   RUNTIME_MAX_ATTEMPTS: "3"
   # Short enough that a killed worker returns from its lease during a local
   # chaos run. The worker renews the lease while the connector runs, so this
@@ -94,6 +95,8 @@ services:
       RUNTIME_BIND: 0.0.0.0:8082
       RUNTIME_OPS_BIND: 0.0.0.0:8092
       RUNTIME_WORKER_ID: runtime-b
+    ports:
+      - "127.0.0.1:18084:8092"
 
   runtime-expiry:
     build:

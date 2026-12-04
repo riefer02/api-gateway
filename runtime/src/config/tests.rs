@@ -20,6 +20,22 @@ fn base() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+fn production() -> Vec<(&'static str, &'static str)> {
+    let mut pairs = base();
+    pairs.extend([
+        ("APP_ENV", "production"),
+        (
+            "RUNTIME_DATABASE_URL",
+            "postgres://user:pass@localhost/runtime?sslmode=verify-full",
+        ),
+        ("RUNTIME_OPS_BIND", "127.0.0.1:8082"),
+        ("RUNTIME_CONNECTOR_BASE_URL", "https://api.example.com"),
+        ("RUNTIME_CONNECTOR_TENANT", "tenant-a"),
+        ("RUNTIME_CONNECTOR_CUSTOMER", "customer-a"),
+    ]);
+    pairs
+}
+
 #[test]
 fn a_minimal_configuration_is_accepted() {
     let config = Config::from_source(source(&base())).expect("config");
@@ -48,6 +64,7 @@ fn a_minimal_configuration_is_accepted() {
     assert_eq!(config.job_lease, Duration::from_secs(60));
     assert_eq!(config.lease_sweep_interval, Duration::from_secs(30));
     assert_eq!(config.worker_concurrency, 4);
+    assert_eq!(config.tenant_running_limit, 4);
     assert_eq!(config.db_max_connections, 10);
     assert_eq!(config.max_attempts, 3);
     assert_eq!(config.job_retention, Duration::from_secs(30 * 86_400));
@@ -61,6 +78,26 @@ fn a_minimal_configuration_is_accepted() {
     assert_eq!(config.worker_stale, Duration::from_secs(600));
     assert_eq!(config.otlp_endpoint, None);
     assert!(!config.worker_id.is_empty());
+}
+
+#[test]
+fn tenant_running_limit_cannot_exceed_admission_capacity() {
+    let mut values = base();
+    values.push(("RUNTIME_TENANT_JOB_LIMIT", "2"));
+    assert_eq!(
+        Config::from_source(source(&values))
+            .unwrap()
+            .tenant_running_limit,
+        2
+    );
+    for limit in ["0", "3"] {
+        let mut configured = values.clone();
+        configured.push(("RUNTIME_TENANT_RUNNING_LIMIT", limit));
+        assert_eq!(
+            Config::from_source(source(&configured)).unwrap_err(),
+            ConfigError::Invalid("RUNTIME_TENANT_RUNNING_LIMIT")
+        );
+    }
 }
 
 #[test]
@@ -263,7 +300,7 @@ fn invalid_numbers_and_an_empty_audience_are_rejected() {
 
 #[test]
 fn surrounding_whitespace_in_required_settings_is_trimmed() {
-    let mut pairs = base();
+    let mut pairs = production();
     pairs.push(("RUNTIME_AUDIENCE", " runtime "));
     pairs.push(("RUNTIME_TENANT_CLAIM", " tenant "));
     pairs.push(("APP_ENV", " production "));
@@ -272,6 +309,25 @@ fn surrounding_whitespace_in_required_settings_is_trimmed() {
     assert_eq!(config.runtime_audience, "runtime");
     assert_eq!(config.tenant_claim, "tenant");
     assert_eq!(config.environment, "production");
+    assert!(!config.migrate_on_startup);
+}
+
+#[test]
+fn production_requires_database_identity_and_a_connector() {
+    let mut pairs = production();
+    pairs.retain(|(name, _)| *name != "RUNTIME_CONNECTOR_BASE_URL");
+    assert_eq!(
+        Config::from_source(source(&pairs)).unwrap_err(),
+        ConfigError::Missing("RUNTIME_CONNECTOR_BASE_URL")
+    );
+    pairs.push((
+        "RUNTIME_DATABASE_URL",
+        "postgres://user:pass@localhost/runtime?sslmode=require",
+    ));
+    assert_eq!(
+        Config::from_source(source(&pairs)).unwrap_err(),
+        ConfigError::Invalid("RUNTIME_DATABASE_URL")
+    );
 }
 
 #[test]
@@ -396,16 +452,14 @@ fn connector_settings_are_validated() {
         );
     }
 
-    let mut pairs = base();
-    pairs.push(("APP_ENV", "production"));
+    let mut pairs = production();
     pairs.push(("RUNTIME_CONNECTOR_BASE_URL", "http://api.example.com"));
     assert_eq!(
         Config::from_source(source(&pairs)).unwrap_err(),
         ConfigError::Invalid("RUNTIME_CONNECTOR_BASE_URL")
     );
 
-    let mut pairs = base();
-    pairs.push(("APP_ENV", "production"));
+    let mut pairs = production();
     pairs.push(("RUNTIME_CONNECTOR_BASE_URL", "https://api.example.com"));
     pairs.push(("RUNTIME_CONNECTOR_TOKEN", "read-only-token"));
     assert_eq!(
@@ -413,11 +467,11 @@ fn connector_settings_are_validated() {
         ConfigError::Invalid("RUNTIME_CONNECTOR_TOKEN")
     );
 
-    let mut pairs = base();
-    pairs.push(("APP_ENV", "production"));
+    let mut pairs = production();
     pairs.push(("RUNTIME_CONNECTOR_BASE_URL", "https://api.example.com"));
     pairs.push(("RUNTIME_CONNECTOR_TOKEN", "read-only-token"));
     pairs.push(("RUNTIME_CONNECTOR_ALLOW_STATIC_TOKEN", "true"));
+    pairs.retain(|(key, _)| *key != "RUNTIME_CONNECTOR_TENANT");
     assert_eq!(
         Config::from_source(source(&pairs)).unwrap_err(),
         ConfigError::Invalid("RUNTIME_CONNECTOR_TENANT / RUNTIME_CONNECTOR_CUSTOMER")
@@ -429,24 +483,21 @@ fn connector_settings_are_validated() {
 
 #[test]
 fn production_requires_https_for_the_issuer_and_jwks() {
-    let mut pairs = base();
-    pairs.push(("APP_ENV", "production"));
+    let mut pairs = production();
     pairs.push(("RUNTIME_JWKS_URL", "http://issuer.test/jwks"));
     assert_eq!(
         Config::from_source(source(&pairs)).unwrap_err(),
         ConfigError::Invalid("RUNTIME_JWKS_URL")
     );
 
-    let mut pairs = base();
-    pairs.push(("APP_ENV", "production"));
+    let mut pairs = production();
     pairs.push(("RUNTIME_ISSUER", "http://issuer.test"));
     assert_eq!(
         Config::from_source(source(&pairs)).unwrap_err(),
         ConfigError::Invalid("RUNTIME_JWKS_URL")
     );
 
-    let mut pairs = base();
-    pairs.push(("APP_ENV", "production"));
+    let pairs = production();
     assert!(Config::from_source(source(&pairs)).is_ok());
 }
 

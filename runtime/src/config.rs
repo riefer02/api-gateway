@@ -10,6 +10,7 @@ use std::{
 use crate::domain::{RiskClass, job_type_is_valid};
 
 pub(crate) const DEFAULT_TENANT_JOB_LIMIT: u32 = 1_000;
+pub(crate) const DEFAULT_TENANT_RUNNING_LIMIT: u32 = 4;
 
 /// A database URL that redacts itself in `Debug`, so a `?` or a log line
 /// cannot leak the credential it carries.
@@ -76,6 +77,7 @@ pub struct Config {
     /// dashboard. `None` keeps the single-listener layout for local runs.
     pub ops_bind: Option<SocketAddr>,
     pub database_url: DatabaseUrl,
+    pub migrate_on_startup: bool,
     pub runtime_audience: String,
     pub issuer: String,
     pub jwks_url: String,
@@ -102,6 +104,7 @@ pub struct Config {
     /// bug: agent jobs are minutes-to-hours long.
     pub worker_concurrency: usize,
     pub tenant_job_limit: u32,
+    pub tenant_running_limit: u32,
     pub worker_idle: Duration,
     /// A connector that hangs must not hold the worker forever.
     pub job_timeout: Duration,
@@ -144,14 +147,19 @@ impl Config {
         Self::from_source(|key| std::env::var(key).ok())
     }
 
+    pub fn migration_database_url() -> Result<DatabaseUrl, ConfigError> {
+        let get = |key: &str| std::env::var(key).ok();
+        database_url(&get, &environment(&get)?)
+    }
+
     pub fn from_source(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        // Never fall back to the gateway's `DATABASE_URL`: a runtime boot with
-        // the wrong URL would apply `runtime/migrations` to the gateway
-        // database. A missing runtime URL is a configuration error.
-        let database_url = required(&get, "RUNTIME_DATABASE_URL")?;
-        if !database_url.starts_with("postgres://") && !database_url.starts_with("postgresql://") {
-            return Err(ConfigError::Invalid("RUNTIME_DATABASE_URL"));
-        }
+        let environment = environment(&get)?;
+        let database_url = database_url(&get, &environment)?;
+        let migrate_on_startup = parse_or(
+            &get,
+            "RUNTIME_DB_MIGRATE_ON_STARTUP",
+            environment != "production",
+        )?;
 
         let bind = get("RUNTIME_BIND")
             .unwrap_or_else(|| "127.0.0.1:8081".to_owned())
@@ -164,7 +172,7 @@ impl Config {
                     .map_err(|_| ConfigError::Invalid("RUNTIME_OPS_BIND"))
             })
             .transpose()?;
-        if ops_bind == Some(bind) {
+        if ops_bind == Some(bind) || (environment == "production" && ops_bind.is_none()) {
             return Err(ConfigError::Invalid("RUNTIME_OPS_BIND"));
         }
 
@@ -233,13 +241,11 @@ impl Config {
             return Err(ConfigError::Invalid("RUNTIME_REQUIRED_SCOPES"));
         }
 
-        let environment = get("APP_ENV").unwrap_or_else(|| "development".to_owned());
         let provenance = provenance(&get)?;
-        let environment = environment.trim().to_owned();
-        if environment.is_empty() {
-            return Err(ConfigError::Invalid("APP_ENV"));
-        }
         let connector = connector_config(&get, &environment)?;
+        if environment == "production" && connector.is_none() {
+            return Err(ConfigError::Missing("RUNTIME_CONNECTOR_BASE_URL"));
+        }
         let connector_partition = if connector.is_some() {
             let tenant = get("RUNTIME_CONNECTOR_TENANT");
             let customer = get("RUNTIME_CONNECTOR_CUSTOMER");
@@ -313,6 +319,14 @@ impl Config {
         if !(1..=100_000).contains(&tenant_job_limit) {
             return Err(ConfigError::Invalid("RUNTIME_TENANT_JOB_LIMIT"));
         }
+        let tenant_running_limit = parse_or(
+            &get,
+            "RUNTIME_TENANT_RUNNING_LIMIT",
+            DEFAULT_TENANT_RUNNING_LIMIT.min(tenant_job_limit),
+        )?;
+        if !(1..=tenant_job_limit).contains(&tenant_running_limit) {
+            return Err(ConfigError::Invalid("RUNTIME_TENANT_RUNNING_LIMIT"));
+        }
 
         let db_max_connections: u32 = parse_or(&get, "RUNTIME_DB_MAX_CONNECTIONS", 10)?;
         if db_max_connections <= worker_concurrency as u32 {
@@ -366,7 +380,8 @@ impl Config {
         Ok(Self {
             bind,
             ops_bind,
-            database_url: DatabaseUrl(database_url),
+            database_url,
+            migrate_on_startup,
             runtime_audience,
             issuer,
             jwks_url,
@@ -391,6 +406,7 @@ impl Config {
             worker_id,
             worker_concurrency,
             tenant_job_limit,
+            tenant_running_limit,
             worker_idle,
             job_timeout,
             job_lease,
@@ -406,6 +422,37 @@ impl Config {
             worker_stale,
         })
     }
+}
+
+fn environment(get: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigError> {
+    match get("APP_ENV").as_deref().map(str::trim) {
+        None | Some("development") => Ok("development".to_owned()),
+        Some("production") => Ok("production".to_owned()),
+        _ => Err(ConfigError::Invalid("APP_ENV")),
+    }
+}
+
+fn database_url(
+    get: &impl Fn(&str) -> Option<String>,
+    environment: &str,
+) -> Result<DatabaseUrl, ConfigError> {
+    // Keep the migration command and server tied to the runtime database name.
+    let raw = required(get, "RUNTIME_DATABASE_URL")?;
+    if !(raw.starts_with("postgres://") || raw.starts_with("postgresql://")) {
+        return Err(ConfigError::Invalid("RUNTIME_DATABASE_URL"));
+    }
+    let options = raw
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .map_err(|_| ConfigError::Invalid("RUNTIME_DATABASE_URL"))?;
+    if environment == "production"
+        && !matches!(
+            options.get_ssl_mode(),
+            sqlx::postgres::PgSslMode::VerifyFull
+        )
+    {
+        return Err(ConfigError::Invalid("RUNTIME_DATABASE_URL"));
+    }
+    Ok(DatabaseUrl(raw))
 }
 
 fn provenance(

@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::{Cancellation, Claim, JobCreation, JobStore, StoreError};
+use super::{Cancellation, Claim, JobCreation, JobStore, QueueAges, StoreError};
 use crate::domain::{Idempotency, Job, JobState, NewJob, Progress, Transition};
 
 #[derive(Clone, Debug)]
@@ -183,10 +183,24 @@ impl JobStore for InMemoryJobStore {
         let lease_expires_at = OffsetDateTime::now_utc()
             + time::Duration::milliseconds(i64::try_from(lease.as_millis()).unwrap_or(i64::MAX));
         let mut jobs = self.jobs.lock().await;
+        let mut running = HashMap::new();
+        for stored in jobs
+            .values()
+            .filter(|stored| stored.job.state == JobState::Running)
+        {
+            *running
+                .entry(stored.job.tenant_id.as_str())
+                .or_insert(0) += 1;
+        }
         let next = jobs
             .values()
             .filter(|stored| {
                 stored.job.state == JobState::Queued
+                    && running
+                        .get(stored.job.tenant_id.as_str())
+                        .copied()
+                        .unwrap_or(0)
+                        < crate::config::DEFAULT_TENANT_RUNNING_LIMIT
                     && stored
                         .lease_expires_at
                         .is_none_or(|retry_at| retry_at <= OffsetDateTime::now_utc())
@@ -366,22 +380,58 @@ impl JobStore for InMemoryJobStore {
         let cutoff = OffsetDateTime::now_utc()
             - time::Duration::seconds(i64::try_from(seconds).unwrap_or(i64::MAX));
         let mut jobs = self.jobs.lock().await;
-        let before_len = jobs.len();
-        jobs.retain(|_, stored| !stored.job.state.is_terminal() || stored.job.updated_at >= cutoff);
-
-        Ok((before_len - jobs.len()) as u64)
+        let ids: Vec<_> = jobs
+            .values()
+            .filter(|stored| stored.job.state.is_terminal() && stored.job.updated_at < cutoff)
+            .map(|stored| stored.job.id)
+            .take(super::RETENTION_BATCH as usize)
+            .collect();
+        for id in &ids {
+            jobs.remove(id);
+        }
+        Ok(ids.len() as u64)
     }
 
-    async fn oldest_queued_seconds(&self) -> Result<f64, StoreError> {
-        let oldest = self
-            .jobs
-            .lock()
-            .await
+    async fn queue_ages(&self) -> Result<QueueAges, StoreError> {
+        let jobs = self.jobs.lock().await;
+        let now = OffsetDateTime::now_utc();
+        let mut running = HashMap::new();
+        for stored in jobs
+            .values()
+            .filter(|stored| stored.job.state == JobState::Running)
+        {
+            *running
+                .entry(stored.job.tenant_id.as_str())
+                .or_insert(0) += 1;
+        }
+        let mut ages = QueueAges {
+            queued_seconds: 0.0,
+            runnable_seconds: 0.0,
+        };
+        for stored in jobs
             .values()
             .filter(|stored| stored.job.state == JobState::Queued)
-            .map(|stored| stored.job.created_at)
-            .min();
-        Ok(oldest.map_or(0.0, |at| (OffsetDateTime::now_utc() - at).as_seconds_f64()))
+        {
+            ages.queued_seconds = ages
+                .queued_seconds
+                .max((now - stored.job.created_at).as_seconds_f64());
+            let ready_at = stored
+                .lease_expires_at
+                .unwrap_or(stored.job.created_at)
+                .max(stored.job.created_at);
+            if ready_at <= now
+                && running
+                    .get(stored.job.tenant_id.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    < crate::config::DEFAULT_TENANT_RUNNING_LIMIT
+            {
+                ages.runnable_seconds = ages
+                    .runnable_seconds
+                    .max((now - ready_at).as_seconds_f64());
+            }
+        }
+        Ok(ages)
     }
 
     async fn ping(&self) -> Result<(), StoreError> {

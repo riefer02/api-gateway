@@ -26,7 +26,7 @@ tracing-opentelemetry = "0.34.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "postgres", "time", "migrate", "macros", "json", "uuid"] }
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "postgres", "time", "migrate", "macros", "json", "uuid", "tls-rustls-ring-native-roots"] }
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["serde"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }

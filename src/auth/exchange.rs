@@ -17,7 +17,7 @@ use std::{
 use reqwest::Client;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::config::{ClientAuth, SecretString, TokenExchangeConfig};
 
@@ -25,6 +25,10 @@ use crate::config::{ClientAuth, SecretString, TokenExchangeConfig};
 const EXPIRY_MARGIN: Duration = Duration::from_secs(30);
 const MAX_CACHE_ENTRIES: usize = 10_000;
 const MAX_CACHE_TTL: Duration = Duration::from_secs(3_600);
+const EXCHANGE_BUDGET: Duration = Duration::from_secs(3);
+const ISSUER_COOLDOWN: Duration = Duration::from_secs(2);
+const MAX_ISSUER_REQUESTS: usize = 16;
+const MAX_ISSUER_RESPONSE: usize = 64 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ExchangeError {
@@ -45,6 +49,8 @@ pub(crate) struct TokenExchange {
     /// audience makes one request to the authorization server, not one per
     /// caller.
     flights: Mutex<HashMap<CacheKey, std::sync::Arc<Mutex<()>>>>,
+    issuer_requests: Semaphore,
+    issuer_retry_at: Mutex<Option<Instant>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -67,8 +73,8 @@ struct CachedToken {
 impl TokenExchange {
     pub(crate) fn new(config: &TokenExchangeConfig) -> Result<Self, String> {
         let client = Client::builder()
-            .timeout(Duration::from_secs(10))
-            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_millis(2_500))
+            .connect_timeout(Duration::from_secs(1))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("api-gateway/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -82,6 +88,8 @@ impl TokenExchange {
             client_auth: config.client_auth,
             cache: Mutex::new(HashMap::new()),
             flights: Mutex::new(HashMap::new()),
+            issuer_requests: Semaphore::new(MAX_ISSUER_REQUESTS),
+            issuer_retry_at: Mutex::new(None),
         })
     }
 
@@ -107,16 +115,36 @@ impl TokenExchange {
             return Ok(token);
         }
 
-        let flight = self.flight(&key).await;
-        let _guard = flight.lock().await;
-        // Another caller may have populated the cache while this one waited on
-        // the key lock.
-        if let Some(token) = self.cached(&key).await {
-            return Ok(token);
-        }
+        tokio::time::timeout(EXCHANGE_BUDGET, async {
+            let flight = self.flight(&key).await;
+            let _guard = flight.lock().await;
+            if let Some(token) = self.cached(&key).await {
+                return Ok(token);
+            }
 
-        self.exchange_uncached(subject_token, audience, scope, key)
-            .await
+            let _permit = self
+                .issuer_requests
+                .try_acquire()
+                .map_err(|_| ExchangeError::Unavailable)?;
+            if self
+                .issuer_retry_at
+                .lock()
+                .await
+                .is_some_and(|retry_at| Instant::now() < retry_at)
+            {
+                return Err(ExchangeError::Unavailable);
+            }
+
+            let result = self
+                .exchange_uncached(subject_token, audience, scope, key)
+                .await;
+            if matches!(result, Err(ExchangeError::Unavailable)) {
+                *self.issuer_retry_at.lock().await = Some(Instant::now() + ISSUER_COOLDOWN);
+            }
+            result
+        })
+        .await
+        .map_err(|_| ExchangeError::Unavailable)?
     }
 
     async fn exchange_uncached(
@@ -160,17 +188,13 @@ impl TokenExchange {
             }
         };
 
-        let response = request
+        let mut response = request
             .form(&form)
             .send()
             .await
             .map_err(|_| ExchangeError::Unavailable)?;
 
         let status = response.status();
-
-        if status.is_server_error() {
-            return Err(ExchangeError::Unavailable);
-        }
 
         if !status.is_success() {
             // A throttled or unavailable authorization server is not a verdict
@@ -187,10 +211,19 @@ impl TokenExchange {
             );
         }
 
-        let body: ExchangeResponse = response
-            .json()
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|_| ExchangeError::Unavailable)?;
+            .map_err(|_| ExchangeError::Unavailable)?
+        {
+            if chunk.len() > MAX_ISSUER_RESPONSE - bytes.len() {
+                return Err(ExchangeError::Unavailable);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let body: ExchangeResponse =
+            serde_json::from_slice(&bytes).map_err(|_| ExchangeError::Unavailable)?;
 
         if let Some(issued) = &body.issued_token_type
             && issued != "urn:ietf:params:oauth:token-type:access_token"
@@ -588,6 +621,25 @@ mod tests {
             .exchange("tenant", "user-2", "subject", "https://a", None)
             .await
             .expect("b");
+    }
+
+    #[tokio::test]
+    async fn a_throttled_issuer_is_not_called_for_each_cache_miss() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let exchange = exchange_for(&server).await;
+        for token in ["first", "first", "another"] {
+            assert!(matches!(
+                exchange
+                    .exchange("tenant", "user", token, "aud", None)
+                    .await,
+                Err(ExchangeError::Unavailable)
+            ));
+        }
     }
 
     #[tokio::test]

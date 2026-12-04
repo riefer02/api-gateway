@@ -1,0 +1,17 @@
+# Merge into the runtime HPA after configuring an external metrics adapter
+# that exports max(runtime_oldest_runnable_seconds) under this name.
+spec:
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: External
+      external:
+        metric:
+          name: runtime_oldest_runnable_seconds
+        target:
+          type: Value
+          value: "30"

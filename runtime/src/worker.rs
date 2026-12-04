@@ -1054,18 +1054,17 @@ pub async fn run_retention(
         return;
     }
 
-    let mut ticker = tokio::time::interval(interval);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
+    let mut delay = Duration::ZERO;
     loop {
         if *shutdown.borrow() {
             return;
         }
         tokio::select! {
             _ = shutdown.changed() => return,
-            _ = ticker.tick() => {}
+            _ = tokio::time::sleep(delay) => {}
         }
 
+        delay = interval;
         match store
             .prune_terminal(retention, approval_retention)
             .await
@@ -1074,6 +1073,9 @@ pub async fn run_retention(
             Ok(removed) => {
                 metrics::counter!(metric_names::JOBS_PRUNED_TOTAL).increment(removed);
                 tracing::info!(removed, "pruned terminal jobs");
+                if removed == crate::store::RETENTION_BATCH {
+                    delay = interval.min(Duration::from_secs(5));
+                }
             }
             Err(error) => tracing::warn!(%error, "job retention failed"),
         }
@@ -1159,8 +1161,13 @@ pub async fn run_lease_sweep(
             _ = ticker.tick() => {}
         }
 
-        match store.oldest_queued_seconds().await {
-            Ok(age) => metrics::gauge!(metric_names::OLDEST_QUEUED_SECONDS).set(age.max(0.0)),
+        match store.queue_ages().await {
+            Ok(ages) => {
+                metrics::gauge!(metric_names::OLDEST_QUEUED_SECONDS)
+                    .set(ages.queued_seconds.max(0.0));
+                metrics::gauge!(metric_names::OLDEST_RUNNABLE_SECONDS)
+                    .set(ages.runnable_seconds.max(0.0));
+            }
             Err(error) => tracing::warn!(%error, "could not read oldest queued job"),
         }
 

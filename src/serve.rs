@@ -45,7 +45,12 @@ fn remaining(deadline: std::time::Instant) -> std::time::Duration {
 
 async fn serve(config: &Config) -> Result<(), BoxError> {
     let pool = db::connect(&config.database).await?;
-    db::migrate(&pool).await?;
+    if config.database.migrate_on_startup {
+        db::migrate(&pool).await?;
+    } else {
+        db::verify_schema(&pool).await?;
+    }
+    let maintenance = db::maintenance_pool(&config.database)?;
 
     // Install the recorder before any component can set a gauge or counter.
     let metrics = metrics_exporter_prometheus::PrometheusBuilder::new().install_recorder()?;
@@ -103,14 +108,14 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
 
     let data_audit_task = audit_receiver.map(|receiver| {
         tokio::spawn(crate::audit::run(
-            pool.clone(),
+            maintenance.clone(),
             receiver,
             config.data_audit.batch_size,
         ))
     });
     let data_retention_task = (!config.data_audit.retention.is_zero()).then(|| {
         tokio::spawn(crate::audit::run_retention(
-            pool.clone(),
+            maintenance.clone(),
             config.data_audit.retention,
         ))
     });
@@ -119,7 +124,7 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
     // two windows to disagree in an incident review.
     let ledger_retention_task = (!config.data_audit.retention.is_zero()).then(|| {
         tokio::spawn(crate::ledger::run_retention(
-            pool.clone(),
+            maintenance.clone(),
             config.data_audit.retention,
         ))
     });
@@ -154,7 +159,7 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
             .is_some_and(|oauth| oauth.token_exchange.is_some()),
     ));
 
-    let outbox_task = tokio::spawn(admin::run_outbox(pool.clone()));
+    let outbox_task = tokio::spawn(admin::run_outbox(maintenance.clone()));
 
     seed_development_key(config, &admin).await?;
 
@@ -215,7 +220,7 @@ async fn serve(config: &Config) -> Result<(), BoxError> {
     };
 
     let admin_server = start_admin(config, Arc::clone(&admin), trusted_proxies).await?;
-    let audit_task = spawn_audit_pruning(config, Arc::clone(&admin));
+    let audit_task = spawn_audit_pruning(config, maintenance);
 
     let app = app::build_app(config, state);
     let address = format!("{}:{}", config.server.host, config.server.port);
@@ -405,10 +410,7 @@ async fn stop_admin(server: Option<AdminServer>, budget: std::time::Duration) {
 
 /// Audit rows are append-only by design, so retention is a scheduled delete
 /// rather than an overwrite.
-fn spawn_audit_pruning(
-    config: &Config,
-    service: Arc<admin::AdminService>,
-) -> tokio::task::JoinHandle<()> {
+fn spawn_audit_pruning(config: &Config, pool: sqlx::PgPool) -> tokio::task::JoinHandle<()> {
     let retention = config.admin.audit_retention;
 
     tokio::spawn(async move {
@@ -417,7 +419,7 @@ fn spawn_audit_pruning(
         loop {
             ticker.tick().await;
 
-            match service.prune_audit(retention).await {
+            match admin::audit_read::prune_audit(&pool, retention).await {
                 Ok(0) => {}
                 Ok(removed) => tracing::info!(removed, "pruned audit rows"),
                 Err(error) => tracing::warn!(%error, "audit pruning failed"),

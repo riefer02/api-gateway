@@ -12,6 +12,7 @@ pub const JOBS_RETRIED_TOTAL: &str = "runtime_jobs_retried_total";
 pub const JOBS_CANCELLED_TOTAL: &str = "runtime_jobs_cancelled_total";
 pub const JOB_DURATION_SECONDS: &str = "runtime_job_duration_seconds";
 pub const OLDEST_QUEUED_SECONDS: &str = "runtime_oldest_queued_seconds";
+pub const OLDEST_RUNNABLE_SECONDS: &str = "runtime_oldest_runnable_seconds";
 pub const LEASES_REQUEUED_TOTAL: &str = "runtime_leases_requeued_total";
 pub const JOBS_PRUNED_TOTAL: &str = "runtime_jobs_pruned_total";
 pub const APPROVALS_REQUESTED_TOTAL: &str = "runtime_approvals_requested_total";
@@ -41,6 +42,7 @@ pub const ALL: &[&str] = &[
     JOBS_CANCELLED_TOTAL,
     JOB_DURATION_SECONDS,
     OLDEST_QUEUED_SECONDS,
+    OLDEST_RUNNABLE_SECONDS,
     LEASES_REQUEUED_TOTAL,
     JOBS_PRUNED_TOTAL,
     APPROVALS_REQUESTED_TOTAL,

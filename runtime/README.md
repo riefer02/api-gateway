@@ -88,6 +88,7 @@ this database.
 | `RUNTIME_WORKER_CONCURRENCY` | `4` | Jobs executed concurrently per process |
 | `RUNTIME_DB_MAX_CONNECTIONS` | `10` | Pool size; must exceed the worker concurrency |
 | `RUNTIME_TENANT_JOB_LIMIT` | `1000` | Maximum queued, delayed, running, and approval-waiting jobs combined per tenant, shared across replicas. Use the same value on all replicas. Replays still work at capacity. |
+| `RUNTIME_TENANT_RUNNING_LIMIT` | `4` or the lower admission cap | Maximum running jobs per tenant across replicas. Use the same value everywhere and keep it below the total worker slots to reserve capacity for other tenants. |
 | `RUNTIME_WORKER_IDLE_MS` | `1000` | Idle sleep between queue polls; jittered |
 | `RUNTIME_JOB_TIMEOUT_MS` | `300000` | Per-job execution timeout |
 | `RUNTIME_JOB_LEASE_MS` | `60000` | Claim lease; the worker renews it while executing, so it can be shorter than the timeout |
@@ -100,6 +101,7 @@ this database.
 | `RUNTIME_WORKER_STALE_MS` | `600000` | `/ready` fails when the worker heartbeat is older; must exceed `RUNTIME_JOB_TIMEOUT_MS` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC span export; logs and stdout evidence when unset |
 | `APP_ENV` | `development` | Evidence `environment` |
+| `RUNTIME_DB_MIGRATE_ON_STARTUP` | `true` in development, `false` in production | Apply migrations at boot or verify an explicitly migrated schema. Run `api-runtime migrate` as the migration role. |
 
 A claim carries a fencing token. A worker that resumes after its lease expired
 gets `LeaseLost` and cannot overwrite the live attempt's terminal state.

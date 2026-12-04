@@ -1,59 +1,58 @@
 use super::*;
 use crate::audit::DataAuditEntry;
 
-impl AdminService {
-    /// Deletes audit rows older than the retention window. Called at boot and
-    /// on a timer; a zero window means "keep everything".
-    pub(crate) async fn prune_audit(
-        &self,
-        retention: std::time::Duration,
-    ) -> Result<u64, AdminError> {
-        if retention.is_zero() {
-            return Ok(0);
-        }
+/// Deletes audit rows older than the retention window. Called at boot and
+/// on a timer; a zero window means "keep everything".
+pub(crate) async fn prune_audit(
+    pool: &PgPool,
+    retention: std::time::Duration,
+) -> Result<u64, AdminError> {
+    if retention.is_zero() {
+        return Ok(0);
+    }
 
-        let seconds = i64::try_from(
-            retention
-                .as_secs()
-                .min(100 * 365 * 86_400),
-        )
-        .unwrap_or(100 * 365 * 86_400);
-        let cutoff = OffsetDateTime::now_utc() - time::Duration::seconds(seconds);
+    let seconds = i64::try_from(
+        retention
+            .as_secs()
+            .min(100 * 365 * 86_400),
+    )
+    .unwrap_or(100 * 365 * 86_400);
+    let cutoff = OffsetDateTime::now_utc() - time::Duration::seconds(seconds);
 
-        // Prune under the chain lock and only as a prefix. Deleting by
-        // `occurred_at` alone can remove a middle row if the clock moved, and a
-        // hole in the chain is indistinguishable from tampering to `verify`.
-        let mut transaction = self
-            .pool
-            .begin()
-            .await
-            .map_err(AdminError::Store)?;
+    // Prune under the chain lock and only as a prefix. Deleting by
+    // `occurred_at` alone can remove a middle row if the clock moved, and a
+    // hole in the chain is indistinguishable from tampering to `verify`.
+    let mut transaction = pool
+        .begin()
+        .await
+        .map_err(AdminError::Store)?;
 
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(audit::AUDIT_CHAIN_LOCK)
-            .execute(&mut *transaction)
-            .await
-            .map_err(AdminError::Store)?;
-
-        let result = sqlx::query(
-            "DELETE FROM audit_events
-             WHERE id <= (
-                 SELECT COALESCE(MAX(id), 0) FROM audit_events WHERE occurred_at < $1
-             )",
-        )
-        .bind(cutoff)
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(audit::AUDIT_CHAIN_LOCK)
         .execute(&mut *transaction)
         .await
         .map_err(AdminError::Store)?;
 
-        transaction
-            .commit()
-            .await
-            .map_err(AdminError::Store)?;
+    let result = sqlx::query(
+        "DELETE FROM audit_events
+             WHERE id <= (
+                 SELECT COALESCE(MAX(id), 0) FROM audit_events WHERE occurred_at < $1
+             )",
+    )
+    .bind(cutoff)
+    .execute(&mut *transaction)
+    .await
+    .map_err(AdminError::Store)?;
 
-        Ok(result.rows_affected())
-    }
+    transaction
+        .commit()
+        .await
+        .map_err(AdminError::Store)?;
 
+    Ok(result.rows_affected())
+}
+
+impl AdminService {
     pub(crate) async fn list_audit(
         &self,
         page: PageRequest,

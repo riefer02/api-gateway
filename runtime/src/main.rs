@@ -20,6 +20,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     dotenvy::dotenv().ok();
 
+    if std::env::args().nth(1).as_deref() == Some("migrate") {
+        let url = Config::migration_database_url()?;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(url.as_str())
+            .await
+            .map_err(|_| "cannot connect to the runtime migration database")?;
+        store::postgres::PgJobStore::migrate(&pool).await?;
+        println!("runtime migrations applied");
+        return Ok(());
+    }
+
     let config = Config::from_env()?;
     let telemetry = observability::init(config.otlp_endpoint.as_deref(), &config.environment)
         .map_err(|error| error.to_string())?;
@@ -56,12 +69,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("cannot connect to the runtime database".into());
         }
     };
-    store::postgres::PgJobStore::migrate(&pool).await?;
+    if config.migrate_on_startup {
+        store::postgres::PgJobStore::migrate(&pool).await?;
+    } else {
+        store::postgres::PgJobStore::verify_schema(&pool).await?;
+    }
 
-    let jobs_concrete = Arc::new(store::postgres::PgJobStore::with_tenant_job_limit(
-        pool.clone(),
-        config.tenant_job_limit,
-    ));
+    let jobs_concrete = Arc::new(
+        store::postgres::PgJobStore::with_tenant_job_limit(pool.clone(), config.tenant_job_limit)
+            .with_tenant_running_limit(config.tenant_running_limit),
+    );
     let jobs: Arc<dyn store::JobStore> = jobs_concrete;
     let approval_feed = Arc::new(store::approval_feed::PgApprovalFeed::new(pool.clone()));
     let approvals_concrete = Arc::new(store::PgApprovalStore::with_tenant_job_limit(

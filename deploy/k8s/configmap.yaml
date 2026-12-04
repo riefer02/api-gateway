@@ -66,6 +66,7 @@ data:
   DB_MAX_CONNECTIONS: "10"
   DB_MIN_CONNECTIONS: "1"
   DB_ACQUIRE_TIMEOUT_SECS: "5"
+  DB_MIGRATE_ON_STARTUP: "false"
   # Uncomment when an OTLP collector exists.
   # OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector.observability:4317
   # OTEL_TRACES_SAMPLER: parent_based_traceidratio

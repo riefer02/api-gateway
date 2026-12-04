@@ -146,15 +146,6 @@ impl Config {
                     .to_owned(),
             );
         }
-        if self.environment.is_production()
-            && !database_url_requires_tls(self.database.url.expose())
-        {
-            notes.push(
-                "DATABASE_URL does not set sslmode=require or sslmode=verify-*: the credential \
-                 store, route table, and audit log may cross the network in cleartext"
-                    .to_owned(),
-            );
-        }
         if self.telemetry.metrics_token.is_none() {
             notes.push(
                 "METRICS_TOKEN is unset: /metrics is readable by anyone who can reach the port"
@@ -297,6 +288,7 @@ pub struct DatabaseConfig {
     pub max_connections: u32,
     pub min_connections: u32,
     pub acquire_timeout: Duration,
+    pub migrate_on_startup: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -646,6 +638,12 @@ impl Config {
             max_connections: number_or(source, "DB_MAX_CONNECTIONS", 10_u32, &mut problems),
             min_connections: number_or(source, "DB_MIN_CONNECTIONS", 1_u32, &mut problems),
             acquire_timeout: seconds_or(source, "DB_ACQUIRE_TIMEOUT_SECS", 5, &mut problems),
+            migrate_on_startup: boolean_or(
+                source,
+                "DB_MIGRATE_ON_STARTUP",
+                !environment.is_production(),
+                &mut problems,
+            ),
         };
 
         let telemetry = TelemetryConfig {
@@ -846,6 +844,21 @@ impl Config {
 }
 
 fn validate(config: &Config, problems: &mut Vec<String>) {
+    if config.environment.is_production()
+        && !config
+            .database
+            .url
+            .expose()
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .is_ok_and(|options| {
+                matches!(
+                    options.get_ssl_mode(),
+                    sqlx::postgres::PgSslMode::VerifyFull
+                )
+            })
+    {
+        problems.push("production DATABASE_URL must use sslmode=verify-full".to_owned());
+    }
     let server = &config.server;
     let database = &config.database;
     let auth = &config.auth;
@@ -1193,18 +1206,6 @@ fn validate(config: &Config, problems: &mut Vec<String>) {
 
 fn has_postgres_scheme(url: &str) -> bool {
     url.starts_with("postgres://") || url.starts_with("postgresql://")
-}
-
-/// A crude but honest check: libpq accepts `sslmode=require`, `verify-ca`, and
-/// `verify-full`. `prefer` may silently fall back to cleartext, so it does not
-/// count.
-fn database_url_requires_tls(url: &str) -> bool {
-    url.split(['?', '&']).any(|part| {
-        matches!(
-            part,
-            "sslmode=require" | "sslmode=verify-ca" | "sslmode=verify-full"
-        )
-    })
 }
 
 fn log_format(source: &dyn EnvSource, problems: &mut Vec<String>) -> LogFormat {
@@ -1800,7 +1801,7 @@ mod tests {
             ("APP_ENV", "production"),
             (
                 "DATABASE_URL",
-                "postgres://gateway:secret@127.0.0.1:5432/gateway?sslmode=require",
+                "postgres://gateway:secret@127.0.0.1:5432/gateway?sslmode=verify-full",
             ),
             ("AUTH_PEPPER", "a-long-production-pepper-with-32-chars"),
             ("UPSTREAM_ALLOW_HOSTS", "example.com"),
@@ -1973,6 +1974,27 @@ mod tests {
             error
                 .to_string()
                 .contains("METRICS_TOKEN")
+        );
+    }
+
+    #[test]
+    fn production_verifies_the_database_identity_and_skips_boot_ddl_by_default() {
+        let mut values = valid_production();
+        assert!(
+            !Config::from_source(&values)
+                .unwrap()
+                .database
+                .migrate_on_startup
+        );
+        values.insert(
+            "DATABASE_URL".to_owned(),
+            "postgres://gateway@localhost/gateway?sslmode=require".to_owned(),
+        );
+        assert!(
+            Config::from_source(&values)
+                .unwrap_err()
+                .to_string()
+                .contains("sslmode=verify-full")
         );
     }
 
@@ -2180,7 +2202,7 @@ mod tests {
             ("APP_ENV", "production"),
             (
                 "DATABASE_URL",
-                "postgres://gateway:secret@127.0.0.1:5432/gateway?sslmode=require",
+                "postgres://gateway:secret@127.0.0.1:5432/gateway?sslmode=verify-full",
             ),
             ("AUTH_PEPPER", "a-long-production-pepper-with-32-chars"),
             ("UPSTREAM_ALLOW_HOSTS", "swapi.dev"),
