@@ -223,6 +223,18 @@ def wait_approval(approver_token: str, job_id: str) -> dict:
     raise AssertionError(f"no approval for {job_id}")
 
 
+def approve_job(base: str, approver_token: str, job_id: str) -> str:
+    status, records = http("GET", f"{base}/jobs/{job_id}/approvals", token=approver_token)
+    assert status == 200 and len(records) == 1, f"expected one approval for {job_id} ({status})"
+    approval_id = records[0]["request"]["id"]
+    status, _ = http(
+        "POST", f"{base}/approvals/{approval_id}/decision",
+        {"decision": "allow"}, token=approver_token,
+    )
+    assert status == 202, f"approval decision for {job_id} failed ({status})"
+    return approval_id
+
+
 def scenario(name, fn):
     print(f"\n=== {name} ===", flush=True)
     try:
@@ -332,14 +344,7 @@ def release_smoke() -> None:
     wait_job(owner, job_id, {"awaiting_approval"}, base=base)
     assert stats()["stats"]["requests"] == 0, "approval-gated job dispatched early"
 
-    status, records = http("GET", f"{base}/jobs/{job_id}/approvals", token=approver)
-    assert status == 200 and len(records) == 1, f"approval history failed ({status})"
-    approval_id = records[0]["request"]["id"]
-    status, _ = http(
-        "POST", f"{base}/approvals/{approval_id}/decision",
-        {"decision": "allow"}, token=approver,
-    )
-    assert status == 202, f"approval decision failed ({status})"
+    approve_job(base, approver, job_id)
     result = wait_job(owner, job_id, {"succeeded", "failed"}, base=base)
     assert result["state"] == "succeeded" and "2 items across 1 page(s)" in result["outcome"], result
     assert stats()["stats"]["requests"] == 1, "expected exactly one upstream read"
@@ -394,12 +399,7 @@ def reconcile_cancelled_job(base: str, owner: str, approver: str) -> None:
     chaos("slow", delay_ms=5000)
     record_id = "cancellation-fixture"
     job_id = create_job(owner, "invoice.update", {"tool": "get", "id": record_id}, base)
-    status, records = http("GET", f"{base}/jobs/{job_id}/approvals", token=approver)
-    assert status == 200 and len(records) == 1, f"approval history failed ({status})"
-    approval_id = records[0]["request"]["id"]
-    status, _ = http("POST", f"{base}/approvals/{approval_id}/decision",
-                     {"decision": "allow"}, token=approver)
-    assert status == 202, f"approval decision failed ({status})"
+    approval_id = approve_job(base, approver, job_id)
     deadline = time.monotonic() + 15
     while not (effects := stats()["stats"]["effects"]):
         assert time.monotonic() < deadline, "the cancellable action did not dispatch"

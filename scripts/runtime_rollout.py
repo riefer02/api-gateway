@@ -15,22 +15,12 @@ from pathlib import Path
 from uuid import uuid4
 
 from chaos_smoke import ROOT, IDP, RUNTIME, RUNTIME_OPS, UPSTREAM
-from chaos_smoke import chaos, create_job, get_job, http, stats, token, wait_for, wait_job
+from chaos_smoke import approve_job, chaos, create_job, get_job, http, stats, token, wait_for, wait_job
 
 CURRENT = "http://127.0.0.1:18087"
 CURRENT_OPS = "http://127.0.0.1:18084"
 PREVIOUS_REF = "1f33d0cb041829a522bb3d8633cf5e3019791ad0"
 STATUS_SQL = ROOT / "scripts/runtime-rollout-status.sql"
-
-
-def approve(base: str, approver: str, job_id: str) -> None:
-    status, approvals = http("GET", f"{base}/jobs/{job_id}/approvals", token=approver)
-    assert status == 200 and len(approvals) == 1, "expected one approval request"
-    approval_id = approvals[0]["request"]["id"]
-    status, _ = http(
-        "POST", f"{base}/approvals/{approval_id}/decision", {"decision": "allow"}, token=approver
-    )
-    assert status == 202, f"could not approve fixture job ({status})"
 
 
 def rehearse(directory: Path, previous_ref: str) -> None:
@@ -117,14 +107,14 @@ def rehearse(directory: Path, previous_ref: str) -> None:
         print("The previous worker drained and its overlapping admission was still detected as legacy", flush=True)
 
         chaos("ok")
-        approve(CURRENT, approver, pending)
+        approve_job(CURRENT, approver, pending)
         rejected = wait_job(owner, pending, {"succeeded", "failed"}, base=CURRENT)
         assert rejected["state"] == "failed" and rejected["error"]["code"] == "approval_scope_changed"
         assert stats()["stats"]["requests"] == 1, "legacy scoped job reached the target"
 
         fresh = create_job(owner, "invoice.update", pending_input, base=CURRENT)
         assert active_legacy() == {}, "newly admitted work was counted as legacy"
-        approve(CURRENT, approver, fresh)
+        approve_job(CURRENT, approver, fresh)
         result = wait_job(owner, fresh, {"succeeded", "failed"}, base=CURRENT)
         assert result["state"] == "succeeded", result
         assert stats()["stats"]["requests"] == 2, "fresh admission did not dispatch exactly once"

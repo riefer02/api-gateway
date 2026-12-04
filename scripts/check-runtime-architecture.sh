@@ -7,20 +7,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-failed=0
-
-check() {
-    local description="$1"
-    local pattern="$2"
-    shift 2
-
-    local matches
-    if matches=$(grep -REn -- "$pattern" "$@" 2>/dev/null); then
-        echo "runtime architecture: $description" >&2
-        echo "$matches" >&2
-        failed=1
-    fi
-}
+architecture_label="runtime architecture"
+# shellcheck source=scripts/architecture-checks.sh
+source scripts/architecture-checks.sh
 
 # `domain` is pure: no adapters, no database, no HTTP, no sqlx.
 check "domain must not import an adapter, sqlx, or axum" \
@@ -39,4 +28,4 @@ check "the API must use the JobStore port" \
     "sqlx::" \
     runtime/src/api.rs
 
-exit "$failed"
+finish_architecture_checks

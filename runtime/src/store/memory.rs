@@ -21,6 +21,11 @@ struct StoredJob {
 }
 
 impl StoredJob {
+    fn matches_claim(&self, claim: &Claim) -> bool {
+        self.claimed_by.as_deref() == Some(claim.worker_id.as_str())
+            && self.job.lease_id == claim.lease_id
+    }
+
     fn release_claim(&mut self) {
         self.claimed_by = None;
         self.lease_expires_at = None;
@@ -37,6 +42,22 @@ impl StoredJob {
                 .unwrap_or(0)
                 < crate::config::DEFAULT_TENANT_RUNNING_LIMIT
     }
+}
+
+fn claimed_job_mut<'a>(
+    jobs: &'a mut HashMap<Uuid, StoredJob>,
+    tenant_id: &str,
+    id: Uuid,
+    claim: &Claim,
+) -> Result<&'a mut StoredJob, StoreError> {
+    let stored = jobs
+        .get_mut(&id)
+        .filter(|stored| stored.job.tenant_id == tenant_id)
+        .ok_or(StoreError::NotFound)?;
+    if stored.job.state != JobState::Running || !stored.matches_claim(claim) {
+        return Err(StoreError::LeaseLost);
+    }
+    Ok(stored)
 }
 
 fn running_jobs_by_tenant(jobs: &HashMap<Uuid, StoredJob>) -> HashMap<&str, u32> {
@@ -302,16 +323,7 @@ impl JobStore for InMemoryJobStore {
         claim: &Claim,
     ) -> Result<(), StoreError> {
         let mut jobs = self.jobs.lock().await;
-        let stored = jobs
-            .get_mut(&id)
-            .filter(|stored| stored.job.tenant_id == tenant_id)
-            .ok_or(StoreError::NotFound)?;
-        if stored.job.state != JobState::Running
-            || stored.claimed_by.as_deref() != Some(claim.worker_id.as_str())
-            || stored.job.lease_id != claim.lease_id
-        {
-            return Err(StoreError::LeaseLost);
-        }
+        let stored = claimed_job_mut(&mut jobs, tenant_id, id, claim)?;
         stored.lease_expires_at = Some(
             OffsetDateTime::now_utc()
                 + time::Duration::milliseconds(
@@ -333,16 +345,7 @@ impl JobStore for InMemoryJobStore {
         claim: &Claim,
     ) -> Result<Job, StoreError> {
         let mut jobs = self.jobs.lock().await;
-        let stored = jobs
-            .get_mut(&id)
-            .filter(|stored| stored.job.tenant_id == tenant_id)
-            .ok_or(StoreError::NotFound)?;
-        if stored.job.state != JobState::Running
-            || stored.claimed_by.as_deref() != Some(claim.worker_id.as_str())
-            || stored.job.lease_id != claim.lease_id
-        {
-            return Err(StoreError::LeaseLost);
-        }
+        let stored = claimed_job_mut(&mut jobs, tenant_id, id, claim)?;
         stored.job.state = JobState::Queued;
         stored.job.error = Some(error);
         stored.job.updated_at = OffsetDateTime::now_utc();
@@ -360,16 +363,7 @@ impl JobStore for InMemoryJobStore {
         claim: &Claim,
     ) -> Result<Job, StoreError> {
         let mut jobs = self.jobs.lock().await;
-        let stored = jobs
-            .get_mut(&id)
-            .filter(|stored| stored.job.tenant_id == tenant_id)
-            .ok_or(StoreError::NotFound)?;
-        if stored.job.state != JobState::Running
-            || stored.claimed_by.as_deref() != Some(claim.worker_id.as_str())
-            || stored.job.lease_id != claim.lease_id
-        {
-            return Err(StoreError::LeaseLost);
-        }
+        let stored = claimed_job_mut(&mut jobs, tenant_id, id, claim)?;
         stored.job.progress = progress;
         stored.job.checkpoint = Some(checkpoint);
         stored.job.updated_at = OffsetDateTime::now_utc();
@@ -458,10 +452,7 @@ impl InMemoryJobStore {
             .filter(|stored| stored.job.tenant_id == tenant_id)
             .ok_or(StoreError::NotFound)?;
 
-        if let Some(claim) = claim
-            && (stored.claimed_by.as_deref() != Some(claim.worker_id.as_str())
-                || stored.job.lease_id != claim.lease_id)
-        {
+        if claim.is_some_and(|claim| !stored.matches_claim(claim)) {
             return Err(StoreError::LeaseLost);
         }
 

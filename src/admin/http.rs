@@ -11,7 +11,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
-use super::{Actor, AdminError, AdminScope, AdminService, PageRequest, RouteSpec};
+use super::{Actor, AdminError, AdminScope, AdminService, Page, PageRequest, RouteSpec};
 use crate::auth::AccountStatus;
 use crate::config::AdminToken;
 use crate::error::AppError;
@@ -310,17 +310,12 @@ async fn list_tenants(
     let page = PageRequest::new(query.limit, query.cursor)?;
     let tenants = state.service.list_tenants(page).await?;
 
-    Ok(Json(ListResponse {
-        items: tenants
-            .items
-            .into_iter()
-            .map(|tenant| TenantView {
-                id: tenant.id,
-                status: tenant.status,
-            })
-            .collect(),
-        next_cursor: tenants.next_cursor,
-    }))
+    Ok(Json(ListResponse::from_page(tenants, |tenant| {
+        TenantView {
+            id: tenant.id,
+            status: tenant.status,
+        }
+    })))
 }
 
 async fn get_tenant(
@@ -371,18 +366,13 @@ async fn list_clients(
         .list_clients(query.tenant_id.as_deref(), page)
         .await?;
 
-    Ok(Json(ListResponse {
-        items: clients
-            .items
-            .into_iter()
-            .map(|client| ClientView {
-                id: client.id,
-                tenant_id: client.tenant_id,
-                status: client.status,
-            })
-            .collect(),
-        next_cursor: clients.next_cursor,
-    }))
+    Ok(Json(ListResponse::from_page(clients, |client| {
+        ClientView {
+            id: client.id,
+            tenant_id: client.tenant_id,
+            status: client.status,
+        }
+    })))
 }
 
 async fn get_client(
@@ -554,6 +544,19 @@ struct ListResponse<T> {
     next_cursor: Option<String>,
 }
 
+impl<T> ListResponse<T> {
+    fn from_page<U>(page: Page<U>, view: impl FnMut(U) -> T) -> Self {
+        Self {
+            items: page
+                .items
+                .into_iter()
+                .map(view)
+                .collect(),
+            next_cursor: page.next_cursor,
+        }
+    }
+}
+
 async fn list_keys(
     State(state): State<AdminState>,
     Extension(actor): Extension<Actor>,
@@ -567,25 +570,18 @@ async fn list_keys(
         .list_keys(&query.client_id, page)
         .await?;
 
-    Ok(Json(ListResponse {
-        items: keys
-            .items
-            .into_iter()
-            .map(|key| KeySummaryView {
-                key_id: key.key_id,
-                client_id: key.client_id,
-                scopes: key.scopes,
-                created_at: key.created_at.to_string(),
-                expires_at: key
-                    .expires_at
-                    .map(|value| value.to_string()),
-                revoked_at: key
-                    .revoked_at
-                    .map(|value| value.to_string()),
-            })
-            .collect(),
-        next_cursor: keys.next_cursor,
-    }))
+    Ok(Json(ListResponse::from_page(keys, |key| KeySummaryView {
+        key_id: key.key_id,
+        client_id: key.client_id,
+        scopes: key.scopes,
+        created_at: key.created_at.to_string(),
+        expires_at: key
+            .expires_at
+            .map(|value| value.to_string()),
+        revoked_at: key
+            .revoked_at
+            .map(|value| value.to_string()),
+    })))
 }
 
 #[derive(Serialize)]
@@ -610,20 +606,15 @@ async fn list_upstreams(
         .list_upstreams(page)
         .await?;
 
-    Ok(Json(ListResponse {
-        items: upstreams
-            .items
-            .into_iter()
-            .map(|upstream| UpstreamView {
-                id: upstream.id,
-                base_url: upstream.base_url,
-                timeout_ms: upstream.timeout_ms,
-                audience: upstream.audience,
-                exchange_scope: upstream.exchange_scope,
-            })
-            .collect(),
-        next_cursor: upstreams.next_cursor,
-    }))
+    Ok(Json(ListResponse::from_page(upstreams, |upstream| {
+        UpstreamView {
+            id: upstream.id,
+            base_url: upstream.base_url,
+            timeout_ms: upstream.timeout_ms,
+            audience: upstream.audience,
+            exchange_scope: upstream.exchange_scope,
+        }
+    })))
 }
 
 #[derive(Deserialize)]
@@ -701,27 +692,20 @@ async fn list_routes(
     let page = PageRequest::new(query.limit, query.cursor)?;
     let routes = state.service.list_routes(page).await?;
 
-    Ok(Json(ListResponse {
-        items: routes
-            .items
-            .into_iter()
-            .map(|route| RouteView {
-                id: route.id,
-                path_prefix: route.path_prefix,
-                methods: route.methods,
-                upstream_id: route.upstream_id,
-                rewrite_prefix: route.rewrite_prefix,
-                tenant_id: route.tenant_id,
-                scopes: route.scopes,
-                tool_policy: route.tool_policy,
-                request_timeout_ms: route.request_timeout_ms,
-                max_response_bytes: route.max_response_bytes,
-                enabled: route.enabled,
-                priority: route.priority,
-            })
-            .collect(),
-        next_cursor: routes.next_cursor,
-    }))
+    Ok(Json(ListResponse::from_page(routes, |route| RouteView {
+        id: route.id,
+        path_prefix: route.path_prefix,
+        methods: route.methods,
+        upstream_id: route.upstream_id,
+        rewrite_prefix: route.rewrite_prefix,
+        tenant_id: route.tenant_id,
+        scopes: route.scopes,
+        tool_policy: route.tool_policy,
+        request_timeout_ms: route.request_timeout_ms,
+        max_response_bytes: route.max_response_bytes,
+        enabled: route.enabled,
+        priority: route.priority,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -1136,21 +1120,14 @@ async fn list_audit(
     let page = PageRequest::new(query.limit, query.cursor)?;
     let entries = state.service.list_audit(page).await?;
 
-    Ok(Json(ListResponse {
-        items: entries
-            .items
-            .into_iter()
-            .map(|entry| AuditView {
-                occurred_at: entry.occurred_at.to_string(),
-                actor: entry.actor,
-                action: entry.action,
-                subject: entry.subject,
-                source_ip: entry.source_ip,
-                request_id: entry.request_id,
-            })
-            .collect(),
-        next_cursor: entries.next_cursor,
-    }))
+    Ok(Json(ListResponse::from_page(entries, |entry| AuditView {
+        occurred_at: entry.occurred_at.to_string(),
+        actor: entry.actor,
+        action: entry.action,
+        subject: entry.subject,
+        source_ip: entry.source_ip,
+        request_id: entry.request_id,
+    })))
 }
 
 #[derive(Serialize)]
@@ -1201,39 +1178,32 @@ async fn list_data_audit(
         .list_data_audit(page, since, query.tenant.as_deref())
         .await?;
 
-    Ok(Json(ListResponse {
-        items: entries
-            .items
-            .into_iter()
-            .map(|entry| {
-                let event_id = entry.event_id();
-                let event = entry.event;
+    Ok(Json(ListResponse::from_page(entries, |entry| {
+        let event_id = entry.event_id();
+        let event = entry.event;
 
-                DataAuditView {
-                    event_id,
-                    occurred_at: event.occurred_at.to_string(),
-                    tenant_id: event.tenant_id,
-                    subject: event.subject,
-                    assistant: event.assistant,
-                    auth_method: event.auth_method,
-                    mcp_method: event.mcp_method,
-                    route_id: event.route_id,
-                    tool_name: event.tool_name,
-                    decision: event.decision,
-                    status: event.status,
-                    latency_ms: event.latency_ms,
-                    request_id: event.request_id,
-                    token_id: event.token_id,
-                    run_id: event.run_id,
-                    sequence_rule: event.sequence_rule,
-                    trace_id: event.trace_id,
-                    span_id: event.span_id,
-                    detail: event.detail,
-                }
-            })
-            .collect(),
-        next_cursor: entries.next_cursor,
-    }))
+        DataAuditView {
+            event_id,
+            occurred_at: event.occurred_at.to_string(),
+            tenant_id: event.tenant_id,
+            subject: event.subject,
+            assistant: event.assistant,
+            auth_method: event.auth_method,
+            mcp_method: event.mcp_method,
+            route_id: event.route_id,
+            tool_name: event.tool_name,
+            decision: event.decision,
+            status: event.status,
+            latency_ms: event.latency_ms,
+            request_id: event.request_id,
+            token_id: event.token_id,
+            run_id: event.run_id,
+            sequence_rule: event.sequence_rule,
+            trace_id: event.trace_id,
+            span_id: event.span_id,
+            detail: event.detail,
+        }
+    })))
 }
 
 #[derive(Deserialize)]
@@ -1339,14 +1309,7 @@ async fn list_run_ledger(
         .list_run_ledger(page, &run)
         .await?;
 
-    Ok(Json(ListResponse {
-        items: entries
-            .items
-            .into_iter()
-            .map(LedgerView::from)
-            .collect(),
-        next_cursor: entries.next_cursor,
-    }))
+    Ok(Json(ListResponse::from_page(entries, LedgerView::from)))
 }
 
 async fn correct_ledger(

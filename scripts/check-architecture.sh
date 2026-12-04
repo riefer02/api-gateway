@@ -9,20 +9,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-failed=0
-
-check() {
-    local description="$1"
-    local pattern="$2"
-    shift 2
-
-    local matches
-    if matches=$(grep -REn -- "$pattern" "$@" 2>/dev/null); then
-        echo "architecture: $description" >&2
-        echo "$matches" >&2
-        failed=1
-    fi
-}
+architecture_label=architecture
+# shellcheck source=scripts/architecture-checks.sh
+source scripts/architecture-checks.sh
 
 # `state` is the composition root. If anything it composes imports it back, the
 # dependency graph gains a cycle and the module can no longer be read or tested
@@ -44,9 +33,7 @@ check "SQL belongs to the storage modules" \
 # against the list; this stops a new literal from appearing beside it.
 if matches=$(grep -REn '"gateway_[a-z0-9_]+"' src --include='*.rs' 2>/dev/null \
     | grep -v '^src/metric_names.rs:'); then
-    echo "architecture: metric names belong in src/metric_names.rs" >&2
-    echo "$matches" >&2
-    failed=1
+    report_violation "metric names belong in src/metric_names.rs" "$matches"
 fi
 
 # The credential table has one owner (ADR 0006). A control-plane module that
@@ -54,9 +41,7 @@ fi
 if matches=$(grep -REn '(INSERT INTO|UPDATE|DELETE FROM|FROM|JOIN) api_keys' src --include='*.rs' 2>/dev/null \
     | grep -v '^src/auth/store/' \
     | grep -v '^src/admin/tests.rs:'); then
-    echo "architecture: api_keys SQL belongs in src/auth/store" >&2
-    echo "$matches" >&2
-    failed=1
+    report_violation "api_keys SQL belongs in src/auth/store" "$matches"
 fi
 
-exit "$failed"
+finish_architecture_checks
