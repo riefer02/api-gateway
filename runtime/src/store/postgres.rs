@@ -732,8 +732,11 @@ pub(crate) fn row_to_job(row: &PgRow) -> Result<Job, sqlx::Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::OnceLock;
-
+    use futures_util::FutureExt as _;
+    use sqlx::{
+        Connection as _,
+        postgres::{PgConnectOptions, PgConnection, PgPoolOptions},
+    };
     use tokio::sync::Mutex;
 
     use super::*;
@@ -745,33 +748,98 @@ mod tests {
         PgApprovalStore,
     };
 
-    /// `claim_next` is intentionally global, so DB tests that claim must
-    /// serialise; otherwise one test steals the other's queued job.
-    fn claim_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
+    async fn with_test_pool(test: impl AsyncFnOnce(PgPool)) {
+        let Ok(url) = std::env::var("RUNTIME_DATABASE_URL") else {
+            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
+            return;
+        };
 
-    async fn claim_guard() -> tokio::sync::MutexGuard<'static, ()> {
-        claim_lock().lock().await
-    }
+        // Advisory locks are shared across schemas in one database.
+        static DATABASE_TEST_LOCK: Mutex<()> = Mutex::const_new(());
+        let _guard = DATABASE_TEST_LOCK.lock().await;
 
-    async fn pool() -> Option<PgPool> {
-        let url = std::env::var("RUNTIME_DATABASE_URL").ok()?;
-        let pool = PgPool::connect(&url)
+        let options = url
+            .parse::<PgConnectOptions>()
+            .expect("runtime database URL");
+        let mut setup = PgConnection::connect_with(&options)
             .await
             .expect("connect RUNTIME_DATABASE_URL");
-        PgJobStore::migrate(&pool)
+        let schema = format!("runtime_test_{}", Uuid::new_v4().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&mut setup)
             .await
-            .expect("runtime migrations");
-        // `claim_next` is global; a leftover queued row from a failed local
-        // run would make these tests non-hermetic.
-        sqlx::query("DELETE FROM jobs")
-            .execute(&pool)
-            .await
-            .expect("clean the jobs table");
-        Some(pool)
+            .expect("create test schema");
+
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_lazy_with(options.options([("search_path", schema.as_str())]));
+        let outcome = std::panic::AssertUnwindSafe(async {
+            let search_path: Vec<String> =
+                sqlx::query_scalar("SELECT current_schemas(false)::text[]")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read test pool search path");
+            assert_eq!(
+                search_path,
+                [schema.as_str()],
+                "test pool must stay in its schema"
+            );
+            PgJobStore::migrate(&pool)
+                .await
+                .expect("runtime migrations");
+            test(pool.clone()).await;
+        })
+        .catch_unwind()
+        .await;
+
+        pool.close().await;
+        let cleanup = sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&mut setup)
+            .await;
+        if let Err(panic) = outcome {
+            if let Err(error) = cleanup {
+                eprintln!("could not remove runtime test schema {schema}: {error}");
+            }
+            std::panic::resume_unwind(panic);
+        }
+        cleanup.expect("drop runtime test schema");
     }
+
+    macro_rules! postgres_tests {
+        ($($name:ident),+ $(,)?) => {
+            mod database {
+                $(
+                    #[tokio::test]
+                    async fn $name() {
+                        super::with_test_pool(super::$name).await;
+                    }
+                )+
+            }
+        };
+    }
+
+    postgres_tests!(
+        provenance_queries_read_the_admitted_revision_from_postgres,
+        a_busy_tenant_cannot_claim_every_worker,
+        retention_releases_the_lock_between_bounded_batches,
+        tenant_capacity_is_shared_by_concurrent_admission_paths,
+        approval_feed_resumes_after_the_request_and_waits_for_older_transactions,
+        an_approval_round_trips_and_is_consumed_once_per_attempt,
+        admission_and_approval_are_one_transaction,
+        revocation_and_expiry_fail_the_job_atomically,
+        a_lease_renewal_is_fenced_to_the_current_claim,
+        a_checkpoint_is_fenced_to_the_current_claim,
+        parking_a_running_job_creates_an_approval_and_releases_the_claim,
+        cancellation_wins_the_job_state_but_revocation_is_still_recorded,
+        a_manifest_item_denial_is_stored_and_blocks_consumption,
+        a_job_round_trips_and_transitions,
+        an_idempotency_key_returns_the_original_job_or_conflicts,
+        retention_removes_old_terminal_jobs,
+        approval_retention_keeps_the_job_past_job_retention,
+        a_cancelled_consumption_is_retained_until_reconciled,
+        an_expired_lease_returns_the_job_to_the_queue,
+        a_stale_lease_cannot_write_the_terminal_state,
+    );
 
     fn new_job(tenant: &str) -> NewJob {
         NewJob {
@@ -809,12 +877,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn provenance_queries_read_the_admitted_revision_from_postgres() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            return;
-        };
+    async fn provenance_queries_read_the_admitted_revision_from_postgres(pool: PgPool) {
         let store = PgJobStore::new(pool.clone());
         for revision in ["revision-1", "revision-2"] {
             let mut new = new_job("provenance");
@@ -835,12 +898,7 @@ mod tests {
         assert_eq!(revisions, ["revision-1", "revision-2"]);
     }
 
-    #[tokio::test]
-    async fn a_busy_tenant_cannot_claim_every_worker() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            return;
-        };
+    async fn a_busy_tenant_cannot_claim_every_worker(pool: PgPool) {
         let store = PgJobStore::new(pool.clone());
         for _ in 0..12 {
             store
@@ -894,12 +952,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn retention_releases_the_lock_between_bounded_batches() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            return;
-        };
+    async fn retention_releases_the_lock_between_bounded_batches(pool: PgPool) {
         PgJobStore::verify_schema(&pool)
             .await
             .unwrap();
@@ -941,12 +994,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn tenant_capacity_is_shared_by_concurrent_admission_paths() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            return;
-        };
+    async fn tenant_capacity_is_shared_by_concurrent_admission_paths(pool: PgPool) {
         let jobs = PgJobStore::with_tenant_job_limit(pool.clone(), 1);
         let approvals = PgApprovalStore::with_tenant_job_limit(pool, 1);
         let mut first = new_job("capacity");
@@ -987,14 +1035,11 @@ mod tests {
             .expect("released slot");
     }
 
-    #[tokio::test]
-    async fn approval_feed_resumes_after_the_request_and_waits_for_older_transactions() {
+    async fn approval_feed_resumes_after_the_request_and_waits_for_older_transactions(
+        pool: PgPool,
+    ) {
         use crate::store::approval_feed::{ApprovalFeed, PgApprovalFeed};
 
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            return;
-        };
         let approvals = PgApprovalStore::new(pool.clone());
         let feed = PgApprovalFeed::new(pool.clone());
         let (job, approval) = approvals
@@ -1065,14 +1110,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_approval_round_trips_and_is_consumed_once_per_attempt() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
-            return;
-        };
-
+    async fn an_approval_round_trips_and_is_consumed_once_per_attempt(pool: PgPool) {
         let jobs = PgJobStore::new(pool.clone());
         let approvals = PgApprovalStore::new(pool.clone());
         let tenant = format!("runtime-approval-{}", Uuid::new_v4());
@@ -1330,14 +1368,7 @@ mod tests {
             .expect("consume attempt 2");
     }
 
-    #[tokio::test]
-    async fn admission_and_approval_are_one_transaction() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
-            return;
-        };
-
+    async fn admission_and_approval_are_one_transaction(pool: PgPool) {
         let jobs = PgJobStore::new(pool.clone());
         let approvals = PgApprovalStore::new(pool.clone());
         let tenant = format!("runtime-admission-{}", Uuid::new_v4());
@@ -1466,14 +1497,7 @@ mod tests {
     /// The runtime owns a separate database. This test skips unless
     /// `RUNTIME_DATABASE_URL` is set, so `just check` never touches the
     /// gateway's database with runtime migrations.
-    #[tokio::test]
-    async fn revocation_and_expiry_fail_the_job_atomically() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
-            return;
-        };
-
+    async fn revocation_and_expiry_fail_the_job_atomically(pool: PgPool) {
         let approvals = PgApprovalStore::new(pool.clone());
         let tenant = format!("runtime-lifecycle-{}", Uuid::new_v4());
         let now = OffsetDateTime::now_utc();
@@ -1556,14 +1580,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn a_lease_renewal_is_fenced_to_the_current_claim() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
-            return;
-        };
-
+    async fn a_lease_renewal_is_fenced_to_the_current_claim(pool: PgPool) {
         let store = PgJobStore::new(pool.clone());
         let tenant = format!("runtime-renew-{}", Uuid::new_v4());
         let job = store
@@ -1607,14 +1624,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn a_checkpoint_is_fenced_to_the_current_claim() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
-            return;
-        };
-
+    async fn a_checkpoint_is_fenced_to_the_current_claim(pool: PgPool) {
         let store = PgJobStore::new(pool.clone());
         let tenant = format!("runtime-checkpoint-{}", Uuid::new_v4());
         let job = store
@@ -1665,14 +1675,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn parking_a_running_job_creates_an_approval_and_releases_the_claim() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
-            return;
-        };
-
+    async fn parking_a_running_job_creates_an_approval_and_releases_the_claim(pool: PgPool) {
         let jobs = PgJobStore::new(pool.clone());
         let approvals = PgApprovalStore::new(pool.clone());
         let tenant = format!("runtime-park-{}", Uuid::new_v4());
@@ -1745,14 +1748,7 @@ mod tests {
         assert_eq!(resumed.state, JobState::Queued);
     }
 
-    #[tokio::test]
-    async fn cancellation_wins_the_job_state_but_revocation_is_still_recorded() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
-            return;
-        };
-
+    async fn cancellation_wins_the_job_state_but_revocation_is_still_recorded(pool: PgPool) {
         let jobs = PgJobStore::new(pool.clone());
         let approvals = PgApprovalStore::new(pool.clone());
         let tenant = format!("runtime-cancel-revoke-{}", Uuid::new_v4());
@@ -1798,14 +1794,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_manifest_item_denial_is_stored_and_blocks_consumption() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
-            return;
-        };
-
+    async fn a_manifest_item_denial_is_stored_and_blocks_consumption(pool: PgPool) {
         let jobs = PgJobStore::new(pool.clone());
         let approvals = PgApprovalStore::new(pool.clone());
         let tenant = format!("runtime-items-{}", Uuid::new_v4());
@@ -1916,14 +1905,7 @@ mod tests {
     /// The runtime owns a separate database. This test skips unless
     /// `RUNTIME_DATABASE_URL` is set, so `just check` never touches the
     /// gateway's database with runtime migrations.
-    #[tokio::test]
-    async fn a_job_round_trips_and_transitions() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
-            return;
-        };
-
+    async fn a_job_round_trips_and_transitions(pool: PgPool) {
         let store = PgJobStore::new(pool.clone());
         let tenant = format!("runtime-test-{}", Uuid::new_v4());
         let job = store
@@ -1978,24 +1960,9 @@ mod tests {
         assert_eq!(done.state, JobState::Succeeded);
         assert_eq!(done.outcome.as_deref(), Some("ok"));
         assert_eq!(done.progress.steps_completed, 1);
-
-        sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
-            .bind(&tenant)
-            .execute(&pool)
-            .await
-            .ok();
     }
 
-    #[tokio::test]
-    async fn an_idempotency_key_returns_the_original_job_or_conflicts() {
-        // The claim tests use a global queue; hold the same guard so they
-        // cannot steal this test's queued row.
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
-            return;
-        };
-
+    async fn an_idempotency_key_returns_the_original_job_or_conflicts(pool: PgPool) {
         let store = PgJobStore::new(pool.clone());
         let tenant = format!("runtime-idem-{}", Uuid::new_v4());
         let mut new = new_job(&tenant);
@@ -2035,22 +2002,9 @@ mod tests {
             first.id, other_job.id,
             "two principals must not share an idempotency key"
         );
-
-        sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
-            .bind(&tenant)
-            .execute(&pool)
-            .await
-            .ok();
     }
 
-    #[tokio::test]
-    async fn retention_removes_old_terminal_jobs() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
-            return;
-        };
-
+    async fn retention_removes_old_terminal_jobs(pool: PgPool) {
         let store = PgJobStore::new(pool.clone());
         let tenant = format!("runtime-retention-{}", Uuid::new_v4());
         let job = store
@@ -2079,14 +2033,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn approval_retention_keeps_the_job_past_job_retention() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
-            return;
-        };
-
+    async fn approval_retention_keeps_the_job_past_job_retention(pool: PgPool) {
         let jobs = PgJobStore::new(pool.clone());
         let approvals = PgApprovalStore::new(pool.clone());
         let tenant = format!("runtime-approval-retention-{}", Uuid::new_v4());
@@ -2264,18 +2211,13 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_cancelled_consumption_is_retained_until_reconciled() {
+    async fn a_cancelled_consumption_is_retained_until_reconciled(pool: PgPool) {
         use crate::domain::ApprovalEventKind;
         use crate::store::approval::reconciliation::{
             Reconciliation, ReconciliationStore, VerifiedOutcome,
         };
         use crate::store::approval_feed::{ApprovalFeed, PgApprovalFeed};
 
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            return;
-        };
         let jobs = PgJobStore::new(pool.clone());
         let approvals = PgApprovalStore::new(pool.clone());
         let feed = PgApprovalFeed::new(pool);
@@ -2442,14 +2384,7 @@ mod tests {
         .expect("resolved job becomes eligible for retention");
     }
 
-    #[tokio::test]
-    async fn an_expired_lease_returns_the_job_to_the_queue() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
-            return;
-        };
-
+    async fn an_expired_lease_returns_the_job_to_the_queue(pool: PgPool) {
         let store = PgJobStore::new(pool.clone());
         let tenant = format!("runtime-lease-{}", Uuid::new_v4());
         let job = store
@@ -2477,22 +2412,9 @@ mod tests {
             .expect("queued job");
         assert_eq!(reclaimed.id, job.id);
         assert_eq!(reclaimed.attempts, 2);
-
-        sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
-            .bind(&tenant)
-            .execute(&pool)
-            .await
-            .ok();
     }
 
-    #[tokio::test]
-    async fn a_stale_lease_cannot_write_the_terminal_state() {
-        let _guard = claim_guard().await;
-        let Some(pool) = pool().await else {
-            eprintln!("skipping: RUNTIME_DATABASE_URL is not set");
-            return;
-        };
-
+    async fn a_stale_lease_cannot_write_the_terminal_state(pool: PgPool) {
         let store = PgJobStore::new(pool.clone());
         let tenant = format!("runtime-fence-{}", Uuid::new_v4());
         let job = store
@@ -2557,11 +2479,5 @@ mod tests {
             .expect("live transition");
         assert_eq!(finished.state, JobState::Succeeded);
         assert_eq!(finished.outcome.as_deref(), Some("live"));
-
-        sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
-            .bind(&tenant)
-            .execute(&pool)
-            .await
-            .ok();
     }
 }

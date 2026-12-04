@@ -873,7 +873,7 @@ direction.
 | Command | What it does |
 |---|---|
 | `just check` | Gateway gate: fmt + architecture checks + clippy + tests + dependency policy (requires `DATABASE_URL`, loads `.env`) |
-| `just check-runtime` | Runtime gate: fmt + clippy + tests + dependency policy in its own workspace; the DB test is skipped |
+| `just check-runtime` | Runtime gate: fmt + clippy + tests + dependency policy in its own workspace. Postgres tests run when `RUNTIME_DATABASE_URL` is exported |
 | `just check-all` | Both Rust gates plus `schema-check` |
 | `just release-smoke` | Boot both images and verify a gateway-proxied job and approval feed |
 | `just queue-smoke` | Measure time to start with two tenants and verify the active-job limit |
@@ -882,7 +882,7 @@ direction.
 | `just architecture` | Module direction, table ownership, metric-name rules |
 | `just test` | Gateway tests; Postgres tests run only when `DATABASE_URL` is set |
 | `just test-db` | Gateway tests with Postgres enforced; loads `.env` and fails when `DATABASE_URL` is missing |
-| `just test-db-runtime` | Runtime tests against `RUNTIME_DATABASE_URL`; the explicit database run the fast gate skips |
+| `just test-db-runtime` | Runtime tests in disposable schemas in the `RUNTIME_DATABASE_URL` test database. The test role needs `CREATE` on that database |
 | `just test-migrations` | Applies, reverses, and re-applies every gateway migration in a throwaway schema |
 | `just test-migrations-runtime` | Applies, reverses, and re-applies every runtime migration in a throwaway schema |
 | `just mock-idp` | Development-only IdP: discovery, JWKS, user tokens, and RFC 8693 exchange (no scope ceiling or audience grant; never deploy) |

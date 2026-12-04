@@ -77,12 +77,7 @@ pub(crate) async fn pg_pool_with_max(max_connections: u32) -> Option<sqlx::PgPoo
 
 /// Unique identifiers keep parallel database tests from colliding.
 pub(crate) fn unique(prefix: &str) -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-
-    format!("{prefix}-{}-{nanos}", std::process::id())
+    format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
 }
 
 pub(crate) fn metrics_handle() -> metrics_exporter_prometheus::PrometheusHandle {

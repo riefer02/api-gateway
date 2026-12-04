@@ -67,11 +67,11 @@ clippy-runtime:
 test-runtime:
     cd runtime && cargo test --all-targets --all-features --locked
 
-# The runtime Postgres test is gated on RUNTIME_DATABASE_URL, so this explicit
-# recipe is how you prove the database path locally.
+# Run the runtime Postgres tests in disposable schemas. The test role needs
+# CREATE on the test database so each test can create its own schema.
 test-db-runtime:
     @set -a; if [ -f .env ]; then . ./.env; fi; set +a; \
-    : "${RUNTIME_DATABASE_URL:?RUNTIME_DATABASE_URL is not set: point it at the runtime database}"; \
+    : "${RUNTIME_DATABASE_URL:?RUNTIME_DATABASE_URL is not set: point it at a runtime test database}"; \
     cd runtime && cargo test --all-targets --all-features --locked
 
 # Apply, reverse, and re-apply every gateway migration in a throwaway schema.
