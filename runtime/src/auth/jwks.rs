@@ -183,21 +183,29 @@ impl HttpJwks {
 }
 
 async fn fetch_set(client: &reqwest::Client, url: &str) -> Result<JwkSet, AuthError> {
-    let response = client
+    let mut response = client
         .get(url)
         .send()
         .await
         .map_err(|_| AuthError::Unavailable)?;
-    if !response.status().is_success() {
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|length| length > MAX_JWKS_BYTES as u64)
+    {
         return Err(AuthError::Unavailable);
     }
 
-    let bytes = response
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|_| AuthError::Unavailable)?;
-    if bytes.len() > MAX_JWKS_BYTES {
-        return Err(AuthError::Unavailable);
+        .map_err(|_| AuthError::Unavailable)?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_JWKS_BYTES {
+            return Err(AuthError::Unavailable);
+        }
+        bytes.extend_from_slice(&chunk);
     }
 
     serde_json::from_slice(&bytes).map_err(|_| AuthError::Unavailable)
@@ -734,6 +742,42 @@ mod tests {
         });
 
         (format!("http://{address}/jwks"), server)
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_jwks_before_the_stream_ends() {
+        use futures_util::{StreamExt as _, stream};
+
+        let app = axum::Router::new().route(
+            "/jwks",
+            axum::routing::get(|| async {
+                let chunks =
+                    stream::iter([Ok::<_, std::io::Error>(vec![b' '; MAX_JWKS_BYTES + 1])])
+                        .chain(stream::pending());
+                axum::body::Body::from_stream(chunks)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .unwrap()
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), fetch_set(&client, &url)).await;
+        server.abort();
+
+        assert!(matches!(
+            result.expect("oversized body rejected before EOF"),
+            Err(AuthError::Unavailable)
+        ));
     }
 
     #[tokio::test]

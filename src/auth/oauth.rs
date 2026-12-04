@@ -741,7 +741,7 @@ impl JwksCache {
     }
 
     async fn fetch(&self) -> Result<JwkSet, String> {
-        let response = self
+        let mut response = self
             .client
             .get(&self.uri)
             .send()
@@ -759,13 +759,16 @@ impl JwksCache {
             return Err("JWKS response is too large".to_owned());
         }
 
-        let bytes = response
-            .bytes()
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|_| "JWKS body failed".to_owned())?;
-
-        if bytes.len() > MAX_JWKS_BYTES {
-            return Err("JWKS response is too large".to_owned());
+            .map_err(|_| "JWKS body failed".to_owned())?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_JWKS_BYTES {
+                return Err("JWKS response is too large".to_owned());
+            }
+            bytes.extend_from_slice(&chunk);
         }
 
         let value: serde_json::Value =
@@ -1210,6 +1213,42 @@ IBtZQ7lereVwJCPn4Be5FQ==
                 Err(OAuthError::Unavailable)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_jwks_before_the_stream_ends() {
+        use futures_util::{StreamExt as _, stream};
+
+        let app = axum::Router::new().route(
+            "/jwks",
+            axum::routing::get(|| async {
+                let chunks =
+                    stream::iter([Ok::<_, std::io::Error>(vec![b' '; MAX_JWKS_BYTES + 1])])
+                        .chain(stream::pending());
+                axum::body::Body::from_stream(chunks)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .unwrap()
+        });
+        let cache = JwksCache::new(&url, Duration::from_secs(60), Duration::from_secs(120))
+            .expect("build JWKS cache");
+
+        let result = tokio::time::timeout(Duration::from_secs(2), cache.fetch()).await;
+        server.abort();
+
+        assert_eq!(
+            result
+                .expect("oversized body rejected before EOF")
+                .unwrap_err(),
+            "JWKS response is too large"
+        );
     }
 
     #[tokio::test]
