@@ -10,6 +10,10 @@ proxies allowlisted traffic. The runtime owns long-running jobs, lease-based wor
 checkpointed connectors, action-bound approvals, revocations, expiry, outcomes, and
 evidence. They are separate deployables with separate databases and locks.
 
+**See it in action:** the [fault recovery replay](https://andrewriefenstahl.com/work/railgate/)
+steps through a worker killed mid-job, a retried upstream 503, and an approval-gated
+connector call, with the captured journal and upstream evidence for each event.
+
 **At a glance:** two independently deployable Rust binaries — the gateway and the agent
 runtime, each with its own workspace and lockfile — distroless images with no shell, a
 measured +0.33 ms p50 over a direct call at 77k req/s for the gateway, and a local
